@@ -14,6 +14,37 @@ universal build → tag + push → GitHub release → `ship-signed.sh` → npm p
 → verify. Every step is idempotent, so after a failure you fix the cause and
 rerun the same command; completed steps report `already …` and skip.
 
+## Build the DMG locally
+
+The DMG is built on the local Mac. The Actions workflow is only a manual
+backup; it is not involved in creating the local DMG. GitHub authentication is
+not needed for this local build. It is only needed later if the DMG, tarball,
+or checksums are uploaded to a GitHub release.
+
+For a local, unsigned DMG:
+
+```sh
+VERSION=0.2.6
+swift build -c release --arch arm64 --arch x86_64 -debug-info-format none
+BIN=.build/out/Products/Release
+scripts/make-app.sh "$BIN" "$VERSION" dist
+scripts/make-dmg.sh "dist/Infinitty.app" "$VERSION"
+lipo -archs "$BIN/infinitty"
+lipo -archs "$BIN/infinitty-mcp"
+lipo -archs "$BIN/infinitty-agent"
+```
+
+The expected architecture output is `x86_64 arm64`, and the artifact is
+`Infinitty-$VERSION.dmg` in the repository root. Pass a Developer ID identity
+as the third argument to `make-dmg.sh` only when the assembled app has already
+been signed. Use `ship-signed.sh` for the complete local sign → notarize →
+staple flow; its final upload step is separate from the local DMG build.
+
+`make-dmg.sh` first uses the normal compressed-DMG creator. If macOS exposes
+`hdiutil` but denies its temporary device allocation (the `Device not
+configured` failure seen in agent sandboxes), it automatically creates the HFS
+payload with `hdiutil makehybrid` and converts it to the same UDZO artifact.
+
 If you only want the signed artifacts (or npm auth is dead — see
 [When it breaks](#when-it-breaks)), the underlying two steps are:
 

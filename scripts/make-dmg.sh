@@ -8,17 +8,28 @@ VERSION="${2:?version}"
 IDENTITY="${3:-}"
 
 STAGE=$(mktemp -d)
+trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/dmg"
 cp -R "$APP" "$STAGE/dmg/Infinitty.app"
 ln -s /Applications "$STAGE/dmg/Applications"
 
 DMG="Infinitty-$VERSION.dmg"
 rm -f "$DMG"
-hdiutil create -volname "Infinitty $VERSION" \
+if ! hdiutil create -volname "Infinitty $VERSION" \
   -srcfolder "$STAGE/dmg" \
   -ov -format UDZO \
-  "$DMG" >/dev/null
-rm -rf "$STAGE"
+  "$DMG" >/dev/null; then
+  # Some agent sandboxes expose hdiutil but deny the device allocation used by
+  # `create`. Build the same HFS payload without attaching a temporary device,
+  # then compress it to the normal UDZO format.
+  HYBRID="$STAGE/Infinitty-$VERSION-hybrid.dmg"
+  hdiutil makehybrid \
+    -o "$HYBRID" \
+    -hfs \
+    -hfs-volume-name "Infinitty $VERSION" \
+    "$STAGE/dmg" >/dev/null
+  hdiutil convert "$HYBRID" -format UDZO -o "$DMG" >/dev/null
+fi
 
 if [ -n "$IDENTITY" ]; then
   codesign --force --timestamp --sign "$IDENTITY" "$DMG" 2>&1 | tail -1
