@@ -1114,6 +1114,7 @@ final class PaneHeaderView: NSView {
     private var closeHoverActive = false
     private var iconTrackingArea: NSTrackingArea?
     private weak var renameEditor: TabRenameTextView?
+    private var interfaceFontFamily: String? = BundledTypography.interfaceFontFamily
 
     var iconSymbol: String = "terminal" {
         didSet { updateIcon() }
@@ -1219,7 +1220,9 @@ final class PaneHeaderView: NSView {
         iconView.imageScaling = .scaleProportionallyDown
         addSubview(iconView)
 
-        titleLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .semibold)
+        titleLabel.font = InterfaceTypography.appKitFont(
+            family: BundledTypography.interfaceFontFamily,
+            size: 11.5, weight: .semibold)
         titleLabel.textColor = NSColor.secondaryLabelColor.withAlphaComponent(0.92)
         titleLabel.lineBreakMode = .byTruncatingTail
         addSubview(titleLabel)
@@ -1237,7 +1240,9 @@ final class PaneHeaderView: NSView {
             label: "Agent todo list", action: #selector(todoPressed))
         todoButton.isHidden = true
 
-        channelBadge.font = .monospacedSystemFont(ofSize: 10.5, weight: .semibold)
+        channelBadge.font = InterfaceTypography.appKitFont(
+            family: BundledTypography.interfaceFontFamily,
+            size: 10.5, weight: .semibold)
         channelBadge.alignment = .center
         channelBadge.lineBreakMode = .byTruncatingTail
         channelBadge.wantsLayer = true
@@ -1256,6 +1261,19 @@ final class PaneHeaderView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    func applyInterfaceFont(_ family: String?) {
+        interfaceFontFamily = family
+        titleLabel.font = InterfaceTypography.appKitFont(
+            family: family, size: 11.5, weight: .semibold)
+        channelBadge.font = InterfaceTypography.appKitFont(
+            family: family, size: 10.5, weight: .semibold)
+        if let renameEditor {
+            renameEditor.font = InterfaceTypography.appKitFont(
+                family: family, size: renameEditor.font?.pointSize ?? 11.5, weight: .semibold)
+        }
+        needsLayout = true
+    }
 
     private func updateAccessibilityLabel() {
         let base = "\(semanticKind.rawValue) pane"
@@ -1311,6 +1329,12 @@ final class PaneHeaderView: NSView {
     }
 
     private func configure(_ button: NSButton, symbol: String, label: String, action: Selector) {
+        // `PaneSplitButton()` starts life with AppKit's default "Button"
+        // title.  Image-only controls must clear both title representations;
+        // otherwise the title can reappear when the cell is restyled (for
+        // example when the selected interface font is applied).
+        button.title = ""
+        button.attributedTitle = NSAttributedString(string: "")
         button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
         button.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
         button.imagePosition = .imageOnly
@@ -1357,8 +1381,10 @@ final class PaneHeaderView: NSView {
                 titleLabel.stringValue.size(withAttributes: [
                     .font: titleLabel.font as Any,
                 ]).width)
+            // Keep a readable name runway even when the selected interface
+            // font is narrower than the old monospace face.
             let minimumTitleWidth = min(
-                max(titleTextWidth + 6, 42),
+                max(titleTextWidth + 6, 45),
                 96)
             let idealBadgeWidth = min(
                 max(badgeTextWidth + 16, 62),
@@ -1401,7 +1427,8 @@ final class PaneHeaderView: NSView {
     private var renameFrame: NSRect {
         let name = renameEditor?.string ?? title
         let textWidth = ceil(name.size(withAttributes: [
-            .font: NSFont.monospacedSystemFont(ofSize: 11.5, weight: .semibold),
+            .font: InterfaceTypography.appKitFont(
+                family: interfaceFontFamily, size: 11.5, weight: .semibold),
         ]).width)
         let width = min(titleLabel.frame.width, max(96, textWidth + 28))
         return NSRect(
@@ -1491,6 +1518,7 @@ final class PaneHeaderView: NSView {
         menu.addItem(
             withTitle: "Files",
             action: #selector(AppDelegate.openFilesPane(_:)), keyEquivalent: "")
+        menu.applyInterfaceFontRecursively(interfaceFontFamily)
         return menu
     }
 
@@ -1508,7 +1536,9 @@ final class PaneHeaderView: NSView {
         layoutSubtreeIfNeeded()
         let editor = TabRenameTextView(frame: renameFrame)
         editor.string = title
-        editor.font = .monospacedSystemFont(ofSize: 11.5, weight: .semibold)
+        editor.font = InterfaceTypography.appKitFont(
+            family: BundledTypography.interfaceFontFamily,
+            size: 11.5, weight: .semibold)
         editor.textColor = .labelColor
         editor.insertionPointColor = .labelColor
         editor.drawsBackground = false
@@ -1684,7 +1714,10 @@ final class PaneDragBadgeView: NSView {
     private let icon = NSImageView()
     private let label = NSTextField(labelWithString: "")
 
-    init(title: String) {
+    init(
+        title: String,
+        interfaceFontFamily: String? = BundledTypography.interfaceFontFamily
+    ) {
         super.init(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
         wantsLayer = true
         layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.92).cgColor
@@ -1703,7 +1736,8 @@ final class PaneDragBadgeView: NSView {
         addSubview(icon)
 
         label.stringValue = title
-        label.font = .systemFont(ofSize: 10.5, weight: .medium)
+        label.font = InterfaceTypography.appKitFont(
+            family: interfaceFontFamily, size: 10.5, weight: .medium)
         label.textColor = .labelColor
         label.lineBreakMode = .byTruncatingTail
         label.frame = NSRect(x: 24, y: 4, width: 88, height: 16)

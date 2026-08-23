@@ -256,6 +256,7 @@ final class QuickTerminalTabStripView: NSView {
     private let backgroundTint = NSView()
     private let addButton = NSButton(title: "+", target: nil, action: nil)
     private let closeButton = NSButton(title: "×", target: nil, action: nil)
+    private var interfaceFontFamily: String? = BundledTypography.interfaceFontFamily
 
     var isRenaming: Bool { renameEditor != nil }
 
@@ -281,7 +282,8 @@ final class QuickTerminalTabStripView: NSView {
         addButton.target = self
         addButton.action = #selector(addPressed(_:))
         addButton.isBordered = false
-        addButton.font = .systemFont(ofSize: 19, weight: .regular)
+        addButton.font = InterfaceTypography.appKitFont(
+            family: interfaceFontFamily, size: 19, weight: .regular)
         addButton.contentTintColor = .secondaryLabelColor
         addButton.toolTip = "New Quick Tab (⌘T)"
         addSubview(addButton)
@@ -289,13 +291,33 @@ final class QuickTerminalTabStripView: NSView {
         closeButton.target = self
         closeButton.action = #selector(closePressed(_:))
         closeButton.isBordered = false
-        closeButton.font = .systemFont(ofSize: 15, weight: .regular)
+        closeButton.font = InterfaceTypography.appKitFont(
+            family: interfaceFontFamily, size: 15, weight: .regular)
         closeButton.contentTintColor = .secondaryLabelColor
         closeButton.toolTip = "Close Quick Tab"
         addSubview(closeButton)
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    func applyInterfaceFont(_ family: String?) {
+        interfaceFontFamily = family
+        addButton.font = InterfaceTypography.appKitFont(
+            family: family, size: 19, weight: .regular)
+        closeButton.font = InterfaceTypography.appKitFont(
+            family: family, size: 15, weight: .regular)
+        let selectedButton = buttons.indices.contains(selectedIndex)
+            ? buttons[selectedIndex] : nil
+        buttons.forEach { button in
+            let weight: NSFont.Weight = button === selectedButton
+                ? .semibold : .regular
+            button.font = InterfaceTypography.appKitFont(
+                family: family, size: 12, weight: weight)
+        }
+        renameEditor?.font = InterfaceTypography.appKitFont(
+            family: family, size: 12, weight: .semibold)
+        needsLayout = true
+    }
 
     func update(titles: [String], selectedIndex: Int) {
         self.selectedIndex = selectedIndex
@@ -324,8 +346,9 @@ final class QuickTerminalTabStripView: NSView {
         for (index, title) in titles.enumerated() {
             let button = buttons[index]
             button.title = title
-            button.font = .systemFont(
-                ofSize: 12,
+            button.font = InterfaceTypography.appKitFont(
+                family: interfaceFontFamily,
+                size: 12,
                 weight: index == selectedIndex ? .semibold : .regular)
             button.contentTintColor = index == selectedIndex
                 ? .labelColor
@@ -357,7 +380,8 @@ final class QuickTerminalTabStripView: NSView {
             frame: buttons[index].frame.insetBy(dx: 6, dy: 2))
         editor.string = currentName
         editor.alignment = .center
-        editor.font = .systemFont(ofSize: 12, weight: .semibold)
+        editor.font = InterfaceTypography.appKitFont(
+            family: interfaceFontFamily, size: 12, weight: .semibold)
         editor.textColor = .labelColor
         editor.insertionPointColor = .labelColor
         editor.drawsBackground = false
@@ -505,6 +529,11 @@ final class QuickTerminalTabsView: NSView {
     func select(_ selected: QuickTerminalTabPageView) {
         for page in pageHost.subviews { page.isHidden = page !== selected }
     }
+
+    func applyInterfaceFont(_ family: String?) {
+        strip.applyInterfaceFont(family)
+        pageHost.applyInterfaceFontRecursively(family)
+    }
 }
 
 /// Stable identity for an internal quick-terminal tab. Rename UI captures this
@@ -573,6 +602,8 @@ final class QuickTerminalController: NSObject, NSWindowDelegate {
     func applyConfig(_ config: AppConfig) {
         self.config = config
         configureWindow()
+        tabsView?.applyInterfaceFont(config.interfaceFontName)
+        window?.contentView?.applyInterfaceFontRecursively(config.interfaceFontName)
         if visible, let window, let screen = config.quickTerminalScreen.screen {
             window.setFrame(
                 QuickTerminalLayout.visibleFrame(
@@ -957,9 +988,11 @@ final class QuickTerminalController: NSObject, NSWindowDelegate {
         guard let (window, session) = makeWindow() else { return nil }
         guard let initialContent = window.contentView else { return nil }
         let tabsView = QuickTerminalTabsView(frame: initialContent.frame)
+        tabsView.applyInterfaceFont(config.interfaceFontName)
         window.contentView = tabsView
         let firstPage = QuickTerminalTabPageView(content: initialContent)
         tabsView.install(firstPage)
+        tabsView.applyInterfaceFont(config.interfaceFontName)
         tabs = [Tab(page: firstPage, automaticTitle: session.title)]
         selectedIndex = 0
         self.tabsView = tabsView

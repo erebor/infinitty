@@ -75,6 +75,38 @@ final class AssistantApprovalTests: XCTestCase {
         XCTAssertEqual(decisions.value, [.allowSession, .allowSession, .cancel])
     }
 
+    func testAllowAlwaysIsReusedForTheExactScopedTool() {
+        let broker = AssistantApprovalBroker()
+        let scope = "scope-(UUID().uuidString)"
+        let first = AssistantApprovalRequest(
+            scopeID: scope,
+            provider: "acp",
+            kind: .toolUse,
+            toolName: "browser",
+            availableDecisions: [.allowOnce, .allowAlways, .deny])
+        let decisions = LockedApprovalValue<[AssistantApprovalDecision]>([])
+
+        broker.request(first) { decision in
+            decisions.mutate { $0.append(decision) }
+        }
+        XCTAssertTrue(broker.resolve(
+            id: first.id, scopeID: scope, decision: .allowAlways))
+
+        let repeated = AssistantApprovalRequest(
+            scopeID: scope,
+            provider: "acp",
+            kind: .toolUse,
+            toolName: "browser",
+            availableDecisions: [.allowOnce, .allowAlways, .deny])
+        broker.request(repeated) { decision in
+            decisions.mutate { $0.append(decision) }
+        }
+
+        XCTAssertEqual(decisions.value, [.allowAlways, .allowAlways])
+        XCTAssertTrue(broker.pendingRequests(scopeID: scope).isEmpty)
+        broker.cancel(scopeID: scope)
+    }
+
     func testCancellationReleasesEveryPendingRequestInScope() {
         let broker = AssistantApprovalBroker()
         let scope = "scope-\(UUID().uuidString)"

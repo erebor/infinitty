@@ -99,12 +99,15 @@ enum CodexApprovalAdapter {
         case "item/fileChange/requestApproval":
             return ["decision": modernDecision(decision)]
         case "item/permissions/requestApproval":
-            let granted = decision == .allowOnce || decision == .allowSession
+            let granted = decision == .allowOnce
+                || decision == .allowSession
+                || decision == .allowAlways
                 ? (params["permissions"] as? [String: Any] ?? [:])
                 : [:]
             return [
                 "permissions": granted,
-                "scope": decision == .allowSession ? "session" : "turn",
+                "scope": decision == .allowSession || decision == .allowAlways
+                    ? "session" : "turn",
             ]
         case "execCommandApproval", "applyPatchApproval":
             return ["decision": legacyDecision(decision)]
@@ -144,7 +147,7 @@ enum CodexApprovalAdapter {
         switch decision {
         case .allowOnce:
             return available.contains("accept") ? "accept" : denial(in: available)
-        case .allowSession:
+        case .allowSession, .allowAlways:
             if available.contains("acceptForSession") { return "acceptForSession" }
             return available.contains("accept") ? "accept" : denial(in: available)
         case .deny:
@@ -163,7 +166,7 @@ enum CodexApprovalAdapter {
     ) -> String {
         switch decision {
         case .allowOnce: "accept"
-        case .allowSession: "acceptForSession"
+        case .allowSession, .allowAlways: "acceptForSession"
         case .deny: "decline"
         case .cancel: "cancel"
         }
@@ -175,7 +178,7 @@ enum CodexApprovalAdapter {
         switch decision {
         case .allowOnce:
             return "approved"
-        case .allowSession:
+        case .allowSession, .allowAlways:
             return "approved_for_session"
         case .deny:
             return ["denied": ["rejection": "The user denied this request."]]

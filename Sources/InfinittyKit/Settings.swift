@@ -118,10 +118,15 @@ final class SettingsWindowController: NSWindowController {
         super.init(window: window)
         buildUI()
         populate()
+        window.contentView?.applyInterfaceFontRecursively(config.interfaceFontName)
         window.center()
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    func applyInterfaceFont(_ family: String?) {
+        window?.contentView?.applyInterfaceFontRecursively(family)
+    }
 
     // MARK: layout helpers
 

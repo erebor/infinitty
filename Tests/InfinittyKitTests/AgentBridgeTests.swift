@@ -508,6 +508,60 @@ for line in sys.stdin:
         XCTAssertEqual(reply, "OK")
     }
 
+    func testCodexBridgeGivesThreadStartALongerBudgetThanHandshakeRPCs() async throws {
+        // Cold-start regression: `thread/start` can take 30-40s on a real
+        // codex (plugin/marketplace refresh) while the other handshake RPCs
+        // answer instantly. It must ride its own longer deadline, not the
+        // generic handshake one.
+        let executable = try makePythonExecutable(#"""
+import json
+import sys
+import time
+
+thread_id = "thread-slow"
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    if method == "initialize":
+        result = {"userAgent": "fake-codex"}
+    elif method == "thread/start":
+        time.sleep(1.5)
+        result = {"thread": {"id": thread_id}}
+    elif method == "turn/start":
+        result = {"turn": {"id": "turn-1"}}
+        sys.stdout.write(json.dumps({"id": request["id"], "result": result}) + "\n")
+        sys.stdout.write(json.dumps({
+            "method": "item/completed",
+            "params": {"threadId": thread_id, "turnId": "turn-1",
+                       "item": {"type": "agentMessage", "id": "message-1", "text": "OK"}},
+        }) + "\n")
+        sys.stdout.write(json.dumps({
+            "method": "turn/completed",
+            "params": {"threadId": thread_id,
+                       "turn": {"id": "turn-1", "status": "completed"}},
+        }) + "\n")
+        sys.stdout.flush()
+        continue
+    else:
+        result = {}
+    sys.stdout.write(json.dumps({"id": request["id"], "result": result}) + "\n")
+    sys.stdout.flush()
+"""#)
+        defer { try? FileManager.default.removeItem(at: executable.deletingLastPathComponent()) }
+
+        let bridge = CodexAppServer(
+            executableURL: executable,
+            handshakeTimeout: 0.5,
+            threadStartTimeout: 5)
+        defer { bridge.stop() }
+
+        let reply = try await bridge.turn(
+            prompt: "hello", cwd: FileManager.default.currentDirectoryPath,
+            model: "test-model", timeout: 3)
+
+        XCTAssertEqual(reply, "OK")
+    }
+
     func testCodexBridgeTreatsSilenceAfterPartialTextAsIncompleteTimeout() async throws {
         let executable = try makePythonExecutable(#"""
 import json
@@ -1574,7 +1628,7 @@ for line in sys.stdin:
                 XCTAssertTrue(AssistantApprovalBroker.shared.resolve(
                     id: event.request.id,
                     scopeID: scope,
-                    decision: .allowSession))
+                    decision: .allowAlways))
             }
             promptShown.fulfill()
         }
@@ -1703,7 +1757,10 @@ sys.stdout.flush()
         let directory = executable.deletingLastPathComponent()
         defer { try? FileManager.default.removeItem(at: directory) }
 
-        let socketPath = "/tmp/ia-\(getpid())-\(UUID().uuidString.prefix(8)).sock"
+        let socketPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent(
+                "ia-\(getpid())-\(UUID().uuidString.prefix(8)).sock")
+            .path
         let server = AppControlServer(
             path: socketPath, publishesCurrentLink: false)
         server.handler = { requestLine in

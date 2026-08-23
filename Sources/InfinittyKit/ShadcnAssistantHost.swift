@@ -56,11 +56,23 @@ enum AssistantRunPhase: Equatable {
 final class AssistantRunPresentationState: ObservableObject {
     @Published var lastRunFailed = false
     @Published var approvalRequests: [AssistantApprovalRequest] = []
+    @Published var queuedPromptGroups: [TitermQueuedPromptGroup] = []
+    var onEditQueuedPrompt: ((String, String) -> Void)?
+    var onDeleteQueuedPrompt: ((String) -> Void)?
+    var onSendQueuedPromptNow: ((String) -> Void)?
     @Published var usage: AssistantRunEvent.Usage?
     @Published var usageProvenance: AssistantRunEvent.Provenance?
     @Published var reasoningSummary: String?
     @Published var reasoningIsStreaming = false
     @Published var reasoningRunID = UUID()
+    /// Provider usage attached to completed assistant messages. Live usage is
+    /// also shown in the top bar; this map keeps the per-response metadata in
+    /// the same row as the timestamp after the run finishes.
+    @Published var messageTokenUsage: [String: AssistantRunEvent.TokenCounts] = [:]
+    /// Last provider-reported context snapshot for each concrete model value
+    /// shown by the composer. Unknown models remain unknown rather than being
+    /// assigned a guessed capacity.
+    @Published var modelContextUsages: [String: AssistantContextUsage] = [:]
 
     func setTelemetry(_ telemetry: AssistantRunTelemetrySnapshot) {
         usage = telemetry.usage
@@ -68,6 +80,125 @@ final class AssistantRunPresentationState: ObservableObject {
         reasoningSummary = telemetry.reasoningSummary
         reasoningIsStreaming = telemetry.reasoningIsStreaming
         reasoningRunID = telemetry.runID
+    }
+}
+
+/// Natural-language live status for the compact line above the prompt queue.
+/// The text is intentionally derived from the same model state as the
+/// transcript spinner, so it cannot drift into a second lifecycle machine.
+@MainActor
+enum TitermLiveRunStatus {
+    static func text(
+        model: AIAssistantPanelModel,
+        runState: AssistantRunPresentationState
+    ) -> String? {
+        let actor = displayActor(
+            model.streamingAuthor ?? model.thinkingLabel)
+        let suffix = concurrentSuffix(from: model.thinkingLabel)
+
+        if let approval = runState.approvalRequests.last {
+            return append(
+                actor.map { "\($0) is waiting for approval to use" }
+                    ?? "Waiting for approval to use",
+                suffix: suffix,
+                object: approval.toolName)
+        }
+
+        if let approvalTool = model.tools.last(where: {
+            $0.state == .approvalRequested
+        }) {
+            return append(
+                actor.map { "\($0) is waiting for approval to use" }
+                    ?? "Waiting for approval to use",
+                suffix: suffix,
+                object: approvalTool.name)
+        }
+
+        if let tool = model.tools.last(where: {
+            $0.state == .inputStreaming || $0.state == .inputAvailable
+        }) {
+            return append(
+                actor.map { "\($0) is using" } ?? "Using",
+                suffix: suffix,
+                object: tool.name)
+        }
+
+        if let streamingText = model.streamingText, !streamingText.isEmpty {
+            return append(
+                actor.map { "\($0) is responding" } ?? "Responding",
+                suffix: suffix)
+        }
+
+        guard model.isThinking else { return nil }
+        if let actor {
+            return append("\(actor) is thinking", suffix: suffix)
+        }
+        return append("Thinking", suffix: suffix)
+    }
+
+    private static func displayActor(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let parts = raw.split(separator: "·").map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard let first = parts.first, !first.isEmpty,
+              first.caseInsensitiveCompare("thinking") != .orderedSame
+        else { return nil }
+        return first
+    }
+
+    private static func concurrentSuffix(from label: String) -> String? {
+        let parts = label.split(separator: "·").map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard let thinkingIndex = parts.firstIndex(where: {
+            $0.caseInsensitiveCompare("thinking") == .orderedSame
+        }) else { return nil }
+        let suffix = parts.dropFirst(thinkingIndex + 1)
+            .joined(separator: " · ")
+        return suffix.isEmpty ? nil : suffix
+    }
+
+    private static func append(
+        _ phrase: String,
+        suffix: String?,
+        object: String? = nil
+    ) -> String {
+        let subject = object.map { "\(phrase) \($0)" } ?? phrase
+        let live = subject + "..."
+        return suffix.map { "\(live) · \($0)" } ?? live
+    }
+}
+
+/// The context projection consumed by ShadKit's AIContext control.
+///
+/// maxTokens is only present when a provider reported a capacity. That keeps
+/// the ring honest for Claude/other transports that report turn counts but do
+/// not expose a context window.
+struct AssistantContextUsage: Equatable {
+    let usedTokens: Int
+    let maxTokens: Int
+    let inputTokens: Int?
+    let outputTokens: Int?
+    let reasoningTokens: Int?
+    let cachedTokens: Int?
+    let totalCost: Double?
+    let isEstimated: Bool
+
+    var usedFraction: Double {
+        guard maxTokens > 0 else { return 0 }
+        return min(max(Double(usedTokens) / Double(maxTokens), 0), 1)
+    }
+
+    var aiUsage: AIContextUsage {
+        AIContextUsage(
+            usedTokens: usedTokens,
+            maxTokens: maxTokens,
+            inputTokens: inputTokens,
+            outputTokens: outputTokens,
+            reasoningTokens: reasoningTokens,
+            cachedTokens: cachedTokens,
+            totalCost: totalCost)
     }
 }
 
@@ -85,6 +216,7 @@ struct AssistantRunStatusSnapshot: Equatable {
     let usageLabel: String
     let compactUsageLabel: String
     let usageHelp: String
+    let contextUsage: AssistantContextUsage?
     let costLabel: String?
     let queuedCount: Int
     let enabledAgentCount: Int
@@ -106,7 +238,7 @@ struct AssistantRunStatusSnapshot: Equatable {
             modelLabel = selectedModel
         }
         effortLabel = model.effort ?? "Auto"
-        queuedCount = model.queued.count
+        queuedCount = model.queued.filter { !$0.isRunning }.count
         enabledAgentCount = model.roster.filter(\.isEnabled).count
 
         let terminalTool = model.tools.last {
@@ -141,7 +273,7 @@ struct AssistantRunStatusSnapshot: Equatable {
                 phase = .toolFailed
                 activityLabel = "FAILED \(terminalTool.name)"
             }
-        } else if !model.queued.isEmpty {
+        } else if queuedCount > 0 {
             phase = .queued
             activityLabel = AssistantRunPhase.queued.label
         } else if runState?.lastRunFailed == true {
@@ -183,6 +315,9 @@ struct AssistantRunStatusSnapshot: Equatable {
         } else {
             costLabel = nil
         }
+        contextUsage = Self.makeContextUsage(
+            usage: runState?.usage,
+            estimatedVisibleTokens: estimatedVisibleTokens)
     }
 
     /// Compatibility name retained for focused host tests. The value is an
@@ -256,6 +391,33 @@ struct AssistantRunStatusSnapshot: Equatable {
         return nil
     }
 
+    private static func makeContextUsage(
+        usage: AssistantRunEvent.Usage?,
+        estimatedVisibleTokens: Int
+    ) -> AssistantContextUsage? {
+        guard let usage, let maxTokens = usage.contextWindowTokens, maxTokens > 0
+        else { return nil }
+        let providerUsed = usage.contextUsedTokens
+            ?? usage.lastTokens?.input
+        let usedTokens = max(providerUsed ?? estimatedVisibleTokens, 0)
+        let counts = usage.lastTokens
+        let cached = [counts?.cachedInput, counts?.cacheWriteInput]
+            .compactMap { $0 }
+            .reduce(0, +)
+        let cost = usage.cost.map {
+            NSDecimalNumber(decimal: $0.amount).doubleValue
+        }
+        return AssistantContextUsage(
+            usedTokens: usedTokens,
+            maxTokens: maxTokens,
+            inputTokens: counts?.input,
+            outputTokens: counts?.output,
+            reasoningTokens: counts?.reasoningOutput,
+            cachedTokens: cached == 0 ? nil : cached,
+            totalCost: cost,
+            isEstimated: providerUsed == nil)
+    }
+
     private static func isAutomaticSelection(_ value: String) -> Bool {
         let normalized = value.trimmingCharacters(
             in: .whitespacesAndNewlines).lowercased()
@@ -322,7 +484,7 @@ struct AssistantRunDeck: View {
                 AssistantApprovalDeck(requests: runState.approvalRequests)
                 ShadcnSeparator()
             }
-            AIAssistantPanel(model: model, chrome: chrome)
+            TitermAssistantPanel(model: model, runState: runState, chrome: chrome)
         }
     }
 }
@@ -362,27 +524,53 @@ private struct AssistantApprovalCard: View {
                 AIToolInput(json: input)
             }
             VStack(alignment: .leading, spacing: Space.x2) {
+                HStack(spacing: Space.x1_5) {
+                    ShadcnIconView(ShadcnIcon.shield, size: 13)
+                        .foregroundStyle(palette.primary)
+                    Text("Permission required")
+                        .font(theme.typography.sans(
+                            theme.typography.xs, weight: .semibold))
+                        .foregroundStyle(palette.foreground)
+                    Spacer(minLength: 0)
+                    Text(request.kindLabel)
+                        .font(theme.typography.sans(theme.typography.xs))
+                        .foregroundStyle(palette.mutedForeground)
+                }
                 Text(request.message)
                     .font(theme.typography.sans(theme.typography.sm))
                     .foregroundStyle(palette.foreground)
                     .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: Space.x2) {
-                    Spacer(minLength: 0)
-                    if request.availableDecisions.contains(.deny) {
-                        ShadcnButton("Deny", variant: .outline, size: .small) {
-                            resolve(.deny)
+                HStack(spacing: Space.x1) {
+                    if request.availableDecisions.contains(.allowOnce) {
+                        ShadcnButton(
+                            "Allow once", systemImage: ShadcnIcon.check,
+                            size: .small
+                        ) {
+                            resolve(.allowOnce)
                         }
                     }
                     if request.availableDecisions.contains(.allowSession) {
                         ShadcnButton(
-                            "Allow for session", variant: .secondary, size: .small
+                            "Allow (Session)", systemImage: ShadcnIcon.clock,
+                            variant: .secondary, size: .small
                         ) {
                             resolve(.allowSession)
                         }
                     }
-                    if request.availableDecisions.contains(.allowOnce) {
-                        ShadcnButton("Allow once", size: .small) {
-                            resolve(.allowOnce)
+                    if request.availableDecisions.contains(.allowAlways) {
+                        ShadcnButton(
+                            "Allow Always", systemImage: ShadcnIcon.sparkles,
+                            variant: .secondary, size: .small
+                        ) {
+                            resolve(.allowAlways)
+                        }
+                    }
+                    if request.availableDecisions.contains(.deny) {
+                        ShadcnButton(
+                            "Deny", systemImage: ShadcnIcon.xMark,
+                            variant: .outline, size: .small
+                        ) {
+                            resolve(.deny)
                         }
                     }
                 }
@@ -396,6 +584,17 @@ private struct AssistantApprovalCard: View {
     private func resolve(_ decision: AssistantApprovalDecision) {
         _ = AssistantApprovalBroker.shared.resolve(
             id: request.id, scopeID: request.scopeID, decision: decision)
+    }
+}
+
+private extension AssistantApprovalRequest {
+    var kindLabel: String {
+        switch kind {
+        case .toolUse: "Tool use"
+        case .commandExecution: "Command"
+        case .fileChange: "File change"
+        case .permissions: "Permissions"
+        }
     }
 }
 
@@ -452,7 +651,18 @@ struct AssistantRunTopBarStatus: View {
             if let activityLabel = content.activityLabel {
                 activityBadge(activityLabel, phase: content.phase)
             }
-            statusText(content.usageLabel, help: content.usageHelp)
+            let snapshot = AssistantRunStatusSnapshot(
+                model: model, runState: runState)
+            if let contextUsage = snapshot.contextUsage {
+                AIContext(usage: contextUsage.aiUsage)
+                    .accessibilityLabel("Context usage")
+                    .accessibilityValue(
+                        "\(contextUsage.usedTokens) of \(contextUsage.maxTokens) tokens, "
+                            + "\(Int(contextUsage.usedFraction * 100)) percent")
+                    .help(content.usageHelp)
+            } else {
+                statusText(content.usageLabel, help: content.usageHelp)
+            }
             if includeCost, let costLabel = content.costLabel {
                 statusText(costLabel, help: "Provider-reported run cost")
             }
@@ -496,6 +706,10 @@ final class ShadcnAssistantHost {
     /// Host-fed identity, separate from the eagerly updated SwiftUI binding.
     /// Comparing against `model.activeThreadId` would miss user-driven switches.
     private var lastPresentedThreadID: String?
+    /// Tool calls are live model state while a turn runs, but they also belong
+    /// below the completed answer so the transcript remains useful after the
+    /// composer starts the next turn.
+    private var toolPartsByMessageID: [String: [UIToolPart]] = [:]
 
     init(
         config: AppConfig = AppConfig(),
@@ -561,6 +775,21 @@ final class ShadcnAssistantHost {
 
     func setMessages(_ messages: [AssistantChatMessage]) {
         runState.lastRunFailed = messages.last?.role == "Failure"
+        let messageIDs = Set(messages.indices.map { "turn-\($0)" })
+        toolPartsByMessageID = toolPartsByMessageID.filter {
+            messageIDs.contains($0.key)
+        }
+        if let index = messages.lastIndex(where: { message in
+            let role = message.role.lowercased()
+            return role != "you" && role != "user"
+                && role != "system" && role != "failure"
+        }), !model.tools.isEmpty {
+            toolPartsByMessageID["turn-\(index)"] = model.tools
+        }
+        runState.messageTokenUsage = Dictionary(
+            uniqueKeysWithValues: messages.enumerated().compactMap { index, message in
+                message.tokenUsage.map { ("turn-\(index)", $0) }
+            })
         model.messages = messages.enumerated().map { index, message in
             let role: AIMessageRole
             switch message.role.lowercased() {
@@ -568,10 +797,17 @@ final class ShadcnAssistantHost {
             case "system", "failure": role = .system
             default: role = .assistant
             }
+            var parts: [UIMessagePart] = [
+                .text(id: "text-\(index)", message.text)
+            ]
+            if role == .assistant {
+                parts.append(contentsOf: toolPartsByMessageID["turn-\(index)"]?
+                    .map(UIMessagePart.tool) ?? [])
+            }
             return UIMessage(
                 id: "turn-\(index)",
                 role: role,
-                text: message.text,
+                parts: parts,
                 author: message.author,
                 createdAt: message.createdAt)
         }
@@ -579,13 +815,44 @@ final class ShadcnAssistantHost {
 
     func setRunTelemetry(_ telemetry: AssistantRunTelemetrySnapshot) {
         runState.setTelemetry(telemetry)
+        guard let context = AssistantRunStatusSnapshot(
+            model: model, runState: runState).contextUsage else { return }
+        let key = model.model ?? model.agent
+        guard let key, !key.isEmpty else { return }
+        runState.modelContextUsages[key] = context
     }
 
     func setApprovalRequests(_ requests: [AssistantApprovalRequest]) {
         runState.approvalRequests = requests
     }
 
-    func setQueuedMessages(_ queued: [String]) { model.queued = queued }
+    func setQueuedMessages(_ prompts: [AssistantQueuedPrompt]) {
+        runState.queuedPromptGroups = []
+        model.queued = prompts.enumerated().map { index, prompt in
+            AIAssistantQueuedItem(
+                id: "\(index)|\(prompt.agentLabel ?? "")|\(prompt.text)",
+                text: prompt.text,
+                agentLabel: prompt.agentLabel,
+                isRunning: prompt.isRunning)
+        }
+    }
+
+    func setQueuedPromptGroups(_ groups: [TitermQueuedPromptGroup]) {
+        runState.queuedPromptGroups = groups
+        // Keep the shared model projection in the same one-row shape as the
+        // visible panel. The grouped state remains authoritative for avatars;
+        // this copy feeds status counts and test/host consumers.
+        model.queued = groups.map { group in
+            AIAssistantQueuedItem(
+                id: group.id,
+                text: group.text,
+                agentLabel: group.agents.count == 1 ? group.agents[0].name : nil,
+                isRunning: group.isRunning,
+                detail: group.agents.count > 1
+                    ? "\(group.readCount)/\(group.agents.count) agents read"
+                    : nil)
+        }
+    }
 
     func setStreamingText(_ text: String?) { model.streamingText = text }
 
@@ -626,6 +893,9 @@ final class ShadcnAssistantHost {
     func setThreads(_ threads: [(id: String, title: String)], activeId: String?) {
         if lastPresentedThreadID != activeId {
             model.tools.removeAll()
+            toolPartsByMessageID.removeAll()
+            runState.messageTokenUsage.removeAll()
+            runState.modelContextUsages.removeAll()
         }
         lastPresentedThreadID = activeId
         model.threads = threads.map {

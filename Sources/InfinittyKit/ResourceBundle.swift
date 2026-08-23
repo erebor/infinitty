@@ -9,7 +9,7 @@ extension Bundle {
     ///
     /// SwiftPM's generated `Bundle.module` **traps** (`fatalError`) when the
     /// bundle can't be found, and `scripts/make-app.sh` copies the resource
-    /// *directories* (Logos, Pets, Surfaces) straight into
+    /// *directories* (Fonts, Logos, Pets, Surfaces) straight into
     /// `Contents/Resources` without ever copying
     /// `infinitty_InfinittyKit.bundle`. So in a packaged app every
     /// `Bundle.module` access is a landmine: it only detonates on the code

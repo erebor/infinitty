@@ -846,7 +846,12 @@ final class PetAssistantTests: XCTestCase {
 
         let panel = PetAssistant(config: AppConfig()).makeSidebarPanelView()
         panel.frame = NSRect(x: 0, y: 0, width: 360, height: 600)
-        panel.setQueuedMessages(["second question", "third question"])
+        panel.setQueuedMessages([
+            AssistantQueuedPrompt(
+                text: "second question", agentLabel: nil, isRunning: false),
+            AssistantQueuedPrompt(
+                text: "third question", agentLabel: nil, isRunning: false),
+        ])
         panel.layoutSubtreeIfNeeded()
 
         XCTAssertTrue(panel.composerControlsAreBelowInputForTesting)
@@ -889,6 +894,47 @@ final class PetAssistantTests: XCTestCase {
         XCTAssertEqual(panel.queuedMessagesForTesting, [])
         XCTAssertTrue(panel.transcriptForTesting.hasSuffix("ASSISTANT\nthird answer"))
         XCTAssertFalse(panel.isShowingTypingIndicatorForTesting)
+    }
+
+    func testQueuedPromptCanBeEditedDeletedAndSentNext() {
+        ShadcnChatFeature.overrideForTesting = true
+        defer { ShadcnChatFeature.overrideForTesting = nil }
+
+        var started: [String] = []
+        var completions: [PetAssistant.AskCompletion] = []
+        let assistant = PetAssistant(
+            config: AppConfig(),
+            requestRunner: { request, _, _, completion in
+                started.append(request)
+                completions.append(completion)
+            })
+        let panel = assistant.makeSidebarPanelView()
+
+        panel.submitForTesting("active")
+        panel.submitForTesting("second")
+        panel.submitForTesting("third")
+        let groups = panel.queuedPromptGroupsForTesting
+        XCTAssertEqual(groups.map(\.text), ["second", "third"])
+
+        panel.editQueuedPromptForTesting(groups[0].id, text: "edited second")
+        XCTAssertEqual(
+            panel.queuedPromptGroupsForTesting.map(\.text),
+            ["edited second", "third"])
+        XCTAssertEqual(
+            panel.queuedPromptGroupsForTesting.map(\.id),
+            groups.map(\.id),
+            "editing keeps the queued turn in its original position")
+
+        panel.sendQueuedPromptNowForTesting(groups[1].id)
+        XCTAssertEqual(
+            panel.queuedPromptGroupsForTesting.map(\.text),
+            ["third", "edited second"])
+
+        panel.deleteQueuedPromptForTesting(groups[0].id)
+        XCTAssertEqual(panel.queuedPromptGroupsForTesting.map(\.text), ["third"])
+
+        completions[0]("active answer", [], nil)
+        XCTAssertEqual(started, ["active", "third"])
     }
 
     func testVisibleShadKitStopCancelsActiveAndQueuedWork() {
@@ -2078,7 +2124,10 @@ final class PetAssistantTests: XCTestCase {
 
         let panel = PetAssistant(config: AppConfig()).makeSidebarPanelView()
         panel.frame = .zero
-        panel.setQueuedMessages(["queued visibly"])
+        panel.setQueuedMessages([
+            AssistantQueuedPrompt(
+                text: "queued visibly", agentLabel: nil, isRunning: false),
+        ])
         panel.setThinking(true)
         panel.layoutSubtreeIfNeeded()
 

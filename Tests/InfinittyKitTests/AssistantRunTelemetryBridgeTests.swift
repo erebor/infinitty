@@ -180,6 +180,60 @@ for line in sys.stdin:
         XCTAssertFalse(String(describing: events).contains("PRIVATE"))
     }
 
+    func testClaudePublishesTurnTotalsAndCacheUsage() async throws {
+        let executable = try makePythonExecutable(#"""
+import json
+import sys
+
+for line in sys.stdin:
+    sys.stdout.write(json.dumps({
+        "type": "result",
+        "subtype": "success",
+        "result": "ok",
+        "usage": {
+            "input_tokens": 101,
+            "cache_read_input_tokens": 17,
+            "cache_creation_input_tokens": 3,
+            "output_tokens": 29,
+            "total_tokens": 157,
+            "context_used_tokens": 2000,
+            "context_window_tokens": 8000,
+        },
+    }) + "\n")
+    sys.stdout.flush()
+"""#)
+        defer { try? FileManager.default.removeItem(at: executable.deletingLastPathComponent()) }
+
+        let scope = "claude-telemetry-\(UUID().uuidString)"
+        var events: [AssistantRunEvent] = []
+        let received = expectation(description: "Claude usage telemetry")
+        let subscription = AssistantRunEventBus.subscribe(scopeID: scope) { event in
+            events.append(event)
+            received.fulfill()
+        }
+        defer { subscription.cancel() }
+        let bridge = ClaudeBridge(executableURL: executable)
+        defer { bridge.stop() }
+
+        let reply = try await bridge.turn(
+            prompt: "hello", system: "test", model: "test-model",
+            timeout: 2, conversationID: scope)
+        XCTAssertEqual(reply, "ok")
+        await fulfillment(of: [received], timeout: 2)
+
+        guard case .usage(let usage) = events.first?.update else {
+            return XCTFail("expected Claude usage update")
+        }
+        XCTAssertEqual(
+            usage.lastTokens,
+            AssistantRunEvent.TokenCounts(
+                input: 101, cachedInput: 17, cacheWriteInput: 3,
+                output: 29, total: 157))
+        XCTAssertEqual(usage.contextUsedTokens, 2_000)
+        XCTAssertEqual(usage.contextWindowTokens, 8_000)
+        XCTAssertEqual(events.first?.scopeID, scope)
+    }
+
     func testACPPublishesExactContextCostAndNeverLeaksThoughtChunks() async throws {
         let executable = try makePythonExecutable(#"""
 import json

@@ -105,7 +105,8 @@ final class UtilityPaneView: NSView {
 
     init(
         kind: UtilityPanelKind, contentView: NSView,
-        background: NSColor, blurred: Bool = false
+        background: NSColor, blurred: Bool = false,
+        interfaceFontName: String? = BundledTypography.interfaceFontFamily
     ) {
         self.kind = kind
         self.contentView = contentView
@@ -117,6 +118,7 @@ final class UtilityPaneView: NSView {
         paneHeader.semanticKind = kind.paneHeaderSemanticKind
         paneHeader.title = kind.title
         paneHeader.iconSymbol = kind.symbol
+        paneHeader.applyInterfaceFont(interfaceFontName)
         paneHeader.onFocus = { [weak self] in
             guard let self else { return }
             self.window?.makeFirstResponder(self)
@@ -126,6 +128,7 @@ final class UtilityPaneView: NSView {
         // or the visible outline stops at the bottom of the pane header.
         addSubview(paneOutline, positioned: .above, relativeTo: contentView)
         addSubview(paneHeader, positioned: .above, relativeTo: paneOutline)
+        contentView.applyInterfaceFontRecursively(interfaceFontName)
 
         if kind == .chat {
             newChatButton.image = NSImage(
@@ -172,6 +175,11 @@ final class UtilityPaneView: NSView {
 
     func setChannel(name: String?, color: NSColor?, memberCount: Int) {
         paneHeader.setChannel(name: name, color: color, memberCount: memberCount)
+    }
+
+    func applyInterfaceFont(_ family: String?) {
+        paneHeader.applyInterfaceFont(family)
+        contentView.applyInterfaceFontRecursively(family)
     }
 
     var paneAccentColorForTesting: NSColor { paneOutline.accentColorForTesting }

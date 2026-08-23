@@ -48,6 +48,12 @@ final class CodexApprovalAdapterTests: XCTestCase {
                 params: params,
                 decision: .deny)["decision"] as? String,
             "decline")
+        XCTAssertEqual(
+            CodexApprovalAdapter.response(
+                method: "item/commandExecution/requestApproval",
+                params: params,
+                decision: .allowAlways)["decision"] as? String,
+            "acceptForSession")
     }
 
     func testPermissionResponseReturnsRequestedProfileAtChosenScope() throws {

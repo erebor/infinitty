@@ -55,10 +55,12 @@ final class CodeSegmentedBar: NSView {
     /// Optional SF Symbol name per segment. When present the control renders an
     /// icon + label per tab and uses the neutral raised-pill selection.
     private let icons: [String?]
-    private let font: NSFont
+    private var font: NSFont
     private let fontWeight: NSFont.Weight
+    private var interfaceFontFamily: String?
     private let squared: Bool
     private let neutralSelection: Bool
+    private let minimumWidth: CGFloat
     private var hasIcons: Bool { icons.contains { $0 != nil } }
     private let iconGap: CGFloat = 5
 
@@ -71,15 +73,20 @@ final class CodeSegmentedBar: NSView {
         labels: [String], icons: [String?]? = nil,
         fontSize: CGFloat = NSFont.systemFontSize,
         fontWeight: NSFont.Weight = .semibold,
+        interfaceFontFamily: String? = BundledTypography.interfaceFontFamily,
         initialIndex: Int = 0, squared: Bool = false,
+        minimumWidth: CGFloat = 0,
         neutralSelection: Bool = false
     ) {
         self.labels = labels
         self.icons = icons ?? Array(repeating: nil, count: labels.count)
         self.fontWeight = fontWeight
-        self.font = .systemFont(ofSize: fontSize, weight: fontWeight)
+        self.interfaceFontFamily = interfaceFontFamily
+        self.font = InterfaceTypography.appKitFont(
+            family: interfaceFontFamily, size: fontSize, weight: fontWeight)
         self.selectedIndex = min(max(initialIndex, 0), labels.count - 1)
         self.squared = squared
+        self.minimumWidth = minimumWidth
         self.neutralSelection = neutralSelection
         super.init(frame: .zero)
     }
@@ -90,6 +97,14 @@ final class CodeSegmentedBar: NSView {
     var fontSizeForTesting: CGFloat { font.pointSize }
     var fontWeightForTesting: CGFloat { fontWeight.rawValue }
     var outerCornerRadiusForTesting: CGFloat { squared ? 7 : bounds.height / 2 }
+
+    func applyInterfaceFont(_ family: String?) {
+        interfaceFontFamily = family
+        font = InterfaceTypography.appKitFont(
+            family: family, size: font.pointSize, weight: fontWeight)
+        invalidateIntrinsicContentSize()
+        needsDisplay = true
+    }
 
     private var iconPointSize: CGFloat { font.pointSize + 2 }
 
@@ -119,7 +134,7 @@ final class CodeSegmentedBar: NSView {
             width += max(seg, 64)
         }
         let height = hasIcons ? max(28, font.pointSize * 2.6) : max(22, font.pointSize * 2.1)
-        return NSSize(width: width, height: height)
+        return NSSize(width: max(width, minimumWidth), height: height)
     }
 
     func setSelectedIndex(_ index: Int, notify: Bool = false) {

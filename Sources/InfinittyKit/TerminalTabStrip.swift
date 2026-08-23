@@ -27,8 +27,12 @@ final class TabCommandPaletteViewController: NSViewController,
     private let scroll = NSScrollView()
     private let allItems: [Item]
     private var filteredItems: [Item]
+    private let interfaceFontFamily: String?
 
-    init(titles: [String], selectedIndex: Int) {
+    init(
+        titles: [String], selectedIndex: Int,
+        interfaceFontFamily: String? = BundledTypography.interfaceFontFamily
+    ) {
         var items = [Item(
             title: "New terminal tab", detail: "Create a new main tab",
             symbol: "plus", action: .newTab)]
@@ -41,6 +45,7 @@ final class TabCommandPaletteViewController: NSViewController,
         }
         allItems = items
         filteredItems = items
+        self.interfaceFontFamily = interfaceFontFamily
         super.init(nibName: nil, bundle: nil)
         preferredContentSize = NSSize(width: 380, height: 270)
     }
@@ -57,7 +62,8 @@ final class TabCommandPaletteViewController: NSViewController,
         surface.layer?.masksToBounds = true
 
         searchField.placeholderString = "Search tabs or commands"
-        searchField.font = .systemFont(ofSize: 14, weight: .medium)
+        searchField.font = InterfaceTypography.appKitFont(
+            family: interfaceFontFamily, size: 14, weight: .medium)
         searchField.focusRingType = .none
         searchField.delegate = self
         searchField.target = self
@@ -132,11 +138,13 @@ final class TabCommandPaletteViewController: NSViewController,
         icon.imageScaling = .scaleProportionallyDown
         let title = NSTextField(labelWithString: "")
         title.frame = NSRect(x: 38, y: 17, width: 235, height: 17)
-        title.font = .systemFont(ofSize: 13, weight: .medium)
+        title.font = InterfaceTypography.appKitFont(
+            family: interfaceFontFamily, size: 13, weight: .medium)
         title.lineBreakMode = .byTruncatingTail
         let detail = NSTextField(labelWithString: "")
         detail.frame = NSRect(x: 38, y: 2, width: 235, height: 15)
-        detail.font = .systemFont(ofSize: 10.5)
+        detail.font = InterfaceTypography.appKitFont(
+            family: interfaceFontFamily, size: 10.5)
         detail.textColor = .secondaryLabelColor
         detail.lineBreakMode = .byTruncatingTail
         cell.imageView = icon
@@ -281,6 +289,7 @@ final class TerminalTabStripView: NSView, NSPopoverDelegate {
     private var dragIndex: Int?
     private var dragStart = NSPoint.zero
     private var dragMoved = false
+    private var interfaceFontFamily: String? = BundledTypography.interfaceFontFamily
 
     var isRenaming: Bool { renameEditor != nil }
     var renameEditorFrameForTesting: NSRect? { renameEditor?.frame }
@@ -335,6 +344,18 @@ final class TerminalTabStripView: NSView, NSPopoverDelegate {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    func applyInterfaceFont(_ family: String?) {
+        interfaceFontFamily = family
+        for label in tabTitleLabels {
+            label.font = InterfaceTypography.appKitFont(
+                family: family, size: 13, weight: .regular)
+        }
+        renameEditor?.font = InterfaceTypography.appKitFont(
+            family: family, size: 12, weight: .semibold)
+        searchPopover?.contentViewController?.view.applyInterfaceFontRecursively(family)
+        needsLayout = true
+    }
 
     var titlesForTesting: [String] { titles }
     var selectedIndexForTesting: Int { selectedIndex }
@@ -433,8 +454,9 @@ final class TerminalTabStripView: NSView, NSPopoverDelegate {
                 button.title = ""
                 tabTitleLabels[index].isHidden = false
                 tabTitleLabels[index].stringValue = title
-                tabTitleLabels[index].font = .systemFont(
-                    ofSize: 13, weight: active ? .semibold : .regular)
+                tabTitleLabels[index].font = InterfaceTypography.appKitFont(
+                    family: interfaceFontFamily, size: 13,
+                    weight: active ? .semibold : .regular)
                 tabTitleLabels[index].textColor = active ? .labelColor : .secondaryLabelColor
                 button.contentTintColor = active ? .labelColor : .secondaryLabelColor
                 button.layer?.backgroundColor = NSColor.clear.cgColor
@@ -568,7 +590,8 @@ final class TerminalTabStripView: NSView, NSPopoverDelegate {
         let preferredWidths: [CGFloat] = titles.enumerated().map { index, title in
             guard pins[index] == nil else { return pinWidth }
             let textWidth = ceil(title.size(withAttributes: [
-                .font: NSFont.systemFont(ofSize: 13, weight: .regular),
+                .font: InterfaceTypography.appKitFont(
+                    family: interfaceFontFamily, size: 13, weight: .regular),
             ]).width)
             return min(230, max(160, textWidth + 92))
         }
@@ -689,7 +712,8 @@ final class TerminalTabStripView: NSView, NSPopoverDelegate {
             return
         }
         let palette = TabCommandPaletteViewController(
-            titles: titles, selectedIndex: selectedIndex)
+            titles: titles, selectedIndex: selectedIndex,
+            interfaceFontFamily: interfaceFontFamily)
         let popover = NSPopover()
         popover.contentViewController = palette
         popover.contentSize = palette.preferredContentSize
@@ -730,7 +754,8 @@ final class TerminalTabStripView: NSView, NSPopoverDelegate {
         let editor = TabRenameTextView(frame: renameEditorFrame(at: index))
         editor.string = currentName
         editor.alignment = .center
-        editor.font = .systemFont(ofSize: 12, weight: .semibold)
+        editor.font = InterfaceTypography.appKitFont(
+            family: interfaceFontFamily, size: 12, weight: .semibold)
         editor.textColor = .labelColor
         editor.insertionPointColor = .labelColor
         editor.drawsBackground = false
@@ -973,6 +998,11 @@ final class TerminalChromeView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    func applyInterfaceFont(_ family: String?) {
+        strip.applyInterfaceFont(family)
+        body.applyInterfaceFontRecursively(family)
+    }
 
     override func layout() {
         super.layout()

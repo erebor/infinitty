@@ -192,6 +192,9 @@ private final class BrowserControlOperation {
 public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     override public init() {
         super.init()
+        BundledTypography.registerInterfaceFont()
+        FullDiskAccessAssistant.shared.applyInterfaceFont(config.interfaceFontName)
+        ScreenRecordingPermissionAssistant.shared.applyInterfaceFont(config.interfaceFontName)
         installTitlebarDoubleClickMonitor()
         installModifierHintMonitor()
         installForegroundProcessMonitor()
@@ -429,6 +432,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             }
         }
         CodePalette.apply(config)
+        NSApp.mainMenu?.applyInterfaceFontRecursively(config.interfaceFontName)
         openWindow(cwd: initialWorkingDirectory)
         launchCompleted = true
         watchConfigFile()
@@ -499,7 +503,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         center.alignment = .center
         center.paragraphSpacing = 6
         let base: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 11),
+            .font: InterfaceTypography.appKitFont(
+                family: config.interfaceFontName, size: 11),
             .foregroundColor: NSColor.secondaryLabelColor,
             .paragraphStyle: center,
         ]
@@ -507,7 +512,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             string: "The agent-native GPU terminal for macOS.\nby Jason Kneen\n\n", attributes: base))
         func link(_ text: String, _ url: String) -> NSAttributedString {
             NSAttributedString(string: text, attributes: [
-                .link: url, .font: NSFont.systemFont(ofSize: 11), .paragraphStyle: center,
+                .link: url,
+                .font: InterfaceTypography.appKitFont(
+                    family: config.interfaceFontName, size: 11),
+                .paragraphStyle: center,
             ])
         }
         credits.append(link("infinitty.ai", "https://infinitty.ai"))
@@ -528,7 +536,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         for win in NSApp.windows where win.tabbingIdentifier == "infinitty" {
             guard let content = win.contentView,
                   updateIndicators[ObjectIdentifier(win)] == nil else { continue }
-            let pill = UpdateIndicatorView(version: version)
+            let pill = UpdateIndicatorView(
+                version: version, interfaceFontFamily: config.interfaceFontName)
             pill.onClick = { [weak self] in self?.updater.showPendingPrompt() }
             let topInset = sessions.first { $0.view.window === win }?.renderer.topInsetPoints ?? 0
             pill.place(in: content, topInset: topInset)
@@ -2122,6 +2131,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             chrome.autoresizingMask = [.width, .height]
             chrome.sideTabs = config.sideTabs
             chrome.body.addSubview(session.view)
+            chrome.applyInterfaceFont(config.interfaceFontName)
             chrome.setBacking(
                 color: session.renderer.chromeBackgroundColor
                     .withAlphaComponent(PaneTint.chromeOpacity(config.backgroundOpacity)),
@@ -2134,6 +2144,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 ? wrapInBackgroundBlur(session.view)
                 : session.view
         }
+        session.view.applyInterfaceFont(config.interfaceFontName)
+        window.contentView?.applyInterfaceFontRecursively(config.interfaceFontName)
 
         if customLights, let shape = TrafficLightsView.Shape(rawValue: config.trafficLights) {
             let lights = TrafficLightsView(shape: shape)
@@ -2322,6 +2334,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 systemSymbolName: choice.symbol, accessibilityDescription: choice.title)
             menu.addItem(item)
         }
+        menu.applyInterfaceFontRecursively(config.interfaceFontName)
         pendingSplitContext = (sourceView, vertical)
         menu.popUp(
             positioning: nil,
@@ -2716,7 +2729,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         endPaneDrag(at: point, cancelled: true)
         PaneLog.log("drag begin title=\(title) source=\(ObjectIdentifier(sourceView)) "
             + "point=\(NSStringFromPoint(point))")
-        let badge = PaneDragBadgeView(title: title)
+        let badge = PaneDragBadgeView(
+            title: title, interfaceFontFamily: config.interfaceFontName)
         content.addSubview(badge, positioned: .above, relativeTo: nil)
         paneDragState = PaneDragState(sourceView: sourceView, title: title, badge: badge)
         updatePaneDrag(at: point)
@@ -4148,7 +4162,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
         func label(_ text: String, size: CGFloat, weight: NSFont.Weight) -> NSTextField {
             let field = NSTextField(wrappingLabelWithString: text)
-            field.font = .systemFont(ofSize: size, weight: weight)
+            field.font = InterfaceTypography.appKitFont(
+                family: config.interfaceFontName, size: size, weight: weight)
             field.textColor = .labelColor
             field.maximumNumberOfLines = 0
             field.preferredMaxLayoutWidth = 316
@@ -5105,6 +5120,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 : (color?.isEqual(tabTints[id]) == true ? .on : .off)
             item.representedObject = TabPinColorChoice(window: tabWin, color: color)
         }
+        menu.applyInterfaceFontRecursively(config.interfaceFontName)
         return menu
     }
 
@@ -5225,7 +5241,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             browserController = nil
             contentView = controller.view
         case .browser:
-            let controller = BrowserPaneController()
+            let controller = BrowserPaneController(config: config)
             codeController = nil
             browserController = controller
             contentView = controller.view
@@ -5236,7 +5252,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             kind: kind,
             contentView: contentView,
             background: background,
-            blurred: config.backgroundBlur)
+            blurred: config.backgroundBlur,
+            interfaceFontName: config.interfaceFontName)
         let ledgerID: String
         switch kind {
         case .browser:
@@ -5456,7 +5473,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private func openSurfacePanel(
         _ request: AgentSurfaceRequest, for session: TerminalSession
     ) -> String {
-        let controller = SurfacePaneController(request: request)
+        let controller = SurfacePaneController(
+            request: request,
+            interfaceFontName: config.interfaceFontName,
+            interfaceFontSize: config.interfaceFontSize)
         let ledgerID = "surface-\(nextSurfaceLedgerID)"
         nextSurfaceLedgerID += 1
         controller.onUIEvent = { [weak self] payload in
@@ -5506,7 +5526,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         guard let win = session.view.window else { return "error: pane has no window" }
         let pane = UtilityPaneView(
             kind: .surface, contentView: controller.view,
-            background: .clear, blurred: false)
+            background: .clear, blurred: false,
+            interfaceFontName: config.interfaceFontName)
         if let title = request.title { pane.paneHeader.title = title }
         let record = UtilityPanelRecord(surface: controller, pane: pane, ledgerID: ledgerID)
         record.ownerWindow = win
@@ -7175,6 +7196,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         config = AppConfig.load()
         if config.mcpAutoRegister { _ = MCPConfiguration.registerIfNeeded() }
         CodePalette.apply(config)
+        NSApp.mainMenu?.applyInterfaceFontRecursively(config.interfaceFontName)
+        FullDiskAccessAssistant.shared.applyInterfaceFont(config.interfaceFontName)
+        ScreenRecordingPermissionAssistant.shared.applyInterfaceFont(config.interfaceFontName)
         configureSessionNotch()
         quickTerminal.applyConfig(config)
         configureQuickTerminalHotKey()
@@ -7189,12 +7213,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         where updatedAssistants.insert(ObjectIdentifier(assistant)).inserted {
             assistant.applyConfig(config)
         }
+        (settings as? SettingsWindowController)?.applyInterfaceFont(
+            config.interfaceFontName)
+        settings?.window?.contentView?.applyInterfaceFontRecursively(config.interfaceFontName)
         var windows = Set<NSWindow>()
         for s in sessions {
             let scale = s.view.window?.backingScaleFactor
                 ?? NSScreen.main?.backingScaleFactor ?? 2
             s.renderer.applyConfig(config, scale: scale)
             s.applyMarkdownConfig(config)
+            s.view.applyInterfaceFont(config.interfaceFontName)
             s.view.needsLayout = true // re-derives cols/rows from new metrics
             s.terminal.touch()
             if let win = s.view.window { windows.insert(win) }
@@ -7209,11 +7237,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                         PaneTint.chromeOpacity(config.backgroundOpacity)),
                     blur: config.backgroundBlur)
                 utilityPanels[ObjectIdentifier(win)]?.forEach {
+                    $0.pane.applyInterfaceFont(config.interfaceFontName)
+                    $0.controller?.applyConfig(config)
+                    $0.browser?.applyConfig(config)
+                    $0.surface?.applyConfig(config)
                     $0.pane.updateSurface(
                         background: color.withAlphaComponent(config.backgroundOpacity),
                         blurred: config.backgroundBlur)
                 }
             }
+            terminalChromes[ObjectIdentifier(win)]?.applyInterfaceFont(
+                config.interfaceFontName)
+            win.contentView?.applyInterfaceFontRecursively(config.interfaceFontName)
             applyTabTint(to: win)
             refreshTabStrips(in: win)
         }
@@ -7512,6 +7547,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         windowItem.submenu = windowMenu
         NSApp.windowsMenu = windowMenu
 
+        main.applyInterfaceFontRecursively(BundledTypography.interfaceFontFamily)
         return main
     }
 }

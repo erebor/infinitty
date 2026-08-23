@@ -26,13 +26,29 @@ final class ACPApprovalAdapterTests: XCTestCase {
         XCTAssertEqual(request.kind, .commandExecution)
         XCTAssertEqual(request.toolName, "Run focused tests")
         XCTAssertEqual(
-            request.availableDecisions, [.allowOnce, .allowSession, .deny])
+            request.availableDecisions, [.allowOnce, .allowAlways, .deny])
         XCTAssertTrue(request.input?.contains("swift test --filter ACP") == true)
 
         let response = ACPApprovalAdapter.response(
             params: params, decision: .allowSession)
         let outcome = try XCTUnwrap(response["outcome"] as? [String: String])
         XCTAssertEqual(outcome["outcome"], "selected")
+        XCTAssertEqual(outcome["optionId"], "always")
+    }
+
+    func testAllowAlwaysSelectsNativePersistentOption() throws {
+        let params: [String: Any] = [
+            "toolCall": ["toolCallId": "tool-always"],
+            "options": [
+                ["optionId": "once", "name": "Allow once", "kind": "allow_once"],
+                ["optionId": "always", "name": "Allow always", "kind": "allow_always"],
+                ["optionId": "no", "name": "Reject", "kind": "reject_once"],
+            ],
+        ]
+
+        let response = ACPApprovalAdapter.response(
+            params: params, decision: .allowAlways)
+        let outcome = try XCTUnwrap(response["outcome"] as? [String: String])
         XCTAssertEqual(outcome["optionId"], "always")
     }
 

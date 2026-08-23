@@ -167,10 +167,10 @@ final class ProviderDiscoveryTests: XCTestCase {
                   approval.provider == "Amp",
                   approval.kind == .commandExecution,
                   approval.toolName == "Bash",
-                  approval.input?.contains("swift test") == true,
-                  approval.availableDecisions == [
-                    .allowOnce, .allowSession, .deny,
-                  ] else {
+                approval.input?.contains("swift test") == true,
+                approval.availableDecisions == [
+                    .allowOnce, .allowSession, .allowAlways, .deny,
+                ] else {
                 return AssistantApprovalControlCodec.response(
                     error: "invalid Amp approval payload")
             }

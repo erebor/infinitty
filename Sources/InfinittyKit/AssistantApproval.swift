@@ -2,9 +2,10 @@ import Foundation
 
 /// The decisions Infinitty can return through a provider's native approval
 /// protocol. A request advertises the subset its provider can actually honor.
-enum AssistantApprovalDecision: String, CaseIterable, Sendable, Equatable {
+enum AssistantApprovalDecision: String, CaseIterable, Sendable, Equatable, Hashable {
     case allowOnce = "allow-once"
     case allowSession = "allow-session"
+    case allowAlways = "allow-always"
     case deny
     case cancel
 }
@@ -65,6 +66,10 @@ struct AssistantApprovalRequest: Identifiable, Sendable, Equatable {
 
     var supportsSessionApproval: Bool {
         availableDecisions.contains(.allowSession)
+    }
+
+    var supportsAlwaysApproval: Bool {
+        availableDecisions.contains(.allowAlways)
     }
 
     private static func normalizedDecisions(
@@ -218,7 +223,7 @@ final class AssistantApprovalBroker: @unchecked Sendable {
 
     private let lock = NSLock()
     private var pendingByID: [String: Pending] = [:]
-    private var sessionGrants = Set<SessionGrant>()
+    private var sessionGrants: [SessionGrant: AssistantApprovalDecision] = [:]
 
     init() {}
 
@@ -252,8 +257,8 @@ final class AssistantApprovalBroker: @unchecked Sendable {
         var inserted: Pending?
 
         lock.lock()
-        if sessionGrants.contains(grant) {
-            immediateDecision = .allowSession
+        if let grantedDecision = sessionGrants[grant] {
+            immediateDecision = grantedDecision
         } else if pendingByID[request.id] != nil {
             immediateDecision = .deny
         } else {
@@ -294,8 +299,8 @@ final class AssistantApprovalBroker: @unchecked Sendable {
         if let pending = pendingByID[id], pending.request.scopeID == scopeID,
            pending.request.availableDecisions.contains(decision) {
             result = pendingByID.removeValue(forKey: id)
-            if decision == .allowSession {
-                sessionGrants.insert(sessionGrant(for: pending.request))
+            if decision == .allowSession || decision == .allowAlways {
+                sessionGrants[sessionGrant(for: pending.request)] = decision
             }
         } else {
             result = nil
@@ -319,7 +324,9 @@ final class AssistantApprovalBroker: @unchecked Sendable {
             value.request.scopeID == scopeID ? key : nil
         }
         removed = ids.compactMap { pendingByID.removeValue(forKey: $0) }
-        sessionGrants = sessionGrants.filter { $0.scopeID != scopeID }
+        sessionGrants = sessionGrants.filter { entry in
+            entry.key.scopeID != scopeID
+        }
         lock.unlock()
 
         for pending in removed {
