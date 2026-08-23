@@ -386,6 +386,21 @@ swift build -c release --arch arm64 --arch x86_64
 ./scripts/ship-signed.sh X.Y.Z
 ```
 
+To build the DMG locally without Actions or GitHub authentication:
+
+```sh
+VERSION=X.Y.Z
+swift build -c release --arch arm64 --arch x86_64 -debug-info-format none
+BIN=.build/out/Products/Release
+scripts/make-app.sh "$BIN" "$VERSION" dist
+scripts/make-dmg.sh "dist/Infinitty.app" "$VERSION"
+```
+
+This creates `Infinitty-$VERSION.dmg` in the repository root. GitHub
+authentication is only required when uploading the finished artifacts. The
+packaging script automatically falls back to an HFS hybrid payload when
+`hdiutil create` cannot allocate a temporary device.
+
 Requires macOS 14+ and Xcode command line tools. `$SHELL` is spawned as a
 login shell with `TERM=xterm-256color` and `COLORTERM=truecolor`.
 
