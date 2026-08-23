@@ -16,6 +16,7 @@ class PermissionAssistant {
 
     let settingsURL: URL
     let defaultsKey: String
+    private var interfaceFontFamily: String? = BundledTypography.interfaceFontFamily
 
     private let title: String
     private let detail: String
@@ -41,6 +42,11 @@ class PermissionAssistant {
 
     /// Whether macOS currently grants the permission. Subclasses override.
     var isGranted: Bool { true }
+
+    func applyInterfaceFont(_ family: String?) {
+        interfaceFontFamily = family
+        panel?.contentView?.applyInterfaceFontRecursively(family)
+    }
 
     static func isDraggableAppURL(_ url: URL) -> Bool {
         guard url.pathExtension.lowercased() == "app" else { return false }
@@ -87,6 +93,7 @@ class PermissionAssistant {
             detail: detail,
             accessibilityLabel: accessibilityLabel
         )
+        content.applyInterfaceFontRecursively(interfaceFontFamily)
         content.onClose = { [weak assistantPanel] in
             assistantPanel?.orderOut(nil)
         }

@@ -44,9 +44,12 @@ enum PaneTodoParser {
 final class PaneTodoListView: NSView {
     static let width: CGFloat = 300
 
-    init(todos: [PaneTodo]) {
+    init(
+        todos: [PaneTodo],
+        interfaceFontFamily: String? = BundledTypography.interfaceFontFamily
+    ) {
         super.init(frame: .zero)
-        let rows = todos.map { Self.row(for: $0) }
+        let rows = todos.map { Self.row(for: $0, interfaceFontFamily: interfaceFontFamily) }
         let stack = NSStackView(views: rows)
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -65,7 +68,7 @@ final class PaneTodoListView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    private static func row(for todo: PaneTodo) -> NSView {
+    private static func row(for todo: PaneTodo, interfaceFontFamily: String?) -> NSView {
         let symbol = todo.done
             ? "checkmark.circle.fill"
             : todo.active ? "circle.inset.filled" : "circle"
@@ -79,7 +82,10 @@ final class PaneTodoListView: NSView {
         icon.translatesAutoresizingMaskIntoConstraints = false
 
         let label = NSTextField(wrappingLabelWithString: todo.text)
-        label.font = .systemFont(ofSize: 12, weight: todo.active ? .semibold : .regular)
+        label.font = InterfaceTypography.appKitFont(
+            family: interfaceFontFamily,
+            size: 12,
+            weight: todo.active ? .semibold : .regular)
         label.textColor = todo.done
             ? NSColor.secondaryLabelColor.withAlphaComponent(0.7)
             : .labelColor

@@ -793,6 +793,13 @@ final class ClaudeBridge: @unchecked Sendable {
         else { return }
         currentTurnID = nil
         onPartial = nil
+        if let usage = Self.runUsage(from: event) {
+            AssistantRunEventBus.publish(
+                AssistantRunEvent(
+                    provenance: .providerReported,
+                    update: .usage(usage),
+                    scopeID: eventScopeID))
+        }
         let subtype = event["subtype"] as? String ?? ""
         let dt = ProcessInfo.processInfo.systemUptime - turnStartUptime
         PetLog.log(String(format: "ClaudeBridge.turn DONE in %.1fs subtype=%@", dt, subtype))
@@ -820,6 +827,54 @@ final class ClaudeBridge: @unchecked Sendable {
                 ?? "Claude finished with subtype \(subtype)."
             continuation.resume(throwing: ClaudeBridgeError.rpcError(msg))
         }
+    }
+
+    /// Claude Code has emitted both snake_case and camelCase usage keys over
+    /// its stream-json versions. Keep this parser tolerant, but only publish
+    /// values the provider actually supplied; context capacity remains nil
+    /// unless Claude reports it explicitly.
+    private static func runUsage(
+        from event: [String: Any]
+    ) -> AssistantRunEvent.Usage? {
+        let usage = (event["usage"] as? [String: Any])
+            ?? (event["result"] as? [String: Any])?["usage"] as? [String: Any]
+        guard let usage else { return nil }
+
+        let last = AssistantRunEvent.TokenCounts(
+            input: integer(usage["input_tokens"] ?? usage["inputTokens"]),
+            cachedInput: integer(
+                usage["cache_read_input_tokens"] ?? usage["cachedInputTokens"]),
+            cacheWriteInput: integer(
+                usage["cache_creation_input_tokens"] ?? usage["cacheWriteInputTokens"]),
+            output: integer(usage["output_tokens"] ?? usage["outputTokens"]),
+            reasoningOutput: integer(
+                usage["reasoning_output_tokens"] ?? usage["reasoningOutputTokens"]),
+            total: integer(usage["total_tokens"] ?? usage["totalTokens"]))
+        let hasTokens = last.input != nil || last.cachedInput != nil
+            || last.cacheWriteInput != nil || last.output != nil
+            || last.reasoningOutput != nil || last.total != nil
+        let contextUsed = integer(
+            usage["context_used_tokens"] ?? usage["contextUsedTokens"])
+        let contextWindow = integer(
+            usage["context_window_tokens"] ?? usage["contextWindowTokens"])
+        guard hasTokens || contextUsed != nil || contextWindow != nil else {
+            return nil
+        }
+        return AssistantRunEvent.Usage(
+            lastTokens: hasTokens ? last : nil,
+            contextUsedTokens: contextUsed,
+            contextWindowTokens: contextWindow)
+    }
+
+    private static func integer(_ value: Any?) -> Int? {
+        if let value = value as? Int { return value }
+        guard let number = value as? NSNumber else { return nil }
+        let double = number.doubleValue
+        guard double.isFinite, double.rounded() == double,
+              double >= Double(Int.min), double <= Double(Int.max) else {
+            return nil
+        }
+        return Int(double)
     }
 }
 

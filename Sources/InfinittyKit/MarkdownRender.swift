@@ -8,11 +8,19 @@ enum MarkdownRender {
     enum Style { case preview, chat }
 
     static func attributed(
-        _ markdown: String, width: CGFloat = 420, style: Style = .preview
+        _ markdown: String,
+        width: CGFloat = 420,
+        style: Style = .preview,
+        bodySize: CGFloat? = nil,
+        bodyFontName: String? = nil
     ) -> NSAttributedString {
-        let bodySize: CGFloat = style == .chat ? NSFont.systemFontSize : 12
-        let body = NSFont.systemFont(ofSize: bodySize)
-        let mono = NSFont.monospacedSystemFont(ofSize: bodySize - 1, weight: .regular)
+        let resolvedBodySize = bodySize.flatMap { value in
+            value.isFinite && value > 0 ? value : nil
+        } ?? (style == .chat ? NSFont.systemFontSize : 12)
+        let body = InterfaceTypography.appKitFont(
+            family: bodyFontName, size: resolvedBodySize)
+        let mono = NSFont.monospacedSystemFont(
+            ofSize: max(resolvedBodySize - 1, 1), weight: .regular)
         let text = style == .chat ? NSColor(white: 0.94, alpha: 1) : NSColor.labelColor
         let dim = style == .chat ? NSColor(white: 0.88, alpha: 1) : NSColor.secondaryLabelColor
         let codeBG = style == .chat
@@ -79,13 +87,17 @@ enum MarkdownRender {
                 appendTable(
                     header: header, rows: rows, alignments: alignments,
                     to: out, body: body, mono: mono, text: text, dim: dim,
-                    codeBG: codeBG, style: style, paragraph: para)
+                    codeBG: codeBG, style: style, bodyFontName: bodyFontName,
+                    paragraph: para)
                 continue
             }
 
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             if line.isEmpty {
-                out.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 4)]))
+                out.append(NSAttributedString(string: "\n", attributes: [
+                    .font: InterfaceTypography.appKitFont(
+                        family: bodyFontName, size: 4),
+                ]))
                 lineIndex += 1
                 continue
             }
@@ -93,9 +105,12 @@ enum MarkdownRender {
             // Headers
             if let hashes = line.range(of: "^#{1,6} ", options: .regularExpression) {
                 let level = line.distance(from: line.startIndex, to: hashes.upperBound) - 1
-                let size: CGFloat = level <= 1 ? bodySize + 3 : level == 2 ? bodySize + 1.5 : bodySize + 0.5
+                let size: CGFloat = level <= 1
+                    ? resolvedBodySize + 3
+                    : level == 2 ? resolvedBodySize + 1.5 : resolvedBodySize + 0.5
                 let content = String(line[hashes.upperBound...])
-                out.append(inline(content, base: NSFont.boldSystemFont(ofSize: size),
+                out.append(inline(content, base: InterfaceTypography.appKitFont(
+                    family: bodyFontName, size: size, weight: .bold),
                     color: text, mono: mono, codeBG: codeBG, paragraph: para(6)))
                 out.append(NSAttributedString(string: "\n"))
                 lineIndex += 1
@@ -131,7 +146,8 @@ enum MarkdownRender {
             }
             if line == "---" || line == "***" {
                 out.append(NSAttributedString(string: "────────────────\n", attributes: [
-                    .font: NSFont.systemFont(ofSize: 9),
+                    .font: InterfaceTypography.appKitFont(
+                        family: bodyFontName, size: 9),
                     .foregroundColor: NSColor.separatorColor,
                     .paragraphStyle: para(6),
                 ]))
@@ -238,6 +254,7 @@ enum MarkdownRender {
         header: [String], rows: [[String]], alignments: [NSTextAlignment],
         to output: NSMutableAttributedString, body: NSFont, mono: NSFont,
         text: NSColor, dim: NSColor, codeBG: NSColor, style: Style,
+        bodyFontName: String?,
         paragraph: (CGFloat, CGFloat) -> NSParagraphStyle
     ) {
         let table = NSTextTable()
@@ -267,7 +284,8 @@ enum MarkdownRender {
                 let isHeader = rowIndex == 0
                 let cellText = row[column]
                 let base = isHeader
-                    ? NSFont.monospacedSystemFont(ofSize: body.pointSize - 1, weight: .bold)
+                    ? InterfaceTypography.appKitFont(
+                        family: bodyFontName, size: body.pointSize - 1, weight: .bold)
                     : mono
                 let color = isHeader ? text : dim
                 let attributedCell = NSMutableAttributedString(attributedString: inline(

@@ -127,6 +127,14 @@ final class ShadcnChatTranscriptTests: XCTestCase {
         XCTAssertEqual(host.model.messageFontSize, 20)
     }
 
+    func testChatMessageTextUsesConfiguredInterfaceSize() {
+        XCTAssertEqual(TitermChatTypography.messageSize(for: 12), 12)
+        XCTAssertEqual(TitermChatTypography.messageSize(for: 18), 18)
+        XCTAssertEqual(
+            TitermChatTypography.messageSize(for: 0),
+            TitermChatTypography.defaultMessageSize)
+    }
+
     func testAssistantHostUsesExternalCompactTitermChrome() {
         let standalone = ShadcnAssistantHost()
         XCTAssertFalse(standalone.chrome.showsHeader)
@@ -140,6 +148,92 @@ final class ShadcnChatTranscriptTests: XCTestCase {
             hasExternalNewChatAction: true)
         XCTAssertTrue(utilityPaneHost.chrome.hasExternalNewChatAction)
         XCTAssertEqual(utilityPaneHost.newChatActionCountForTesting, 0)
+    }
+
+    func testCompletedToolPartsStayOnTheAssistantRowAfterTheNextTurnStarts() {
+        let host = ShadcnAssistantHost()
+        host.setThreads([(id: "A", title: "Thread A")], activeId: "A")
+        let messages = [
+            AssistantChatMessage(role: "You", text: "inspect the files"),
+            AssistantChatMessage(role: "Claude", text: "Done."),
+        ]
+
+        host.setThinking(true, label: "Thinking")
+        host.applyToolEvent(AssistantToolEvent(
+            id: "tool-1", name: "Read", state: .running,
+            input: #"{"path":"Sources"}"#))
+        host.applyToolEvent(AssistantToolEvent(
+            id: "tool-1", name: "", state: .completed,
+            output: "Sources listed"))
+        host.setThinking(false, label: nil)
+        host.setMessages(messages)
+
+        func tools(in host: ShadcnAssistantHost) -> [UIToolPart] {
+            host.model.messages.last?.parts.compactMap { part in
+                guard case let .tool(tool) = part else { return nil }
+                return tool
+            } ?? []
+        }
+
+        XCTAssertEqual(tools(in: host).map(\.name), ["Read"])
+        XCTAssertEqual(tools(in: host).first?.output, "Sources listed")
+
+        // The next live turn clears only the composer-side list. Rebuilding
+        // the transcript must keep the finished card on its response row.
+        host.setThinking(true, label: "Thinking")
+        host.setMessages(messages)
+        XCTAssertEqual(tools(in: host).map(\.name), ["Read"])
+    }
+
+    func testHostKeepsProviderTokenBreakdownWithTheResponseIdentity() {
+        let usage = AssistantRunEvent.TokenCounts(
+            input: 101, cachedInput: 17, cacheWriteInput: 3,
+            output: 29, reasoningOutput: 7, total: 157)
+        let host = ShadcnAssistantHost()
+        host.setMessages([
+            AssistantChatMessage(role: "You", text: "hello"),
+            AssistantChatMessage(
+                role: "Assistant", text: "answer", tokenUsage: usage),
+        ])
+
+        XCTAssertEqual(host.runState.messageTokenUsage["turn-1"], usage)
+        XCTAssertNil(host.runState.messageTokenUsage["turn-0"])
+    }
+
+    func testResponseCacheMetricIsAHitPercentageOfInputTokens() {
+        XCTAssertEqual(
+            TitermTokenMetrics.cacheHitPercentage(
+                for: AssistantRunEvent.TokenCounts(input: 200, cachedInput: 50)),
+            25)
+        XCTAssertEqual(
+            TitermTokenMetrics.cacheHitPercentage(
+                for: AssistantRunEvent.TokenCounts(input: 200, cachedInput: 300)),
+            100)
+        XCTAssertNil(
+            TitermTokenMetrics.cacheHitPercentage(
+                for: AssistantRunEvent.TokenCounts(input: 0, cachedInput: 1)))
+    }
+
+    func testHostRetainsContextUsageByConcreteModelForTheModelPopup() {
+        let host = ShadcnAssistantHost()
+        host.setModels(
+            [(value: "Claude · Sonnet", label: "Sonnet"),
+             (value: "Codex · Sol", label: "Sol")],
+            selected: "Claude · Sonnet")
+        var telemetry = AssistantRunTelemetrySnapshot()
+        telemetry.beginRun()
+        telemetry.apply(AssistantRunEvent(
+            provenance: .providerReported,
+            update: .usage(AssistantRunEvent.Usage(
+                lastTokens: AssistantRunEvent.TokenCounts(input: 200),
+                contextUsedTokens: 1_000,
+                contextWindowTokens: 4_000))))
+        host.setRunTelemetry(telemetry)
+
+        XCTAssertEqual(
+            host.runState.modelContextUsages["Claude · Sonnet"]?.usedTokens,
+            1_000)
+        XCTAssertNil(host.runState.modelContextUsages["Codex · Sol"])
     }
 
     func testHostAppearanceRefreshPreservesThreadCallback() {

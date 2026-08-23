@@ -17,6 +17,7 @@ final class ShadcnTranscriptModel: ObservableObject {
     @Published var streamingAuthor: String?
     @Published var isThinking = false
     @Published var thinkingLabel = "Thinking"
+    @Published var messageFontSize = TitermChatTypography.defaultMessageSize
     /// Tool calls for the turn in flight, in the order they started.
     @Published var tools: [UIToolPart] = []
 
@@ -26,7 +27,7 @@ final class ShadcnTranscriptModel: ObservableObject {
         messages.count &* 100_000
             &+ (streamingText?.count ?? 0)
             &+ (isThinking ? 1 : 0)
-            &+ tools.count
+            &+ ToolCallGroupProjection.streamToken(for: tools)
     }
 
     /// Folds a bridge event into the live tool list. A result carries no name,
@@ -83,28 +84,20 @@ private struct ShadcnTranscriptView: View {
     var body: some View {
         AIConversation(streamToken: model.streamToken) {
             ForEach(model.messages) { message in
-                AIMessageView(message: message, onCopy: { copy($0.text) })
-            }
-
-            // Tool calls for the turn in flight, above the answer they feed.
-            if !model.tools.isEmpty {
-                AIMessage(.assistant) {
-                    ForEach(model.tools) { tool in
-                        AITool(name: tool.name, state: tool.state) {
-                            if let input = tool.input { AIToolInput(json: input) }
-                            AIToolOutput(output: tool.output, errorText: tool.errorText)
-                        }
-                    }
-                }
+                TitermMessageView(
+                    message: message,
+                    messageFontSize: model.messageFontSize,
+                    onCopy: { copy($0.text) })
             }
 
             // The in-flight answer. Rendered as a normal assistant turn so
             // markdown, lists and code blocks appear as they stream.
             if let streamingText, !streamingText.isEmpty {
-                AIMessageView(
+                TitermMessageView(
                     message: UIMessage(
                         id: "in-flight", role: .assistant, text: streamingText,
-                        author: model.streamingAuthor)
+                        author: model.streamingAuthor),
+                    messageFontSize: model.messageFontSize
                 )
             } else if model.isThinking {
                 AIMessage(.assistant) {
@@ -135,6 +128,15 @@ final class ShadcnTranscriptHostView: NSView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        installHost(config: AppConfig())
+    }
+
+    init(config: AppConfig) {
+        super.init(frame: .zero)
+        installHost(config: config)
+    }
+
+    private func installHost(config: AppConfig) {
         let root = ShadcnTranscriptView(model: model)
             // The assistant panel is a dark surface, so the palette is pinned
             // rather than following the system appearance.
@@ -144,7 +146,7 @@ final class ShadcnTranscriptHostView: NSView {
             // then shrinks once content arrives.
             // Editable controls should use the normal type ramp. The compact
             // ramp makes input text inherit its smallest token.
-            .shadcnTheme(ShadcnTheme())
+            .shadcnTheme(UISurfaceTheme.theme(for: config))
 
         let hosting = NSHostingView(rootView: AnyView(root))
         hosting.translatesAutoresizingMaskIntoConstraints = false
@@ -172,6 +174,12 @@ final class ShadcnTranscriptHostView: NSView {
 
     func setStreamingAuthor(_ author: String?) {
         MainActor.assumeIsolated { model.streamingAuthor = author }
+    }
+
+    func setMessageFontSize(_ size: CGFloat) {
+        MainActor.assumeIsolated {
+            model.messageFontSize = TitermChatTypography.messageSize(for: size)
+        }
     }
 
     func setThinking(_ thinking: Bool, label: String?) {

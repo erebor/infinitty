@@ -94,13 +94,29 @@ struct AgentSurfaceRequest: Equatable {
 final class SurfacePaneController: NSObject, WKScriptMessageHandler {
     private(set) var view: NSView = NSView()
     private weak var webView: WKWebView?
+    private weak var markdownTextView: NSTextView?
+    private let markdownSource: String?
+    private var interfaceFontName: String?
+    private var interfaceFontSize: CGFloat
     var onUIEvent: (([String: Any]) -> Void)?
 
-    init(request: AgentSurfaceRequest) {
+    init(
+        request: AgentSurfaceRequest,
+        interfaceFontName: String? = BundledTypography.interfaceFontFamily,
+        interfaceFontSize: CGFloat = InterfaceTypography.defaultPointSize
+    ) {
+        self.interfaceFontName = interfaceFontName
+        self.interfaceFontSize = interfaceFontSize
+        self.markdownSource = request.kind == .markdown ? request.content : nil
         super.init()
         switch request.kind {
         case .markdown:
-            view = Self.markdownView(request.content)
+            let markdown = Self.markdownView(
+                request.content,
+                bodyFontName: interfaceFontName,
+                bodySize: interfaceFontSize)
+            markdownTextView = markdown.textView
+            view = markdown.view
         case .html:
             let web = makeWebView()
             web.loadHTMLString(request.content, baseURL: nil)
@@ -139,14 +155,20 @@ final class SurfacePaneController: NSObject, WKScriptMessageHandler {
         return String(data: data, encoding: .utf8)
     }()
 
-    private static func markdownView(_ markdown: String) -> NSView {
+    private static func markdownView(
+        _ markdown: String,
+        bodyFontName: String?,
+        bodySize: CGFloat
+    ) -> (view: NSView, textView: NSTextView) {
         let text = NSTextView()
         text.isEditable = false
         text.isSelectable = true
         text.drawsBackground = false
         text.textContainerInset = NSSize(width: 14, height: 14)
         text.textStorage?.setAttributedString(
-            MarkdownRender.attributed(markdown, style: .chat))
+            MarkdownRender.attributed(
+                markdown, style: .chat, bodySize: bodySize,
+                bodyFontName: bodyFontName))
         text.autoresizingMask = [.width]
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
@@ -156,7 +178,21 @@ final class SurfacePaneController: NSObject, WKScriptMessageHandler {
         text.isVerticallyResizable = true
         text.isHorizontallyResizable = false
         text.textContainer?.widthTracksTextView = true
-        return scroll
+        return (scroll, text)
+    }
+
+    func applyConfig(_ config: AppConfig) {
+        interfaceFontName = config.interfaceFontName
+        interfaceFontSize = config.interfaceFontSize
+        if let markdownSource, let markdownTextView {
+            let width = markdownTextView.enclosingScrollView?.contentSize.width ?? 420
+            markdownTextView.textStorage?.setAttributedString(
+                MarkdownRender.attributed(
+                    markdownSource, width: width, style: .chat,
+                    bodySize: interfaceFontSize,
+                    bodyFontName: interfaceFontName))
+        }
+        view.applyInterfaceFontRecursively(interfaceFontName)
     }
 
     /// MCP-UI content calls postMessage(window.parent, {type: "tool"|"intent"|

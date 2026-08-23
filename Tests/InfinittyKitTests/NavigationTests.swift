@@ -778,6 +778,14 @@ final class NavigationTests: XCTestCase {
         XCTAssertEqual(header.accessibilityLabel(), "Terminal pane: fish")
         XCTAssertEqual(header.splitRightAccessibilityLabelForTesting, "Split pane right")
         XCTAssertEqual(header.splitDownAccessibilityLabelForTesting, "Split pane down")
+        header.applyInterfaceFont(BundledTypography.interfaceFontFamily)
+        XCTAssertTrue(
+            header.subviews
+                .compactMap { $0 as? NSButton }
+                .allSatisfy {
+                    $0.title.isEmpty && $0.attributedTitle.string.isEmpty
+                },
+            "Icon-only pane controls must not expose AppKit's default Button title.")
         // Assert the shared axis rather than fixed offsets, so changing
         // `PaneHeaderView.height` can't silently leave one control behind.
         let axis = PaneHeaderView.height / 2

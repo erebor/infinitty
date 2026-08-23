@@ -3,6 +3,17 @@ import Foundation
 /// Append-only tracer for the pet-assistant ask path, so a GUI-only failure
 /// ("I hit send, nothing happens") leaves evidence in /tmp/infinitty-pet.log.
 /// Best-effort — never throws, never blocks the UI meaningfully.
+/// One row of the visible prompt queue.
+///
+/// A single user turn can fan out to several agents, so a bare string cannot
+/// tell the copy that is already running from the copies still waiting. Rows
+/// therefore carry the agent they are addressed to and their run state.
+struct AssistantQueuedPrompt: Equatable {
+    let text: String
+    let agentLabel: String?
+    let isRunning: Bool
+}
+
 enum PetLog {
     private static let url = URL(fileURLWithPath: "/tmp/infinitty-pet.log")
     private static let queue = DispatchQueue(label: "infinitty.petlog")
@@ -38,19 +49,26 @@ struct AssistantChatMessage {
     let text: String
     let createdAt: Date
     let tokenCount: Int?
+    /// Provider-reported breakdown for this response, when the backend sent
+    /// one. Kept separate from `tokenCount`, which remains the local fallback
+    /// used by the legacy AppKit transcript.
+    let tokenUsage: AssistantRunEvent.TokenCounts?
     /// Structured configured-agent attribution. Canonical message text stays
     /// free of presentation prefixes so it can be safely reused as context.
     let author: String?
 
     init(
         role: String, text: String, createdAt: Date = Date(),
-        tokenCount: Int? = nil, author: String? = nil
+        tokenCount: Int? = nil,
+        author: String? = nil,
+        tokenUsage: AssistantRunEvent.TokenCounts? = nil
     ) {
         self.role = role
         self.text = text
         self.createdAt = createdAt
         self.tokenCount = tokenCount
         self.author = author
+        self.tokenUsage = tokenUsage
     }
 
     static func approximateTokenCount(for text: String) -> Int {
@@ -217,7 +235,8 @@ final class ChatMessageView: NSView {
 
     init(
         role: String, text: String, timestamp: Date = Date(),
-        tokenCount: Int? = nil, author: String? = nil
+        tokenCount: Int? = nil, author: String? = nil,
+        interfaceFontFamily: String? = BundledTypography.interfaceFontFamily
     ) {
         messageText = text
         self.timestamp = timestamp
@@ -231,7 +250,8 @@ final class ChatMessageView: NSView {
         label.isEditable = false
         label.drawsBackground = false
         label.translatesAutoresizingMaskIntoConstraints = false
-        label.font = .systemFont(ofSize: NSFont.systemFontSize)
+        label.font = InterfaceTypography.appKitFont(
+            family: interfaceFontFamily, size: InterfaceTypography.defaultPointSize)
 
         if isUser {
             let bubble = NSView()
@@ -254,15 +274,18 @@ final class ChatMessageView: NSView {
                 bubble.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.78),
             ])
         } else {
-            label.attributedStringValue = MarkdownRender.attributed(text, style: .chat)
+            label.attributedStringValue = MarkdownRender.attributed(
+                text, style: .chat, bodyFontName: interfaceFontFamily)
             label.allowsEditingTextAttributes = true
             let timeLabel = NSTextField(labelWithString: Self.relativeTime(since: timestamp))
-            timeLabel.font = .systemFont(ofSize: 10)
+            timeLabel.font = InterfaceTypography.appKitFont(
+                family: interfaceFontFamily, size: 10)
             timeLabel.textColor = NSColor.secondaryLabelColor.withAlphaComponent(0.55)
             let estimatedTokens = tokenCount
                 ?? AssistantChatMessage.approximateTokenCount(for: text)
             let tokenLabel = NSTextField(labelWithString: "~\(estimatedTokens) tokens")
-            tokenLabel.font = .systemFont(ofSize: 10)
+            tokenLabel.font = InterfaceTypography.appKitFont(
+                family: interfaceFontFamily, size: 10)
             tokenLabel.textColor = NSColor.secondaryLabelColor.withAlphaComponent(0.55)
             let copyButton = NSButton()
             copyButton.image = NSImage(
@@ -280,7 +303,8 @@ final class ChatMessageView: NSView {
             metadata.translatesAutoresizingMaskIntoConstraints = false
             let authorLabel = author.map { value -> NSTextField in
                 let field = NSTextField(labelWithString: value)
-                field.font = .systemFont(ofSize: 11, weight: .semibold)
+                field.font = InterfaceTypography.appKitFont(
+                    family: interfaceFontFamily, size: 11, weight: .semibold)
                 field.textColor = .secondaryLabelColor
                 field.translatesAutoresizingMaskIntoConstraints = false
                 addSubview(field)
@@ -351,7 +375,10 @@ final class ChatMessageView: NSView {
 /// composer until the active request finishes, then move into the transcript
 /// as the next real conversation turn.
 final class QueuedChatMessageView: NSView {
-    init(text: String) {
+    init(
+        text: String,
+        interfaceFontFamily: String? = BundledTypography.interfaceFontFamily
+    ) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
 
@@ -362,7 +389,8 @@ final class QueuedChatMessageView: NSView {
         bubble.translatesAutoresizingMaskIntoConstraints = false
 
         let label = NSTextField(wrappingLabelWithString: text)
-        label.font = .systemFont(ofSize: 12)
+        label.font = InterfaceTypography.appKitFont(
+            family: interfaceFontFamily, size: 12)
         label.textColor = NSColor.white.withAlphaComponent(0.82)
         label.lineBreakMode = .byTruncatingTail
         label.maximumNumberOfLines = 1
@@ -410,7 +438,10 @@ final class ChatTypingIndicator: NSView {
     /// turn visibly progresses instead of looking hung.
     private var detailText: String?
 
-    init(label baseText: String = "Thinking") {
+    init(
+        label baseText: String = "Thinking",
+        interfaceFontFamily: String? = BundledTypography.interfaceFontFamily
+    ) {
         self.baseText = baseText
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
@@ -419,7 +450,8 @@ final class ChatTypingIndicator: NSView {
         spinner.isIndeterminate = true
         spinner.isDisplayedWhenStopped = false
         spinner.translatesAutoresizingMaskIntoConstraints = false
-        label.font = .systemFont(ofSize: 11, weight: .medium)
+        label.font = InterfaceTypography.appKitFont(
+            family: interfaceFontFamily, size: 11, weight: .medium)
         label.textColor = NSColor.secondaryLabelColor.withAlphaComponent(0.85)
         label.stringValue = baseText + "…"
         label.translatesAutoresizingMaskIntoConstraints = false
@@ -503,6 +535,9 @@ final class PetAssistantPanelView: NSView {
     var onTerminalAccessChange: ((Bool) -> Void)?
     var onAddAgent: ((String, String) -> Void)?
     var onToggleAgent: ((String) -> Void)?
+    var onEditQueuedPrompt: ((String, String) -> Void)?
+    var onDeleteQueuedPrompt: ((String) -> Void)?
+    var onSendQueuedPromptNow: ((String) -> Void)?
     var onStop: (() -> Void)?
     var onNewChat: (() -> Void)?
     var onSelectThread: ((String) -> Void)?
@@ -539,6 +574,7 @@ final class PetAssistantPanelView: NSView {
     private let sendWrap = NSView()
     private let showFilesButton = NSButton(title: "Show Files", target: nil, action: nil)
     private var queuedMessages: [String] = []
+    private var lastQueuedPrompts: [AssistantQueuedPrompt] = []
 
     init(
         presentation: Presentation,
@@ -589,7 +625,10 @@ final class PetAssistantPanelView: NSView {
             systemSymbolName: "plus", accessibilityDescription: "New chat")
         newChatButton.imagePosition = .imageLeading
         newChatButton.isBordered = false
-        newChatButton.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
+        newChatButton.font = InterfaceTypography.appKitFont(
+            family: config.interfaceFontName,
+            size: InterfaceTypography.defaultPointSize,
+            weight: .medium)
         newChatButton.contentTintColor = .labelColor
         newChatButton.target = self
         newChatButton.action = #selector(newChatTapped)
@@ -663,7 +702,8 @@ final class PetAssistantPanelView: NSView {
             queueStack.bottomAnchor.constraint(equalTo: queueDocument.bottomAnchor),
         ])
 
-        emptyStateLabel.font = .systemFont(ofSize: 12, weight: .regular)
+        emptyStateLabel.font = InterfaceTypography.appKitFont(
+            family: config.interfaceFontName, size: 12)
         emptyStateLabel.textColor = NSColor(white: 0.56, alpha: 1)
         emptyStateLabel.alignment = .left
         emptyStateLabel.lineBreakMode = .byWordWrapping
@@ -672,19 +712,23 @@ final class PetAssistantPanelView: NSView {
         showFilesButton.target = self
         showFilesButton.action = #selector(showFilesTapped)
         showFilesButton.bezelStyle = .inline
-        showFilesButton.font = .systemFont(ofSize: 12, weight: .medium)
+        showFilesButton.font = InterfaceTypography.appKitFont(
+            family: config.interfaceFontName, size: 12, weight: .medium)
         showFilesButton.contentTintColor = .labelColor
         showFilesButton.isHidden = true
     }
 
     private func configureComposer() {
         modelPicker.controlSize = .small
-        modelPicker.font = .systemFont(ofSize: 13, weight: .medium)
+        modelPicker.font = InterfaceTypography.appKitFont(
+            family: config.interfaceFontName, size: 13, weight: .medium)
         populateModelPicker()
         modelPicker.isHidden = true
 
         effortPicker.controlSize = .regular
-        effortPicker.font = .systemFont(ofSize: NSFont.systemFontSize)
+        effortPicker.font = InterfaceTypography.appKitFont(
+            family: config.interfaceFontName,
+            size: InterfaceTypography.defaultPointSize)
         effortPicker.menu?.removeAllItems()
         for level in Self.fallbackEfforts {
             effortPicker.menu?.addItem(
@@ -725,7 +769,9 @@ final class PetAssistantPanelView: NSView {
         attachmentButton.target = self
         attachmentButton.action = #selector(attachmentTapped)
 
-        input.font = .systemFont(ofSize: NSFont.systemFontSize)
+        input.font = InterfaceTypography.appKitFont(
+            family: config.interfaceFontName,
+            size: InterfaceTypography.defaultPointSize)
         input.textColor = .labelColor
         input.insertionPointColor = .labelColor
         input.drawsBackground = false
@@ -997,6 +1043,15 @@ final class PetAssistantPanelView: NSView {
         host.model.onToggleAgent = { [weak self] id in
             self?.onToggleAgent?(id)
         }
+        host.runState.onEditQueuedPrompt = { [weak self] groupID, text in
+            self?.onEditQueuedPrompt?(groupID, text)
+        }
+        host.runState.onDeleteQueuedPrompt = { [weak self] groupID in
+            self?.onDeleteQueuedPrompt?(groupID)
+        }
+        host.runState.onSendQueuedPromptNow = { [weak self] groupID in
+            self?.onSendQueuedPromptNow?(groupID)
+        }
         host.model.onStop = { [weak self] in self?.onStop?() }
 
         // Seed the three pickers from the live AppKit selection store.
@@ -1039,22 +1094,38 @@ final class PetAssistantPanelView: NSView {
 
     func applyConfig(_ config: AppConfig) {
         self.config = config
+        applyInterfaceFontRecursively(config.interfaceFontName)
+        shadcnTranscript?.setMessageFontSize(config.interfaceFontSize)
         shadcnPanel?.applyAppearance(config: config)
     }
 
     /// Observe only the backend conversation represented by this panel's
     /// selected thread. Replacing the scope cancels just this panel's token.
     func setToolEventScopeID(_ scopeID: String?) {
-        guard toolEventScopeID != scopeID else { return }
-        toolEventScopeID = scopeID
-        toolEventSubscription?.cancel()
-        toolEventSubscription = nil
-        shadcnPanel?.clearToolEvents()
-        guard let scopeID, let host = shadcnPanel else { return }
-        toolEventSubscription = AssistantToolEventBus.subscribe(scopeID: scopeID) {
-            [weak host] event in
-            guard let host else { return }
-            MainActor.assumeIsolated { host.applyToolEvent(event) }
+        setToolEventScopeIDs(scopeID.map { [$0] } ?? [])
+    }
+
+    /// Observe every live backend epoch at once. Concurrent agents run in
+    /// separate keyed conversations, so a single scope would hide the tool
+    /// activity of every lane but one. The live list is intentionally not
+    /// cleared when an epoch finishes: the host folds those parts into the
+    /// completed assistant row before the next turn starts.
+    func setToolEventScopeIDs(_ scopeIDs: [String]) {
+        let wanted = Set(scopeIDs)
+        guard wanted != Set(toolEventSubscriptions.keys) else { return }
+        for (scopeID, subscription) in toolEventSubscriptions
+        where !wanted.contains(scopeID) {
+            subscription.cancel()
+            toolEventSubscriptions.removeValue(forKey: scopeID)
+        }
+        guard let host = shadcnPanel else { return }
+        for scopeID in wanted where toolEventSubscriptions[scopeID] == nil {
+            toolEventSubscriptions[scopeID] = AssistantToolEventBus.subscribe(
+                scopeID: scopeID
+            ) { [weak host] event in
+                guard let host else { return }
+                MainActor.assumeIsolated { host.applyToolEvent(event) }
+            }
         }
     }
 
@@ -1188,8 +1259,8 @@ final class PetAssistantPanelView: NSView {
     private var shadcnTranscript: ShadcnTranscriptHostView?
     /// Non-nil when the whole panel is the ShadKit one.
     private var shadcnPanel: ShadcnAssistantHost?
-    private var toolEventSubscription: AssistantToolEventBus.Subscription?
-    private var toolEventScopeID: String?
+    private var toolEventSubscriptions:
+        [String: AssistantToolEventBus.Subscription] = [:]
     private var approvalEventSubscription: AssistantApprovalEventBus.Subscription?
     private var approvalEventScopeID: String?
 
@@ -1202,10 +1273,16 @@ final class PetAssistantPanelView: NSView {
         setMessages(messages.map { AssistantChatMessage(role: $0.role, text: $0.text) })
     }
 
-    func setQueuedMessages(_ messages: [String]) {
+    func setQueuedMessages(_ prompts: [AssistantQueuedPrompt]) {
+        lastQueuedPrompts = prompts
+        let messages = prompts.map { prompt -> String in
+            guard let agentLabel = prompt.agentLabel else { return prompt.text }
+            let state = prompt.isRunning ? "running" : "queued"
+            return "\(agentLabel) · \(state) — \(prompt.text)"
+        }
         queuedMessages = messages
         if let shadcnPanel {
-            shadcnPanel.setQueuedMessages(messages)
+            shadcnPanel.setQueuedMessages(prompts)
             return
         }
         queueStack.arrangedSubviews.forEach {
@@ -1213,7 +1290,8 @@ final class PetAssistantPanelView: NSView {
             $0.removeFromSuperview()
         }
         for message in messages {
-            queueStack.addArrangedSubview(QueuedChatMessageView(text: message))
+            queueStack.addArrangedSubview(QueuedChatMessageView(
+                text: message, interfaceFontFamily: config.interfaceFontName))
         }
         queueScroll.isHidden = messages.isEmpty
         queueHeightConstraint?.constant = messages.isEmpty
@@ -1224,6 +1302,22 @@ final class PetAssistantPanelView: NSView {
             queueScroll.contentView.scrollToVisible(
                 NSRect(x: 0, y: document.bounds.maxY - 1, width: 1, height: 1))
         }
+    }
+
+    func setQueuedPromptGroups(_ groups: [TitermQueuedPromptGroup]) {
+        shadcnPanel?.setQueuedPromptGroups(groups)
+    }
+
+    func editQueuedPromptForTesting(_ groupID: String, text: String) {
+        onEditQueuedPrompt?(groupID, text)
+    }
+
+    func deleteQueuedPromptForTesting(_ groupID: String) {
+        onDeleteQueuedPrompt?(groupID)
+    }
+
+    func sendQueuedPromptNowForTesting(_ groupID: String) {
+        onSendQueuedPromptNow?(groupID)
     }
 
     private func rebuildTranscript() {
@@ -1249,7 +1343,8 @@ final class PetAssistantPanelView: NSView {
             let row = ChatMessageView(
                 role: message.role, text: message.text,
                 timestamp: message.createdAt, tokenCount: message.tokenCount,
-                author: message.author)
+                author: message.author,
+                interfaceFontFamily: config.interfaceFontName)
             transcriptStack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: transcriptStack.widthAnchor).isActive = true
         }
@@ -1277,7 +1372,9 @@ final class PetAssistantPanelView: NSView {
             return
         }
         if thinking, typingIndicator == nil {
-            typingIndicator = ChatTypingIndicator(label: label ?? "Thinking")
+            typingIndicator = ChatTypingIndicator(
+                label: label ?? "Thinking",
+                interfaceFontFamily: config.interfaceFontName)
             rebuildTranscript()
         } else if !thinking, typingIndicator != nil {
             typingIndicator = nil
@@ -1375,7 +1472,8 @@ final class PetAssistantPanelView: NSView {
     /// small, labeled — no stock popup bezel.
     private func styleChip(_ button: NSButton) {
         button.isBordered = false
-        button.font = .systemFont(ofSize: 12, weight: .medium)
+        button.font = InterfaceTypography.appKitFont(
+            family: config.interfaceFontName, size: 12, weight: .medium)
         button.contentTintColor = .secondaryLabelColor
         button.wantsLayer = true
         button.layer?.backgroundColor = NSColor(white: 1, alpha: 0.06).cgColor
@@ -1414,6 +1512,7 @@ final class PetAssistantPanelView: NSView {
             item.submenu = submenu
             menu.addItem(item)
         }
+        menu.applyInterfaceFontRecursively(config.interfaceFontName)
         return menu
     }
 
@@ -1448,6 +1547,7 @@ final class PetAssistantPanelView: NSView {
             // is never empty, and let `menuNeedsUpdate` fetch the real list.
             addModelItems(seededModels(for: kind), to: menu, kind: kind)
         }
+        menu.applyInterfaceFontRecursively(config.interfaceFontName)
     }
 
     /// One row per model, or a level of sub-provider groups when the provider
@@ -1850,6 +1950,7 @@ final class PetAssistantPanelView: NSView {
             item.state = level == selectedEffort ? .on : .off
             menu.addItem(item)
         }
+        menu.applyInterfaceFontRecursively(config.interfaceFontName)
         return menu
     }
 
@@ -1992,7 +2093,15 @@ final class PetAssistantPanelView: NSView {
         queueScroll.isHidden || queueScroll.frame.minY >= inputContainer.frame.maxY - 0.5
     }
     var queuedMessagesForTesting: [String] {
-        shadcnPanel?.model.queued ?? queuedMessages
+        shadcnPanel.map { $0.model.queued.map(\.text) } ?? queuedMessages
+    }
+    /// Queue rows with their agent and run state, for tests that assert the
+    /// running/queued split rather than raw prompt text.
+    var queuedPromptsForTesting: [AssistantQueuedPrompt] {
+        lastQueuedPrompts
+    }
+    var queuedPromptGroupsForTesting: [TitermQueuedPromptGroup] {
+        shadcnPanel?.runState.queuedPromptGroups ?? []
     }
     var assistantRowsUseFullWidthForTesting: Bool {
         transcriptStack.arrangedSubviews.compactMap { $0 as? ChatMessageView }
@@ -2031,6 +2140,11 @@ final class PetAssistantPanelView: NSView {
     }
     var shadcnStreamingAuthorForTesting: String? {
         shadcnPanel?.model.streamingAuthor
+    }
+    var shadcnLiveStatusTextForTesting: String? {
+        guard let shadcnPanel else { return nil }
+        return TitermLiveRunStatus.text(
+            model: shadcnPanel.model, runState: shadcnPanel.runState)
     }
     var shadcnLastMessageAuthorForTesting: String? {
         shadcnPanel?.model.messages.last?.author
@@ -2158,7 +2272,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
     private struct PendingRequest {
         let id: UUID
         let groupID: UUID
-        let text: String
+        var text: String
         let model: String
         let effort: String
         let threadId: UUID
@@ -2167,10 +2281,33 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         let isFirstInGroup: Bool
         let isLastInGroup: Bool
         let isPeerFollowUp: Bool
+
+        /// Concurrency lane. Requests in different lanes may run at the same
+        /// time; a lane never runs two requests at once.
+        var laneKey: String {
+            agent.map { "agent:\($0.id)" } ?? "thread:\(threadId.uuidString)"
+        }
+    }
+
+    /// A request that has been handed to a backend and has not completed.
+    private struct ActiveRun {
+        let request: PendingRequest
+        /// Provider/model identity resolved when the run started, so Auto
+        /// provenance stays stable if Settings change before completion.
+        let author: String?
+        /// Generation-qualified keyed transport id for this run's backend call.
+        var conversationID: String
+        /// The keyed provider lifecycle feeding this run's usage telemetry.
+        var telemetrySubscription: AssistantRunEventBus.Subscription?
+        /// Latest provider usage for this lane, used to annotate its finished
+        /// response even when another ensemble lane is still running.
+        var lastUsage: AssistantRunEvent.Usage? = nil
     }
 
     private struct EnsembleTurnState {
         let threadId: UUID
+        var targetAgentIDs: [String] = []
+        var readAgentIDs: Set<String> = []
         var followUpAgentIDs: Set<String> = []
     }
 
@@ -2222,23 +2359,19 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
     /// Per-user-turn peer coordination budget. Every agent may receive at most
     /// one mention-triggered follow-up, preventing recursive debate loops.
     private var ensembleTurnStates: [UUID: EnsembleTurnState] = [:]
-    private var requestInFlight = false
-    private var activeRequestID: UUID?
-    private var activeAgentID: String?
-    /// Provider/model identity resolved when the active request starts. This
-    /// keeps Auto provenance stable if Settings change before completion.
-    private var activeRunAuthor: String?
-    /// Thread id of the turn currently streaming (if any).
-    private var streamingThreadId: UUID?
-    /// Generation-qualified keyed transport id for the active backend call.
-    private var activeBackendConversationID: String?
+    /// Every in-flight run, keyed by request id. Concurrency is per lane:
+    /// addressing an idle agent starts immediately instead of queueing behind
+    /// a busy peer. A lane still runs its own requests one at a time.
+    private var activeRuns: [UUID: ActiveRun] = [:]
+    /// Run start order. The newest run on the visible thread owns the single
+    /// live streaming tail, so concurrent runs cannot interleave into it.
+    private var runStartOrder: [UUID] = []
+    /// The run currently painting the live streaming tail.
+    private var tailOwnerRunID: UUID?
     /// Every keyed conversation synchronously registered by this assistant.
     /// Invalidation can therefore release all live epochs, not just the one
     /// currently streaming.
     private var registeredConversationIDs = Set<String>()
-    /// The exact keyed provider lifecycle feeding usage and safe summaries for
-    /// the active request. Rebinding cancels the old scope synchronously.
-    private var runEventSubscription: AssistantRunEventBus.Subscription?
     /// Recovery belongs to the thread it was imported into. A new thread must
     /// never inherit a previous session's transcript.
     private var recoveryContexts: [UUID: String] = [:]
@@ -2519,7 +2652,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             queuedRequests: pendingRequests.map(\.text),
             requestInFlight: requestInFlight,
             streamingThreadID:
-                streamingThreadId?.uuidString.lowercased(),
+                visibleRun?.request.threadId.uuidString.lowercased(),
             workspaceDirectory: workspaceDirectoryForChat(),
             terminalAvailable: terminalAvailable,
             terminalAccessRequested: requestedTerminalAccessEnabled,
@@ -2593,10 +2726,8 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         panel.setRunTelemetry(
             activeThread?.runTelemetry ?? AssistantRunTelemetrySnapshot())
         panel.setMessages(sidebarMessages)
-        panel.setQueuedMessages(
-            pendingRequests
-                .filter { $0.threadId == activeThreadId }
-                .map(\.text))
+        panel.setQueuedMessages(queuedPrompts(for: activeThreadId))
+        panel.setQueuedPromptGroups(queuedPromptGroups(for: activeThreadId))
         panel.setHasFiles(!lastFiles.isEmpty)
         panel.onSubmit = { [weak self] request, model, effort in
             self?.submitFromPanel(request, model: model, effort: effort)
@@ -2613,6 +2744,15 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         }
         panel.onToggleAgent = { [weak self] id in
             self?.toggleAgent(id: id)
+        }
+        panel.onEditQueuedPrompt = { [weak self] groupID, text in
+            self?.editQueuedPrompt(groupID: groupID, text: text)
+        }
+        panel.onDeleteQueuedPrompt = { [weak self] groupID in
+            self?.deleteQueuedPrompt(groupID: groupID)
+        }
+        panel.onSendQueuedPromptNow = { [weak self] groupID in
+            self?.sendQueuedPromptNow(groupID: groupID)
         }
         panel.onStop = { [weak self] in self?.cancelActiveThreadWork() }
         panel.setTerminalAccess(
@@ -2670,9 +2810,8 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         guard id != activeThreadId else { return }
         activeThreadId = id
         // Only show thinking/stream chrome for the thread that's actually live.
-        let live = streamingThreadId == id && requestInFlight
-        setPanelsThinking(live, label: live ? "Thinking" : nil)
-        if !live { setPanelsStreaming(nil) }
+        if !hasActiveRun(threadID: id) { setPanelsStreaming(nil) }
+        refreshActivityChrome()
         updatePanels()
     }
 
@@ -2686,15 +2825,14 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         let hadPendingRequest = pendingRequests.contains { $0.threadId == id }
         pendingRequests.removeAll { $0.threadId == id }
         ensembleTurnStates = ensembleTurnStates.filter { $0.value.threadId != id }
-        let cancelledActiveRequest = streamingThreadId == id
+        let cancelledActiveRequest = hasActiveRun(threadID: id)
         if hadPendingRequest || cancelledActiveRequest {
             let threadPrefix = id.uuidString
             var oldConversationIDs = Set(
                 registeredConversationIDs.filter { $0.hasPrefix(threadPrefix) })
-            if cancelledActiveRequest,
-               let activeBackendConversationID,
-               activeBackendConversationID.hasPrefix(threadPrefix) {
-                oldConversationIDs.insert(activeBackendConversationID)
+            for run in activeRuns.values
+            where run.conversationID.hasPrefix(threadPrefix) {
+                oldConversationIDs.insert(run.conversationID)
             }
             if oldConversationIDs.isEmpty {
                 oldConversationIDs.insert(backendConversationID(for: id))
@@ -2718,14 +2856,9 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             if let index = threadIndex(id) {
                 threads[index].runTelemetry.finishRun()
             }
-            runEventSubscription?.cancel()
-            runEventSubscription = nil
-            streamingThreadId = nil
-            activeBackendConversationID = nil
-            activeRequestID = nil
-            activeAgentID = nil
-            activeRunAuthor = nil
-            requestInFlight = false
+            for runID in activeRuns.filter({ $0.value.request.threadId == id }).keys {
+                forgetRun(runID)
+            }
         }
         return cancelledActiveRequest
     }
@@ -2816,29 +2949,105 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         updatePanels()
     }
 
+    /// Running lanes first (in start order), then everything still waiting, so
+    /// the list reads top-to-bottom as "happening now" then "next".
+    private func queuedPrompts(for threadID: UUID) -> [AssistantQueuedPrompt] {
+        // With one lane the transcript plus the thinking row already say what
+        // is in flight. Running rows earn their place only when several agents
+        // can be busy at once.
+        let concurrentLanesPossible = (threads.first(where: { $0.id == threadID })?
+            .ensembleAgents.filter(\.isEnabled).count ?? 0) > 1
+        let running = (concurrentLanesPossible ? runStartOrder : [])
+            .compactMap { activeRuns[$0] }
+            .filter { $0.request.threadId == threadID }
+            .map {
+                AssistantQueuedPrompt(
+                    text: $0.request.text,
+                    agentLabel: $0.request.agent?.displayName ?? $0.author,
+                    isRunning: true)
+            }
+        let waiting = pendingRequests
+            .filter { $0.threadId == threadID }
+            .map {
+                AssistantQueuedPrompt(
+                    text: $0.text,
+                    agentLabel: $0.agent?.displayName,
+                    isRunning: false)
+            }
+        return running + waiting
+    }
+
+    private func queuedPromptGroups(for threadID: UUID) -> [TitermQueuedPromptGroup] {
+        let concurrentLanesPossible = (threads.first { $0.id == threadID }?.ensembleAgents
+            .filter(\.isEnabled).count ?? 0) > 1
+        let active = (concurrentLanesPossible ? runStartOrder.compactMap {
+            activeRuns[$0]?.request
+        } : [])
+            .filter { $0.threadId == threadID }
+        let waiting = pendingRequests.filter { $0.threadId == threadID }
+        let requests = active + waiting
+        guard !requests.isEmpty else { return [] }
+
+        var order: [UUID] = []
+        var textByGroup: [UUID: String] = [:]
+        for request in requests where textByGroup[request.groupID] == nil {
+            order.append(request.groupID)
+            textByGroup[request.groupID] = request.text
+        }
+
+        let thread = threads.first { $0.id == threadID }
+        return order.compactMap { groupID in
+            guard let text = textByGroup[groupID] else { return nil }
+            let state = ensembleTurnStates[groupID]
+            let targetIDs = state?.targetAgentIDs ?? requests
+                .filter { $0.groupID == groupID }
+                .compactMap { $0.agent?.id }
+            let agents = targetIDs.compactMap { id -> TitermAgentReceipt? in
+                guard let agent = thread?.ensembleAgents.first(where: { $0.id == id })
+                else { return nil }
+                return TitermAgentReceipt(
+                    id: id,
+                    name: agent.displayName,
+                    isRead: state?.readAgentIDs.contains(id) == true
+                )
+            }
+            return TitermQueuedPromptGroup(
+                id: groupID.uuidString,
+                text: text,
+                agents: agents)
+        }
+    }
+
     private func updatePanels() {
-        let activePending = pendingRequests
-            .filter { $0.threadId == activeThreadId }
-            .map(\.text)
+        let activePending = queuedPrompts(for: activeThreadId)
         let threadSummaries = threads.map {
             (id: $0.id.uuidString, title: $0.title)
         }
         let activeId = activeThreadId.uuidString
-        let activeBackendID = (streamingThreadId == activeThreadId
-            ? activeBackendConversationID : nil)
+        let activeBackendID = visibleRun?.conversationID
             ?? backendConversationID(for: activeThreadId)
+        // Every live lane on this thread contributes tool cards, not just the
+        // one owning the streaming tail.
+        var liveScopeIDs = runStartOrder.compactMap { activeRuns[$0] }
+            .filter { $0.request.threadId == activeThreadId }
+            .map(\.conversationID)
+        if liveScopeIDs.isEmpty { liveScopeIDs = [activeBackendID] }
         for panel in allVisiblePanels {
-            panel.setToolEventScopeID(activeBackendID)
+            // Clear thread-scoped live state before rebuilding its messages.
+            // The finished run's tool list can then be folded into the new
+            // assistant row without briefly attaching it to another thread.
+            panel.setThreads(threadSummaries, activeId: activeId)
+            panel.setToolEventScopeIDs(liveScopeIDs)
             panel.setApprovalEventScopeID(activeBackendID)
             panel.setRunTelemetry(
                 activeThread?.runTelemetry ?? AssistantRunTelemetrySnapshot())
             panel.setMessages(sidebarMessages)
             panel.setQueuedMessages(activePending)
+            panel.setQueuedPromptGroups(queuedPromptGroups(for: activeThreadId))
             panel.setHasFiles(!lastFiles.isEmpty)
             panel.setTerminalAccess(
                 available: terminalAvailable,
                 enabled: effectiveTerminalAccessEnabled)
-            panel.setThreads(threadSummaries, activeId: activeId)
             panel.setRoster(activeThread?.ensembleAgents ?? [])
         }
     }
@@ -2883,9 +3092,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
     private func setPanelsStreaming(_ text: String, for request: PendingRequest) {
         let apply = { [weak self] in
             guard let self,
-                  self.activeRequestID == request.id,
-                  self.requestInFlight,
-                  self.streamingThreadId == request.threadId,
+                  self.visibleRunID == request.id,
                   self.activeThreadId == request.threadId,
                   self.threads.first(where: { $0.id == request.threadId })?
                     .generation == request.generation
@@ -2934,6 +3141,61 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         }
         enqueueTurnGroup(request, model: model, effort: effort)
         updatePanels()
+        processNextRequest()
+    }
+
+    private func editQueuedPrompt(groupID rawGroupID: String, text: String) {
+        guard let groupID = UUID(uuidString: rawGroupID),
+              !activeRuns.values.contains(where: {
+                  $0.request.groupID == groupID
+              })
+        else { return }
+        let bounded = Self.bounded(
+            text.trimmingCharacters(in: .whitespacesAndNewlines),
+            to: Self.maxComposerBytes)
+        guard !bounded.isEmpty else { return }
+        var changed = false
+        for index in pendingRequests.indices
+        where pendingRequests[index].groupID == groupID
+            && pendingRequests[index].threadId == activeThreadId {
+            pendingRequests[index].text = bounded
+            changed = true
+        }
+        guard changed else { return }
+        updatePanels()
+    }
+
+    private func deleteQueuedPrompt(groupID rawGroupID: String) {
+        guard let groupID = UUID(uuidString: rawGroupID),
+              !activeRuns.values.contains(where: {
+                  $0.request.groupID == groupID
+              })
+        else { return }
+        let before = pendingRequests.count
+        pendingRequests.removeAll {
+            $0.groupID == groupID && $0.threadId == activeThreadId
+        }
+        guard pendingRequests.count != before else { return }
+        if !pendingRequests.contains(where: { $0.groupID == groupID }) {
+            ensembleTurnStates.removeValue(forKey: groupID)
+        }
+        processNextRequest()
+    }
+
+    private func sendQueuedPromptNow(groupID rawGroupID: String) {
+        guard let groupID = UUID(uuidString: rawGroupID),
+              !activeRuns.values.contains(where: {
+                  $0.request.groupID == groupID
+              })
+        else { return }
+        let groupRequests = pendingRequests.filter {
+            $0.groupID == groupID && $0.threadId == activeThreadId
+        }
+        guard !groupRequests.isEmpty else { return }
+        pendingRequests.removeAll {
+            $0.groupID == groupID && $0.threadId == activeThreadId
+        }
+        pendingRequests.insert(contentsOf: groupRequests, at: 0)
         processNextRequest()
     }
 
@@ -2995,8 +3257,16 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         threads[index].ensembleAgents[agentIndex].isEnabled.toggle()
         if disabling {
             pendingRequests.removeAll { $0.agent?.id == id }
-            if requestInFlight, activeAgentID == id {
-                cancelConversationWork()
+            if let run = activeRun(forAgentID: id) {
+                // Only this agent's lane is torn down; peers keep running.
+                // Telemetry closes while the run is still registered, so the
+                // peer check inside it can see the lanes that remain.
+                finishRunTelemetry(for: run.request)
+                forgetRun(run.request.id)
+                releaseRegisteredBackendConversation(run.conversationID)
+                refreshActivityChrome()
+                updatePanels()
+                processNextRequest()
                 return
             }
         }
@@ -3022,7 +3292,9 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             appendMessage(AssistantChatMessage(role: "System", text: error.description),
                           to: thread.id)
         case .success(let targets):
-            ensembleTurnStates[groupID] = EnsembleTurnState(threadId: thread.id)
+            ensembleTurnStates[groupID] = EnsembleTurnState(
+                threadId: thread.id,
+                targetAgentIDs: targets.map(\.id))
             for (offset, agent) in targets.enumerated() {
                 pendingRequests.append(PendingRequest(
                     id: UUID(), groupID: groupID, text: text,
@@ -3035,8 +3307,78 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         }
     }
 
+    // MARK: - Run lanes
+
+    /// True while any lane is running. Kept as a single flag for the control
+    /// state and legacy call sites; lane scheduling uses `activeRuns` itself.
+    private var requestInFlight: Bool { !activeRuns.isEmpty }
+
+    private func hasActiveRun(threadID: UUID) -> Bool {
+        activeRuns.values.contains { $0.request.threadId == threadID }
+    }
+
+    private func activeRun(forAgentID id: String) -> ActiveRun? {
+        activeRuns.values.first { $0.request.agent?.id == id }
+    }
+
+    /// The run that owns the single visible streaming tail: the most recently
+    /// started run on the active thread. Concurrent runs never interleave
+    /// partial text; the others land as whole messages on completion.
+    private var visibleRunID: UUID? {
+        runStartOrder.last { activeRuns[$0]?.request.threadId == activeThreadId }
+    }
+
+    private var visibleRun: ActiveRun? { visibleRunID.flatMap { activeRuns[$0] } }
+
+    private func forgetRun(_ id: UUID) {
+        activeRuns.removeValue(forKey: id)?.telemetrySubscription?.cancel()
+        runStartOrder.removeAll { $0 == id }
+    }
+
+    /// Push the derived busy chrome for the visible thread. Every lane
+    /// transition funnels through here, so the indicator can never be left
+    /// stale by a missed imperative toggle.
+    private func refreshActivityChrome() {
+        let runs = runStartOrder.compactMap { activeRuns[$0] }
+            .filter { $0.request.threadId == activeThreadId }
+        // The tail belongs to exactly one run. When it changes hands the old
+        // partial text must go, or a finished run's words sit under the next
+        // run's spinner.
+        let owner = runs.last
+        if tailOwnerRunID != owner?.request.id {
+            tailOwnerRunID = owner?.request.id
+            setPanelsStreaming(nil)
+        }
+        guard let owner else {
+            setPanelsThinking(false)
+            for panel in allVisiblePanels { panel.setStreamingAuthor(nil) }
+            return
+        }
+        let name = owner.author
+            ?? (owner.request.model.hasPrefix("Auto") ? nil : owner.request.model)
+        var label = name.map { "\($0) · thinking" } ?? "Thinking"
+        if runs.count > 1 { label += " · +\(runs.count - 1) running" }
+        setPanelsThinking(true, label: label)
+        for panel in allVisiblePanels { panel.setStreamingAuthor(owner.author) }
+    }
+
+    /// A request may start when its own lane is idle and no earlier request of
+    /// its turn group is still pending or running. Group order is load-bearing:
+    /// `ChatEnsemble.peerContext` is assembled from the transcript at start
+    /// time, so later agents in a group must see earlier answers.
+    private func nextEligibleRequestIndex() -> Int? {
+        var blockedLanes = Set(activeRuns.values.map(\.request.laneKey))
+        var blockedGroups = Set(activeRuns.values.map(\.request.groupID))
+        for (index, request) in pendingRequests.enumerated() {
+            let laneFree = blockedLanes.insert(request.laneKey).inserted
+            let groupFree = blockedGroups.insert(request.groupID).inserted
+            if laneFree && groupFree { return index }
+        }
+        return nil
+    }
+
     private func processNextRequest() {
-        guard !invalidated, !requestInFlight else { return }
+        guard !invalidated else { return }
         // Drop stale requests whose thread generation has moved on.
         pendingRequests.removeAll { req in
             guard let thread = threads.first(where: { $0.id == req.threadId }) else {
@@ -3045,14 +3387,19 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             return req.generation != thread.generation
         }
         guard !pendingRequests.isEmpty else {
-            ensembleTurnStates.removeAll()
-            streamingThreadId = nil
-            setPanelsThinking(false)
+            if activeRuns.isEmpty { ensembleTurnStates.removeAll() }
+            refreshActivityChrome()
             updatePanels()
             return
         }
+        while let index = nextEligibleRequestIndex() {
+            startRequest(pendingRequests.remove(at: index))
+        }
+        refreshActivityChrome()
+        updatePanels()
+    }
 
-        let request = pendingRequests.removeFirst()
+    private func startRequest(_ request: PendingRequest) {
         let conversationID = backendConversationID(
             for: request.threadId, agent: request.agent)
         let priorHistory = statelessHistory(for: request.threadId)
@@ -3079,12 +3426,13 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         } else {
             backendRequest = request.text
         }
-        requestInFlight = true
-        activeRequestID = request.id
-        activeAgentID = request.agent?.id
-        activeRunAuthor = resolvedRunAuthor(for: request)
-        streamingThreadId = request.threadId
-        activeBackendConversationID = conversationID
+        let author = resolvedRunAuthor(for: request)
+        activeRuns[request.id] = ActiveRun(
+            request: request, author: author, conversationID: conversationID)
+        runStartOrder.append(request.id)
+        if let agent = request.agent {
+            ensembleTurnStates[request.groupID]?.readAgentIDs.insert(agent.id)
+        }
         beginRunTelemetry(for: request, scopeID: conversationID)
         if request.isFirstInGroup {
             appendMessage(
@@ -3096,17 +3444,8 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
                 threadID: request.threadId.uuidString.lowercased()))
         }
         updatePanels()
-        for panel in allVisiblePanels {
-            panel.setStreamingAuthor(activeRunAuthor)
-        }
-        // Only the active thread shows the thinking chrome.
-        if request.threadId == activeThreadId {
-            setPanelsThinking(
-                true,
-                label: activeRunAuthor.map { "\($0) · thinking" }
-                    ?? (request.model.hasPrefix("Auto")
-                        ? "Thinking" : "\(request.model) · thinking"))
-        }
+        // Chrome is derived from every live lane, not just this one.
+        refreshActivityChrome()
 
         let completion: AskCompletion = { [weak self] answer, files, query in
             guard let self, !self.invalidated else { return }
@@ -3180,32 +3519,37 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         scopeID: String,
         to request: PendingRequest
     ) {
-        runEventSubscription?.cancel()
-        runEventSubscription = AssistantRunEventBus.subscribe(scopeID: scopeID) {
+        activeRuns[request.id]?.telemetrySubscription?.cancel()
+        let subscription = AssistantRunEventBus.subscribe(scopeID: scopeID) {
             [weak self] event in
             guard let self,
                   !self.invalidated,
-                  self.requestInFlight,
-                  self.activeRequestID == request.id,
-                  self.streamingThreadId == request.threadId,
-                  self.activeBackendConversationID == scopeID,
+                  let run = self.activeRuns[request.id],
+                  run.conversationID == scopeID,
                   let index = self.threadIndex(request.threadId),
                   self.threads[index].generation == request.generation
             else { return }
             self.threads[index].runTelemetry.apply(event)
+            if case .usage(let usage) = event.update {
+                self.activeRuns[request.id]?.lastUsage = usage
+            }
             if self.activeThreadId == request.threadId {
                 self.updatePanels()
             }
         }
+        activeRuns[request.id]?.telemetrySubscription = subscription
     }
 
     private func finishRunTelemetry(for request: PendingRequest) {
         if let index = threadIndex(request.threadId),
-           threads[index].generation == request.generation {
+           threads[index].generation == request.generation,
+           !activeRuns.values.contains(where: {
+               $0.request.id != request.id && $0.request.threadId == request.threadId
+           }) {
             threads[index].runTelemetry.finishRun()
         }
-        runEventSubscription?.cancel()
-        runEventSubscription = nil
+        activeRuns[request.id]?.telemetrySubscription?.cancel()
+        activeRuns[request.id]?.telemetrySubscription = nil
     }
 
     private func statelessHistory(for threadId: UUID) -> String {
@@ -3338,6 +3682,9 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
                 $0.groupID == request.groupID && $0.agent?.id == target.id
             }) { continue }
             guard state.followUpAgentIDs.insert(target.id).inserted else { continue }
+            if !state.targetAgentIDs.contains(target.id) {
+                state.targetAgentIDs.append(target.id)
+            }
 
             let followUp = PendingRequest(
                 id: UUID(), groupID: request.groupID, text: request.text,
@@ -3359,19 +3706,13 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         _ request: PendingRequest, outcome: AIOutcome,
         files: [String], query: String?
     ) {
-        // A cancelled request may finish after a new thread has already
-        // started another turn. It must not clear that newer turn's state.
-        guard activeRequestID == request.id else { return }
+        // A cancelled request may finish after its lane has been torn down.
+        // It must not clear a newer turn's state.
+        guard let run = activeRuns[request.id] else { return }
+        let responseTokenUsage = run.lastUsage?.lastTokens
         finishRunTelemetry(for: request)
-        let author = activeRunAuthor ?? request.agent?.displayName
-        activeRequestID = nil
-        activeAgentID = nil
-        activeRunAuthor = nil
-        requestInFlight = false
-        activeBackendConversationID = nil
-        if streamingThreadId == request.threadId {
-            streamingThreadId = nil
-        }
+        let author = run.author ?? request.agent?.displayName
+        forgetRun(request.id)
         let stillCurrent = threads.first(where: { $0.id == request.threadId })
             .map { $0.generation == request.generation } ?? false
         guard stillCurrent else {
@@ -3399,7 +3740,8 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
                 role: isSuccessfulAgentResponse ? "Assistant" : "Failure",
                 text: answer,
                 tokenCount: AssistantChatMessage.approximateTokenCount(for: answer),
-                author: author),
+                author: author,
+                tokenUsage: responseTokenUsage),
             to: request.threadId)
         // `author` may be an Auto provenance label ("Claude · sonnet-4") rather
         // than an identity. That belongs in the pane UI only. Channel emissions
@@ -3427,11 +3769,9 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             threads.insert(thread, at: 0)
         }
         updatePanels()
-        if request.threadId == activeThreadId {
-            setPanelsThinking(false)
-            setPanelsStreaming(nil)
-            for panel in allVisiblePanels { panel.setStreamingAuthor(nil) }
-        }
+        // Other lanes may still be running on this thread; the chrome is
+        // derived rather than unconditionally cleared.
+        refreshActivityChrome()
         // Pet bubble is for answers you would otherwise miss. If the chat
         // surface is already on screen, the transcript is the notification.
         if !isChatSurfaceVisible {
@@ -3474,24 +3814,21 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
     func cancelConversationWork() {
         let pendingThreadIDs = Set(pendingRequests.map(\.threadId))
         var conversationIDs = registeredConversationIDs
-        if let activeBackendConversationID {
-            conversationIDs.insert(activeBackendConversationID)
-        }
+        for run in activeRuns.values { conversationIDs.insert(run.conversationID) }
         let affectedThreadIDs = Set(threads.compactMap { thread -> UUID? in
             let id = Self.backendConversationID(
                 threadID: thread.id, epoch: thread.backendEpoch)
             return conversationIDs.contains(id)
                 || conversationIDs.contains(where: { $0.hasPrefix(thread.id.uuidString) })
                 || pendingThreadIDs.contains(thread.id)
-                || streamingThreadId == thread.id
+                || hasActiveRun(threadID: thread.id)
                 ? thread.id : nil
         })
-        if let streamingThreadId,
-           let index = threadIndex(streamingThreadId) {
-            threads[index].runTelemetry.finishRun()
+        for threadID in Set(activeRuns.values.map(\.request.threadId)) {
+            if let index = threadIndex(threadID) {
+                threads[index].runTelemetry.finishRun()
+            }
         }
-        runEventSubscription?.cancel()
-        runEventSubscription = nil
         for conversationID in conversationIDs {
             // This path marks affected threads bootstrap-needed below. Discard
             // and tombstone keyed state rather than retaining transport history
@@ -3511,12 +3848,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         }
         pendingRequests.removeAll()
         ensembleTurnStates.removeAll()
-        activeRequestID = nil
-        activeAgentID = nil
-        activeRunAuthor = nil
-        requestInFlight = false
-        streamingThreadId = nil
-        activeBackendConversationID = nil
+        for runID in Array(activeRuns.keys) { forgetRun(runID) }
         recoveryContexts.removeAll()
         session?.petAnimator?.stopThinking()
         setPanelsThinking(false)
@@ -4451,7 +4783,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
 
     private func advanceBackendEpoch(for request: PendingRequest) -> String {
         guard let idx = threadIndex(request.threadId) else {
-            return activeBackendConversationID
+            return activeRuns[request.id]?.conversationID
                 ?? Self.backendConversationID(threadID: request.threadId, epoch: 0)
         }
         let conversationID: String
@@ -4467,7 +4799,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             conversationID = Self.backendConversationID(
                 threadID: request.threadId, epoch: threads[idx].backendEpoch)
         }
-        activeBackendConversationID = conversationID
+        activeRuns[request.id]?.conversationID = conversationID
         bindRunTelemetry(scopeID: conversationID, to: request)
         // Tool cards are scoped by the same epoch as the bridge. Switching the
         // subscription now rejects any already-queued events from the released
@@ -4482,10 +4814,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
     ) -> Bool {
         let check = {
             !self.invalidated
-                && self.requestInFlight
-                && self.activeRequestID == request.id
-                && self.streamingThreadId == request.threadId
-                && self.activeBackendConversationID == conversationID
+                && self.activeRuns[request.id]?.conversationID == conversationID
                 && self.threads.first(where: { $0.id == request.threadId })?
                     .generation == request.generation
         }

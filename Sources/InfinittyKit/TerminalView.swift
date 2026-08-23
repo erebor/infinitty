@@ -111,6 +111,20 @@ final class TerminalView: NSView {
     private var petScale: CGFloat = 0.5
     private var petIsTemporarilyRevealed = false
     private var handledPetContextClick = false
+    private var interfaceFontFamily: String? = BundledTypography.interfaceFontFamily
+
+    /// Apply the configured UI family to this pane and retain it for overlays
+    /// that are created later (shortcut hints and the todo popover).
+    func applyInterfaceFont(_ family: String?) {
+        interfaceFontFamily = family
+        paneHeader.applyInterfaceFont(family)
+        paneShortcutHintView?.applyInterfaceFont(family)
+        applyInterfaceFontRecursively(family)
+        if let popover = todoPopover, popover.isShown {
+            popover.contentViewController = Self.todoController(
+                for: paneTodos, interfaceFontFamily: family)
+        }
+    }
 
     /// Pulse the inner border while an agent drives this pane; fades 3 s
     /// after the last socket command.
@@ -160,7 +174,8 @@ final class TerminalView: NSView {
             return
         }
         if paneShortcutHintView == nil {
-            let hint = PaneShortcutHintView(number: number)
+            let hint = PaneShortcutHintView(
+                number: number, interfaceFontFamily: interfaceFontFamily)
             addSubview(hint, positioned: .above, relativeTo: nil)
             paneShortcutHintView = hint
         }
@@ -275,7 +290,8 @@ final class TerminalView: NSView {
             if todos.isEmpty {
                 popover.close()
             } else {
-                popover.contentViewController = Self.todoController(for: todos)
+                popover.contentViewController = Self.todoController(
+                    for: todos, interfaceFontFamily: interfaceFontFamily)
             }
         }
     }
@@ -294,16 +310,20 @@ final class TerminalView: NSView {
         let popover = NSPopover()
         popover.behavior = .transient
         popover.animates = true
-        popover.contentViewController = Self.todoController(for: paneTodos)
+        popover.contentViewController = Self.todoController(
+            for: paneTodos, interfaceFontFamily: interfaceFontFamily)
         popover.show(
             relativeTo: paneHeader.todoAnchorView.bounds,
             of: paneHeader.todoAnchorView, preferredEdge: .maxY)
         todoPopover = popover
     }
 
-    private static func todoController(for todos: [PaneTodo]) -> NSViewController {
+    private static func todoController(
+        for todos: [PaneTodo], interfaceFontFamily: String?
+    ) -> NSViewController {
         let controller = NSViewController()
-        controller.view = PaneTodoListView(todos: todos)
+        controller.view = PaneTodoListView(
+            todos: todos, interfaceFontFamily: interfaceFontFamily)
         return controller
     }
 
@@ -926,6 +946,7 @@ final class TerminalView: NSView {
         let reset = menu.addItem(withTitle: "Reset Terminal", action: #selector(resetTerminal(_:)), keyEquivalent: "")
         reset.target = self
         menu.addItem(withTitle: "Close Pane", action: #selector(AppDelegate.closePane(_:)), keyEquivalent: "")
+        menu.applyInterfaceFontRecursively(interfaceFontFamily)
         return menu
     }
 
@@ -963,6 +984,7 @@ final class TerminalView: NSView {
                 action: #selector(hidePetUntilNeeded(_:)), keyEquivalent: "")
             hide.target = self
         }
+        menu.applyInterfaceFontRecursively(interfaceFontFamily)
         return menu
     }
 

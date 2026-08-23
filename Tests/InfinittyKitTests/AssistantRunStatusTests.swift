@@ -112,6 +112,37 @@ final class AssistantRunStatusTests: XCTestCase {
         XCTAssertEqual(AssistantRunStatusSnapshot(model: model).phase, .ready)
     }
 
+    func testLiveRunStatusUsesNaturalAgentCopy() {
+        let model = AIAssistantPanelModel()
+        let runState = AssistantRunPresentationState()
+
+        XCTAssertNil(TitermLiveRunStatus.text(model: model, runState: runState))
+
+        model.isThinking = true
+        model.thinkingLabel = "Thinking"
+        XCTAssertEqual(
+            TitermLiveRunStatus.text(model: model, runState: runState),
+            "Thinking...")
+
+        model.thinkingLabel = "Luna · thinking"
+        XCTAssertEqual(
+            TitermLiveRunStatus.text(model: model, runState: runState),
+            "Luna is thinking...")
+
+        model.streamingAuthor = "Claude"
+        model.streamingText = "partial answer"
+        XCTAssertEqual(
+            TitermLiveRunStatus.text(model: model, runState: runState),
+            "Claude is responding...")
+
+        model.streamingText = nil
+        model.streamingAuthor = nil
+        model.thinkingLabel = "Thinking · +1 running"
+        XCTAssertEqual(
+            TitermLiveRunStatus.text(model: model, runState: runState),
+            "Thinking... · +1 running")
+    }
+
     func testCompactTopBarHidesReadyActivityButKeepsUsage() {
         let model = AIAssistantPanelModel()
         model.model = "Codex · Sol"
@@ -345,6 +376,36 @@ final class AssistantRunStatusTests: XCTestCase {
         XCTAssertEqual(status.usageLabel, "321 / 8.2K context")
         XCTAssertEqual(status.costLabel, "EUR 0.0125")
         XCTAssertTrue(status.usageHelp.contains("321 of 8192"))
+    }
+
+    func testContextProjectionCarriesFractionAndTokenBreakdown() {
+        let model = AIAssistantPanelModel()
+        let runState = AssistantRunPresentationState()
+        var telemetry = AssistantRunTelemetrySnapshot()
+        telemetry.beginRun()
+        telemetry.apply(AssistantRunEvent(
+            provenance: .providerReported,
+            update: .usage(AssistantRunEvent.Usage(
+                lastTokens: AssistantRunEvent.TokenCounts(
+                    input: 101, cachedInput: 17, cacheWriteInput: 3,
+                    output: 29, reasoningOutput: 7, total: 157),
+                contextUsedTokens: 2_000,
+                contextWindowTokens: 8_000))))
+        runState.setTelemetry(telemetry)
+
+        let context = AssistantRunStatusSnapshot(
+            model: model, runState: runState).contextUsage
+        XCTAssertEqual(context?.usedTokens, 2_000)
+        XCTAssertEqual(context?.maxTokens, 8_000)
+        XCTAssertEqual(context?.inputTokens, 101)
+        XCTAssertEqual(context?.outputTokens, 29)
+        XCTAssertEqual(context?.reasoningTokens, 7)
+        XCTAssertEqual(context?.cachedTokens, 20)
+        guard let fraction = context?.usedFraction else {
+            return XCTFail("expected context usage fraction")
+        }
+        XCTAssertEqual(fraction, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(context?.aiUsage.cachedTokens, 20)
     }
 
     func testSafeReasoningSummaryFoldIsBoundedAndCompletionIsAuthoritative() {

@@ -621,7 +621,9 @@ func permissionPromptCall(_ args: [String: Any]) -> String {
         "toolName": toolName,
         "input": preview,
         "reason": "Claude wants permission to use \(toolName).",
-        "availableDecisions": ["allow-once", "allow-session", "deny"],
+        "availableDecisions": [
+            "allow-once", "allow-session", "allow-always", "deny",
+        ],
     ]
     let result = requestAssistantApproval(payload)
     guard let decision = result.decision else {
@@ -630,7 +632,7 @@ func permissionPromptCall(_ args: [String: Any]) -> String {
             message: result.error ?? "Infinitty approval was unavailable.")
     }
     switch decision {
-    case "allow-once", "allow-session":
+    case "allow-once", "allow-session", "allow-always":
         return permissionPromptResponse(
             behavior: "allow", updatedInput: input)
     case "deny":
@@ -703,11 +705,13 @@ func runAmpPermissionHelper() -> Never {
         "toolName": toolName,
         "input": permissionInputPreview(input),
         "reason": "Amp wants permission to use \(toolName).",
-        "availableDecisions": ["allow-once", "allow-session", "deny"],
+        "availableDecisions": [
+            "allow-once", "allow-session", "allow-always", "deny",
+        ],
     ]
     let result = requestAssistantApproval(payload)
     switch result.decision {
-    case "allow-once", "allow-session":
+    case "allow-once", "allow-session", "allow-always":
         exit(0)
     case "deny":
         fail("The user denied this Amp tool request.")

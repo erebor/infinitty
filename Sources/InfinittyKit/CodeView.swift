@@ -272,7 +272,7 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
     private enum Page: Int { case files = 0, changes = 1, chat = 2 }
     private enum DiffMode { case combined, split }
 
-    private let config: AppConfig
+    private var config: AppConfig
     private let panelKind: UtilityPanelKind?
     private weak var session: TerminalSession?
     private var cwdObserver: NSObjectProtocol?
@@ -363,7 +363,8 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
             self.pageControl = CodeSegmentedBar(
                 labels: ["FILES", "CHANGES"],
                 icons: ["folder", "arrow.triangle.branch"],
-                fontSize: 10, fontWeight: .medium, squared: true, neutralSelection: true)
+                fontSize: 10, fontWeight: .medium, squared: true,
+                minimumWidth: 185, neutralSelection: true)
         case .chat:
             self.pageControl = CodeSegmentedBar(
                 labels: ["CHAT"], icons: ["bubble.left.and.bubble.right"],
@@ -383,6 +384,8 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
                 fontSize: 10, fontWeight: .medium, squared: true, neutralSelection: true)
         }
         super.init(nibName: nil, bundle: nil)
+        pageControl.applyInterfaceFont(config.interfaceFontName)
+        markdownToggle.applyInterfaceFont(config.interfaceFontName)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -408,7 +411,8 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         }
 
         searchField.placeholderString = "Search files"
-        searchField.font = .systemFont(ofSize: NSFont.systemFontSize)
+        searchField.font = InterfaceTypography.appKitFont(
+            family: config.interfaceFontName, size: NSFont.systemFontSize)
         searchField.controlSize = .regular
         searchField.isBezeled = false
         searchField.drawsBackground = true
@@ -439,7 +443,8 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         commitRow.isHidden = true
 
         // Header: current folder (files) or repo • branch (changes) + refresh.
-        pathLabel.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
+        pathLabel.font = InterfaceTypography.appKitFont(
+            family: config.interfaceFontName, size: NSFont.systemFontSize, weight: .medium)
         pathLabel.textColor = .secondaryLabelColor
         pathLabel.lineBreakMode = .byTruncatingMiddle
         let refreshButton = NSButton(
@@ -480,7 +485,8 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
 
         // Preview header: file name + markdown Rendered/Raw toggle.
         let previewHeader = NSView()
-        previewTitle.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
+        previewTitle.font = InterfaceTypography.appKitFont(
+            family: config.interfaceFontName, size: NSFont.systemFontSize, weight: .medium)
         previewTitle.textColor = .secondaryLabelColor
         previewTitle.lineBreakMode = .byTruncatingMiddle
         markdownToggle.onChange = { [weak self] index in
@@ -534,7 +540,8 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         fontDownButton.title = "A−"
         fontUpButton.title = "A+"
         for button in [fontDownButton, fontUpButton] {
-            button.font = .systemFont(ofSize: 10, weight: .medium)
+            button.font = InterfaceTypography.appKitFont(
+                family: config.interfaceFontName, size: 10, weight: .medium)
             button.bezelStyle = .inline
             button.isBordered = false
             button.contentTintColor = .secondaryLabelColor
@@ -542,7 +549,8 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         }
         fontDownButton.action = #selector(fontDownTapped(_:))
         fontUpButton.action = #selector(fontUpTapped(_:))
-        fontSizeLabel.font = .systemFont(ofSize: 9, weight: .medium)
+        fontSizeLabel.font = InterfaceTypography.appKitFont(
+            family: config.interfaceFontName, size: 9, weight: .medium)
         fontSizeLabel.textColor = .secondaryLabelColor
         fontSizeLabel.alignment = .center
         fontSizeLabel.stringValue = "\(Int(diffFontSize))"
@@ -675,7 +683,8 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         branchButton.imagePosition = .imageLeading
         branchButton.bezelStyle = .inline
         branchButton.isBordered = false
-        branchButton.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
+        branchButton.font = InterfaceTypography.appKitFont(
+            family: config.interfaceFontName, size: NSFont.systemFontSize, weight: .medium)
         branchButton.contentTintColor = .secondaryLabelColor
         branchButton.target = self
         branchButton.action = #selector(showBranchMenu(_:))
@@ -794,6 +803,27 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
             setPage(.chat)
         } else {
             setPage(.files)
+        }
+        container.applyInterfaceFontRecursively(config.interfaceFontName)
+    }
+
+    func applyConfig(_ newConfig: AppConfig) {
+        config = newConfig
+        pageControl.applyInterfaceFont(newConfig.interfaceFontName)
+        markdownToggle.applyInterfaceFont(newConfig.interfaceFontName)
+        guard isViewLoaded else { return }
+        view.applyInterfaceFontRecursively(newConfig.interfaceFontName)
+        guard let previewRaw, let previewedURL else { return }
+        if ["md", "markdown"].contains(previewedURL.pathExtension.lowercased())
+            && markdownRendered {
+            let width = textView.enclosingScrollView?.contentSize.width ?? 300
+            textView.textStorage?.setAttributedString(
+                MarkdownRender.attributed(
+                    previewRaw, width: width, style: .preview,
+                    bodySize: newConfig.interfaceFontSize,
+                    bodyFontName: newConfig.interfaceFontName))
+        } else {
+            renderPreview()
         }
     }
 
@@ -939,6 +969,7 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
             item.state = branch == changesBranch ? .on : .off
             menu.addItem(item)
         }
+        menu.applyInterfaceFontRecursively(config.interfaceFontName)
         menu.popUp(
             positioning: nil,
             at: NSPoint(x: 0, y: branchButton.bounds.height + 4),
@@ -1493,7 +1524,8 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         updateDiffChrome()
         textView.string = ""
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: config.fontSize),
+            .font: InterfaceTypography.appKitFont(
+                family: config.interfaceFontName, size: config.interfaceFontSize),
             .foregroundColor: NSColor.secondaryLabelColor,
         ]
         textView.textStorage?.append(NSAttributedString(string: text, attributes: attrs))
@@ -1540,7 +1572,10 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         if (ext == "md" || ext == "markdown"), markdownRendered {
             let width = textView.enclosingScrollView?.contentSize.width ?? 300
             textView.textStorage?.setAttributedString(
-                MarkdownRender.attributed(raw, width: width))
+                MarkdownRender.attributed(
+                    raw, width: width, style: .preview,
+                    bodySize: config.interfaceFontSize,
+                    bodyFontName: config.interfaceFontName))
         } else {
             let styled = NSMutableAttributedString(string: raw, attributes: [
                 .font: previewFont(),
@@ -1640,6 +1675,10 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
             let imageView = NSImageView()
             let textField = NSTextField(labelWithString: "")
             textField.lineBreakMode = .byTruncatingMiddle
+            textField.font = InterfaceTypography.appKitFont(
+                family: config.interfaceFontName, size: NSFont.systemFontSize)
+            cell.badge.font = InterfaceTypography.appKitFont(
+                family: config.interfaceFontName, size: 9, weight: .semibold)
             cell.addSubview(imageView)
             cell.addSubview(textField)
             cell.addSubview(cell.badge)
@@ -1665,7 +1704,8 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
 
         if let change = item as? CodeChange {
             let color = statusColor(change)
-            cell.textField?.font = .systemFont(ofSize: NSFont.systemFontSize)
+            cell.textField?.font = InterfaceTypography.appKitFont(
+                family: config.interfaceFontName, size: NSFont.systemFontSize)
             cell.textField?.textColor = .labelColor
             cell.textField?.stringValue = change.path
             cell.badge.stringValue = change.label
@@ -1686,7 +1726,8 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
 
         guard let node = item as? CodeFileNode else { return nil }
         cell.badge.isHidden = true
-        cell.textField?.font = .systemFont(ofSize: NSFont.systemFontSize)
+        cell.textField?.font = InterfaceTypography.appKitFont(
+            family: config.interfaceFontName, size: NSFont.systemFontSize)
         cell.textField?.textColor = .labelColor
         cell.textField?.stringValue = node.nameOverride ?? node.url.lastPathComponent
         cell.imageView?.image = CodeIcon.image(

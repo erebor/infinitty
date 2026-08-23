@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 
 @testable import InfinittyKit
@@ -5,6 +6,49 @@ import XCTest
 final class ConfigTests: XCTestCase {
     func testBuiltInPetIsEnabledByDefault() {
         XCTAssertEqual(AppConfig().pet, "infinitty")
+    }
+
+    func testBundledInterfaceFontIsTheDefaultAt15Points() {
+        let config = AppConfig()
+
+        XCTAssertEqual(config.interfaceFontName, "Bricolage Grotesque")
+        XCTAssertEqual(config.interfaceFontSize, 15)
+        XCTAssertEqual(
+            UISurfaceTheme.theme(for: config).typography.sansFamily,
+            BundledTypography.interfaceFontFamily)
+    }
+
+    func testBundledInterfaceFontRegistersWithTheProcessFontCatalog() {
+        BundledTypography.registerInterfaceFont()
+
+        XCTAssertTrue(
+            NSFontManager.shared.availableFontFamilies.contains {
+                $0.caseInsensitiveCompare(BundledTypography.interfaceFontFamily) == .orderedSame
+            })
+        XCTAssertNotNil(NSFont(name: BundledTypography.interfaceFontFamily, size: 15))
+    }
+
+    func testSelectedInterfaceFontReachesNativeControlsAndMenus() {
+        BundledTypography.registerInterfaceFont()
+
+        let root = NSView(frame: .zero)
+        let label = NSTextField(labelWithString: "Chat")
+        label.font = .systemFont(ofSize: 12)
+        let button = NSButton(title: "Send", target: nil, action: nil)
+        button.font = .systemFont(ofSize: 12)
+        let menu = NSMenu(title: "Models")
+        menu.addItem(NSMenuItem(title: "Opus", action: nil, keyEquivalent: ""))
+        button.menu = menu
+        root.addSubview(label)
+        root.addSubview(button)
+
+        root.applyInterfaceFontRecursively(BundledTypography.interfaceFontFamily)
+
+        XCTAssertEqual(label.font?.familyName, BundledTypography.interfaceFontFamily)
+        XCTAssertEqual(button.font?.familyName, BundledTypography.interfaceFontFamily)
+        let menuFont = menu.items[0].attributedTitle?.attribute(
+            .font, at: 0, effectiveRange: nil) as? NSFont
+        XCTAssertEqual(menuFont?.familyName, BundledTypography.interfaceFontFamily)
     }
 
     func testInterfaceFontSettingsRoundTripSeparatelyFromTerminalFont() {

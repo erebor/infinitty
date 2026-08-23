@@ -788,6 +788,7 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
     var onEvent: (([String: Any]) -> Void)?
 
     private let dataStore: WKWebsiteDataStore
+    private var config: AppConfig
     private var viewportMode: BrowserViewportMode = .desktop
     private var webView: WKWebView!
     private let toolbar = NSVisualEffectView()
@@ -829,8 +830,12 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
     private var annotations: [BrowserAnnotation] = []
     private var markersVisible = true
 
-    init(dataStore: WKWebsiteDataStore = BrowserProfileStore.persistentStore()) {
+    init(
+        dataStore: WKWebsiteDataStore = BrowserProfileStore.persistentStore(),
+        config: AppConfig = AppConfig()
+    ) {
         self.dataStore = dataStore
+        self.config = config
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -870,6 +875,19 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
         ])
         rebuildWebView(reloading: nil)
         configureAnnotationToolbar()
+        root.applyInterfaceFontRecursively(config.interfaceFontName)
+    }
+
+    func applyConfig(_ newConfig: AppConfig) {
+        config = newConfig
+        guard isViewLoaded else { return }
+        view.applyInterfaceFontRecursively(newConfig.interfaceFontName)
+        if let content = siteSettingsPopover?.contentViewController?.viewIfLoaded {
+            content.applyInterfaceFontRecursively(newConfig.interfaceFontName)
+        }
+        if let content = annotationEditorPopover?.contentViewController?.viewIfLoaded {
+            content.applyInterfaceFontRecursively(newConfig.interfaceFontName)
+        }
     }
 
     override func viewDidAppear() {
@@ -912,7 +930,8 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
         iconButton(settingsButton, symbol: "gearshape", label: "Site settings", action: #selector(showSiteSettings))
 
         addressField.placeholderString = "Search or enter website address"
-        addressField.font = .systemFont(ofSize: 13)
+        addressField.font = InterfaceTypography.appKitFont(
+            family: config.interfaceFontName, size: 13)
         addressField.bezelStyle = .roundedBezel
         addressField.delegate = self
         addressField.translatesAutoresizingMaskIntoConstraints = false
@@ -1324,6 +1343,7 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
             withTitle: "Show imported bookmarks (\(BrowserProfileStore.importedBookmarks.count))",
             action: #selector(showImportedBookmarks), keyEquivalent: "")
         bookmarks.target = self
+        menu.applyInterfaceFontRecursively(config.interfaceFontName)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: securityButton.bounds.height), in: securityButton)
     }
 
@@ -1383,6 +1403,8 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
             if self?.siteSettingsPopover === popover { self?.siteSettingsPopover = nil }
         }
         popover.contentViewController = content
+        content.loadViewIfNeeded()
+        content.view.applyInterfaceFontRecursively(config.interfaceFontName)
         siteSettingsPopover = popover
         popover.show(relativeTo: settingsButton.bounds, of: settingsButton, preferredEdge: .maxY)
     }
@@ -1598,6 +1620,8 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
             popover?.performClose(nil)
         }
         popover.contentViewController = editor
+        editor.loadViewIfNeeded()
+        editor.view.applyInterfaceFontRecursively(config.interfaceFontName)
         annotationEditorPopover = popover
         self.rearmInspectorWhenAnnotationEditorCloses = rearmInspectorWhenClosed
         popover.show(relativeTo: anchor, of: webView, preferredEdge: .maxY)

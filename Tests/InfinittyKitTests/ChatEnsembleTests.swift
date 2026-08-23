@@ -135,6 +135,115 @@ final class ChatEnsembleTests: XCTestCase {
         XCTAssertTrue(context.contains("Claude:"))
     }
 
+    func testIdleAgentStartsWhileABusyPeerIsStillRunning() {
+        var starts: [(model: String, completion: PetAssistant.AskCompletion)] = []
+        let assistant = PetAssistant(
+            config: AppConfig(), availableChoices: [.auto] + choices,
+            requestRunner: { _, model, _, completion in
+                starts.append((model, completion))
+            })
+        assistant.submitFromControl("/add-agent claude")
+        assistant.submitFromControl("/add-agent codex")
+
+        assistant.submitFromControl("@claude take your time")
+        XCTAssertEqual(starts.map(\.model), ["Claude · Sonnet"])
+
+        // Codex is idle, so this must not wait behind Claude's turn.
+        assistant.submitFromControl("@codex quick question")
+        XCTAssertEqual(
+            starts.map(\.model), ["Claude · Sonnet", "Codex · GPT-5"])
+
+        starts[1].completion("codex answer", [], nil)
+        starts[0].completion("claude answer", [], nil)
+        let messages = assistant.controlState().threads[0].messages
+        // Codex finished first, so its answer lands first even though Claude
+        // started first.
+        XCTAssertEqual(
+            messages.filter { $0.role == "Assistant" }.map(\.text),
+            ["codex answer", "claude answer"])
+    }
+
+    func testSecondMessageToTheSameAgentStillQueues() {
+        var starts: [(model: String, completion: PetAssistant.AskCompletion)] = []
+        let assistant = PetAssistant(
+            config: AppConfig(), availableChoices: [.auto] + choices,
+            requestRunner: { _, model, _, completion in
+                starts.append((model, completion))
+            })
+        assistant.submitFromControl("/add-agent claude")
+        assistant.submitFromControl("/add-agent codex")
+
+        assistant.submitFromControl("@claude first")
+        assistant.submitFromControl("@claude second")
+        XCTAssertEqual(starts.map(\.model), ["Claude · Sonnet"])
+        XCTAssertEqual(assistant.controlState().queuedRequests, ["@claude second"])
+
+        starts[0].completion("first answer", [], nil)
+        XCTAssertEqual(
+            starts.map(\.model), ["Claude · Sonnet", "Claude · Sonnet"])
+    }
+
+    func testAFanoutTurnStaysSequentialAcrossItsOwnAgents() {
+        var starts: [(model: String, completion: PetAssistant.AskCompletion)] = []
+        let assistant = PetAssistant(
+            config: AppConfig(), availableChoices: [.auto] + choices,
+            requestRunner: { _, model, _, completion in
+                starts.append((model, completion))
+            })
+        assistant.submitFromControl("/add-agent claude")
+        assistant.submitFromControl("/add-agent codex")
+
+        // Both agents are addressed by one turn. Later agents must see the
+        // earlier answer in peer context, so the group stays ordered even
+        // though the two lanes are otherwise independent.
+        assistant.submitFromControl("review this")
+        XCTAssertEqual(starts.map(\.model), ["Claude · Sonnet"])
+        starts[0].completion("claude answer", [], nil)
+        XCTAssertEqual(
+            starts.map(\.model), ["Claude · Sonnet", "Codex · GPT-5"])
+    }
+
+    func testFanoutQueueCollapsesToOneReadReceiptRow() {
+        ShadcnChatFeature.overrideForTesting = true
+        defer { ShadcnChatFeature.overrideForTesting = nil }
+
+        var starts: [(model: String, completion: PetAssistant.AskCompletion)] = []
+        let assistant = PetAssistant(
+            config: AppConfig(), availableChoices: [.auto] + choices,
+            requestRunner: { _, model, _, completion in
+                starts.append((model, completion))
+            })
+        let panel = assistant.makeSidebarPanelView()
+        assistant.submitFromControl("/add-agent claude")
+        assistant.submitFromControl("/add-agent codex")
+
+        assistant.submitFromControl("review this")
+
+        XCTAssertEqual(starts.map(\.model), ["Claude · Sonnet"])
+        XCTAssertEqual(panel.shadcnLiveStatusTextForTesting, "Sonnet is thinking...")
+        XCTAssertEqual(panel.queuedMessagesForTesting, ["review this"])
+        XCTAssertEqual(panel.queuedPromptGroupsForTesting.count, 1)
+        XCTAssertEqual(panel.queuedPromptGroupsForTesting[0].text, "review this")
+        XCTAssertEqual(
+            panel.queuedPromptGroupsForTesting[0].agents.map(\.name),
+            ["Sonnet", "Codex"])
+        XCTAssertEqual(
+            panel.queuedPromptGroupsForTesting[0].agents.map(\.isRead),
+            [true, false])
+
+        starts[0].completion("claude answer", [], nil)
+
+        XCTAssertEqual(starts.map(\.model), ["Claude · Sonnet", "Codex · GPT-5"])
+        XCTAssertEqual(panel.shadcnLiveStatusTextForTesting, "Codex is thinking...")
+        XCTAssertEqual(
+            panel.queuedPromptGroupsForTesting[0].agents.map(\.isRead),
+            [true, true])
+
+        starts[1].completion("codex answer", [], nil)
+        XCTAssertTrue(panel.queuedPromptGroupsForTesting.isEmpty)
+        XCTAssertNil(panel.shadcnLiveStatusTextForTesting)
+    }
+
     func testPetAssistantRunsOneSequentialAttributedFanout() {
         var starts: [(model: String, completion: PetAssistant.AskCompletion)] = []
         let assistant = PetAssistant(

@@ -44,9 +44,11 @@ struct AppConfig {
     /// UI accent for chrome selection (active tab, file-row highlight, chat
     /// bubbles, send button, pinned-tab default). nil = built-in indigo.
     var accentColor: UInt32?
-    /// Font family for Chat and ShadKit interface chrome. nil keeps the
-    /// platform UI font; terminal glyphs continue to use `fontName`.
-    var interfaceFontName: String?
+    /// Font family for Chat and ShadKit interface chrome. The bundled
+    /// Bricolage Grotesque face is the default; nil remains an explicit way
+    /// to return to the platform UI font. Terminal glyphs continue to use
+    /// `fontName`.
+    var interfaceFontName: String? = BundledTypography.interfaceFontFamily
     /// Shared type size for Chat and ShadKit interface chrome. The complete
     /// typography ramp scales with it; terminal glyph size remains `fontSize`.
     var interfaceFontSize: CGFloat = 15

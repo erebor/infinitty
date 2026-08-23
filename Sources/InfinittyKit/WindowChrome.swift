@@ -9,14 +9,18 @@ final class UpdateIndicatorView: NSView {
     private let accent = NSColor(srgbRed: 0.40, green: 0.78, blue: 0.60, alpha: 1)
     private let h: CGFloat = 15
 
-    init(version: String) {
+    init(
+        version: String,
+        interfaceFontFamily: String? = BundledTypography.interfaceFontFamily
+    ) {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 4                 // less rounded than a capsule
         layer?.masksToBounds = true
 
         label.stringValue = "↑ \(version)"
-        label.font = .systemFont(ofSize: 10, weight: .semibold)
+        label.font = InterfaceTypography.appKitFont(
+            family: interfaceFontFamily, size: 10, weight: .semibold)
         label.alignment = .center               // centered text
         label.isEditable = false
         label.isBezeled = false
@@ -264,7 +268,10 @@ final class PaneShortcutHintView: NSView {
     private let label = NSTextField(labelWithString: "")
     var shortcutText: String { label.stringValue }
 
-    init(number: Int) {
+    init(
+        number: Int,
+        interfaceFontFamily: String? = BundledTypography.interfaceFontFamily
+    ) {
         super.init(frame: NSRect(x: 0, y: 0, width: 50, height: 30))
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.withAlphaComponent(0.76).cgColor
@@ -277,7 +284,8 @@ final class PaneShortcutHintView: NSView {
         layer?.shadowOffset = .zero
 
         label.alignment = .center
-        label.font = .monospacedSystemFont(ofSize: 15, weight: .semibold)
+        label.font = InterfaceTypography.appKitFont(
+            family: interfaceFontFamily, size: 15, weight: .semibold)
         label.textColor = .white
         addSubview(label)
         setNumber(number)
@@ -286,6 +294,15 @@ final class PaneShortcutHintView: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func applyInterfaceFont(_ family: String?) {
+        label.font = InterfaceTypography.appKitFont(
+            family: family, size: 15, weight: .semibold)
+        label.sizeToFit()
+        label.frame.origin = NSPoint(
+            x: floor((bounds.width - label.frame.width) / 2),
+            y: floor((bounds.height - label.frame.height) / 2))
+    }
 
     func setNumber(_ number: Int) {
         label.stringValue = "⇧⌥\(number)"

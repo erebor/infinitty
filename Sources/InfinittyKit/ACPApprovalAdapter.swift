@@ -46,7 +46,7 @@ enum ACPApprovalAdapter {
         switch decision {
         case .allowOnce:
             selected = choices.first { $0.kind == "allow_once" }
-        case .allowSession:
+        case .allowSession, .allowAlways:
             // A cached session grant can meet a later request that only offers
             // one-shot approval. Degrade safely instead of fabricating an
             // `allow_always` option id.
@@ -99,7 +99,7 @@ enum ACPApprovalAdapter {
         let kinds = Set(options(from: params).map(\.kind))
         var decisions: [AssistantApprovalDecision] = []
         if kinds.contains("allow_once") { decisions.append(.allowOnce) }
-        if kinds.contains("allow_always") { decisions.append(.allowSession) }
+        if kinds.contains("allow_always") { decisions.append(.allowAlways) }
         if kinds.contains("reject_once") || kinds.contains("reject_always") {
             decisions.append(.deny)
         }

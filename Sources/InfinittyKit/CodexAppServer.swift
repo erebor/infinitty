@@ -109,11 +109,15 @@ final class CodexAppServer: @unchecked Sendable {
     init(
         executableURL: URL? = nil,
         mcpExecutableURL: URL? = nil,
-        profile: AgentExecutionProfile = .workspaceChat
+        profile: AgentExecutionProfile = .workspaceChat,
+        handshakeTimeout: TimeInterval = CodexAppServer.rpcTimeoutSeconds,
+        threadStartTimeout: TimeInterval = CodexAppServer.threadStartTimeoutSeconds
     ) {
         self.executableURLOverride = executableURL
         self.mcpExecutableURLOverride = mcpExecutableURL
         self.profile = profile
+        self.handshakeTimeout = handshakeTimeout
+        self.threadStartTimeout = threadStartTimeout
     }
 
     // MARK: - Public API
@@ -178,8 +182,14 @@ final class CodexAppServer: @unchecked Sendable {
                 let workingDirectory = cwd?.isEmpty == false
                     ? cwd!
                     : FileManager.default.currentDirectoryPath
-                _ = try? await self.ensureThread(
-                    model: model, cwd: workingDirectory, context: context)
+                do {
+                    _ = try await self.ensureThread(
+                        model: model, cwd: workingDirectory, context: context)
+                } catch {
+                    // Warm-up is best-effort, but a lost warm-up means the
+                    // first real turn pays the full cold start — leave a trace.
+                    PetLog.log("codex-warmup thread/start failed: \(error)")
+                }
             }
             await context.turnGate.release()
         }
@@ -374,10 +384,13 @@ final class CodexAppServer: @unchecked Sendable {
             return context.threadID
         }
         if let cached { return cached }
-        let threadStart = try await sendRequest(method: "thread/start", params: [
-            "model": model,
-            "cwd": cwd,
-        ])
+        let threadStart = try await sendRequest(
+            method: "thread/start",
+            params: [
+                "model": model,
+                "cwd": cwd,
+            ],
+            timeout: threadStartTimeout)
         guard let id = (threadStart["thread"] as? [String: Any])?["id"] as? String else {
             throw CodexBridgeError.protocolViolation(
                 "thread/start did not return a thread id.")
@@ -549,14 +562,23 @@ final class CodexAppServer: @unchecked Sendable {
     /// continuation forever — and with it the turn gate, bricking the assistant
     /// until restart. `awaitTurn` gets the long turn timeout; the handshake RPCs
     /// get this shorter one.
-    private static let rpcTimeoutSeconds: TimeInterval = 30
+    static let rpcTimeoutSeconds: TimeInterval = 30
+
+    /// `thread/start` is the one handshake RPC that legitimately runs long:
+    /// a cold codex may refresh its plugin marketplaces (30-40s observed)
+    /// before answering. Everything else keeps the short deadline.
+    static let threadStartTimeoutSeconds: TimeInterval = 120
+
+    private let handshakeTimeout: TimeInterval
+    private let threadStartTimeout: TimeInterval
 
     private func sendRequest(
         method: String,
         params: [String: Any],
         requiresInitialization: Bool = true,
-        timeout: TimeInterval = CodexAppServer.rpcTimeoutSeconds
+        timeout: TimeInterval? = nil
     ) async throws -> [String: Any] {
+        let timeout = timeout ?? handshakeTimeout
         if requiresInitialization {
             try await ensureInitialized()
         }

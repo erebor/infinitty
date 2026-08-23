@@ -49,7 +49,9 @@ enum ClaudeManagedApprovalAdapter {
         for approval: ClaudeManagedToolApproval,
         decision: AssistantApprovalDecision
     ) -> [String: Any] {
-        let allowed = decision == .allowOnce || decision == .allowSession
+        let allowed = decision == .allowOnce
+            || decision == .allowSession
+            || decision == .allowAlways
         var event: [String: Any] = [
             "type": "user.tool_confirmation",
             "tool_use_id": approval.eventID,
