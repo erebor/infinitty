@@ -253,7 +253,7 @@ final class ConversationQualityLogTests: XCTestCase {
         XCTAssertEqual(migrated.messageCount, 13)
     }
 
-    func testLegacyMigrationReplaysOnlyCrashTailFromExistingSegment() throws {
+    func testLegacyMigrationReplaysCrashTailSuffixFromExistingSegment() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -283,17 +283,30 @@ final class ConversationQualityLogTests: XCTestCase {
         try JSONEncoder().encode(legacy).write(to: summaryURL)
         let handle = try FileHandle(forWritingTo: segmentURL)
         try handle.seekToEnd()
-        try handle.write(contentsOf: encodedLine("crash tail"))
-        try handle.close()
+        func encodedLine(_ text: String, timestamp: Date) throws -> Data {
+            var data = try encoder.encode(ConversationQualityEvent(
+                timestamp: timestamp,
+                conversationID: "chat", surface: "chat", kind: "message",
+                role: "You", text: text, tool: nil, toolPhase: nil,
+                toolSucceeded: nil, toolErrorCode: nil, argumentKeys: nil,
+                signals: []))
+            data.append(0x0A)
+            return data
+        }
         let summaryDate = try XCTUnwrap(summaryURL.resourceValues(
             forKeys: [.contentModificationDateKey]).contentModificationDate)
+        try handle.write(contentsOf: encodedLine(
+            "first crash tail", timestamp: summaryDate.addingTimeInterval(1)))
+        try handle.write(contentsOf: encodedLine(
+            "second crash tail", timestamp: summaryDate.addingTimeInterval(2)))
+        try handle.close()
         try FileManager.default.setAttributes(
-            [.modificationDate: summaryDate.addingTimeInterval(1)],
+            [.modificationDate: summaryDate.addingTimeInterval(3)],
             ofItemAtPath: segmentURL.path)
 
         let migrated = ConversationQualityLog(directoryURL: directory).summary()
-        XCTAssertEqual(migrated.eventCount, 13)
-        XCTAssertEqual(migrated.messageCount, 13)
+        XCTAssertEqual(migrated.eventCount, 14)
+        XCTAssertEqual(migrated.messageCount, 14)
     }
 
     func testOversizedToolMetadataIsBoundedWithinFileAndRetentionCaps() throws {
@@ -418,7 +431,9 @@ final class ConversationQualityLogTests: XCTestCase {
             JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
         XCTAssertEqual(result["ok"] as? Bool, true)
         XCTAssertEqual(result["messages"] as? Int, 1)
+        XCTAssertEqual(result["storage"] as? String, "private_local")
         XCTAssertFalse(raw.contains("The private message body"))
-        XCTAssertEqual(result["log_directory"] as? String, directory.path)
+        XCTAssertNil(result["log_directory"])
+        XCTAssertFalse(raw.contains(directory.path))
     }
 }

@@ -353,9 +353,10 @@ final class ConversationQualityLog: @unchecked Sendable {
     }
 
     /// The bare legacy summary stored no byte offsets. A segment created after
-    /// the summary is wholly new; an older segment modified afterward has an
-    /// already-counted prefix, so recover only its final crash-tail record. The
-    /// checkpoint written immediately afterward makes later recovery exact.
+    /// the summary is wholly new. For an older segment, realtime events stamped
+    /// after the summary identify the appended suffix; the final record remains
+    /// a storage-order fallback for a same-second or explicitly backdated tail.
+    /// The checkpoint written afterward makes later recovery exact.
     private func replayLegacyModifiedSegments(after checkpointDate: Date) {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -371,16 +372,23 @@ final class ConversationQualityLog: @unchecked Sendable {
             let modified = values?.contentModificationDate ?? .distantPast
             guard modified >= checkpointDate else { continue }
             guard let data = try? Data(contentsOf: url) else { continue }
-            let lines = data.split(separator: 0x0A)
+            let events = data.split(separator: 0x0A).compactMap {
+                try? decoder.decode(ConversationQualityEvent.self, from: Data($0))
+            }
             let createdAfterCheckpoint = values?.creationDate.map {
                 $0 >= checkpointDate
             } ?? false
-            let linesToReplay = createdAfterCheckpoint
-                ? Array(lines)
-                : Array(lines.suffix(1))
-            for line in linesToReplay {
-                guard let event = try? decoder.decode(
-                    ConversationQualityEvent.self, from: Data(line)) else { continue }
+            let eventsToReplay: ArraySlice<ConversationQualityEvent>
+            if createdAfterCheckpoint {
+                eventsToReplay = events[...]
+            } else if let suffixStart = events.firstIndex(where: {
+                $0.timestamp > checkpointDate
+            }) {
+                eventsToReplay = events[suffixStart...]
+            } else {
+                eventsToReplay = events.suffix(1)
+            }
+            for event in eventsToReplay {
                 applyToAggregate(event)
             }
         }
