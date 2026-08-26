@@ -577,9 +577,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         // finishes one TCC sheet before the next one is presented.
         let requestedPermissionProbes = VoiceComputerPermissionAccess
             .requestedCapabilities(arguments: CommandLine.arguments)
-        if !requestedPermissionProbes.isEmpty {
+        let permissionRequestPlan = VoiceComputerPermissionAccess.serializedRequestPlan(
+            requestedPermissionProbes,
+            isGranted: { VoiceComputerPermissionAccess.live.status($0).granted })
+        if !permissionRequestPlan.isEmpty {
             Task { @MainActor in
-                for capability in requestedPermissionProbes {
+                for capability in permissionRequestPlan {
                     _ = await VoiceComputerPermissionAccess.live.request(capability)
                 }
             }

@@ -113,9 +113,38 @@ final class TitermAgentAvatarTests: XCTestCase {
 
         let expanded = VoiceAgentDockLayout.expandedHitRect(
             in: panel,
-            iconCenter: first)
+            iconCenter: first,
+            reversedIndex: 0)
         XCTAssertEqual(expanded.minX, panel.minX + 18)
         XCTAssertGreaterThan(expanded.maxX, first.x)
         XCTAssertLessThanOrEqual(expanded.maxX, panel.maxX)
+    }
+
+    func testParkedAgentDockFitsEightAgentsOnAShortDisplay() {
+        let screen = NSRect(x: 0, y: 23, width: 900, height: 560)
+        let size = VoiceAgentDockLayout.panelSize(in: screen)
+        let panel = NSRect(
+            origin: VoiceAgentDockLayout.panelOrigin(in: screen),
+            size: size)
+        XCTAssertGreaterThanOrEqual(panel.minY, screen.minY)
+        XCTAssertLessThanOrEqual(panel.maxY, screen.maxY)
+
+        let last = VoiceAgentDockLayout.iconCenter(in: panel, reversedIndex: 7)
+        let card = VoiceAgentDockLayout.expandedHitRect(
+            in: panel, iconCenter: last, reversedIndex: 7)
+        XCTAssertGreaterThanOrEqual(card.minY, panel.minY)
+        XCTAssertLessThanOrEqual(card.maxY, panel.maxY)
+    }
+
+    func testPinnedAgentReturnsAfterHoveringAnotherAgent() {
+        let pinned = UUID()
+        let other = UUID()
+        var state = VoiceAgentDockExpansionState()
+        state.togglePin(pinned)
+        XCTAssertEqual(state.visibleID, pinned)
+        state.setHovered(true, id: other)
+        XCTAssertEqual(state.visibleID, other)
+        state.setHovered(false, id: other)
+        XCTAssertEqual(state.visibleID, pinned)
     }
 }

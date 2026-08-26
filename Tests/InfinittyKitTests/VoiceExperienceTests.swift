@@ -132,6 +132,21 @@ final class VoiceExperienceTests: XCTestCase {
     }
 
     @MainActor
+    func testUnchangedAgentMonitorSampleDoesNotRefreshDock() {
+        let store = VoiceAgentDockStore()
+        let id = store.park(agentName: "Codex", task: "Build")
+        var refreshes = 0
+        store.onItemsChanged = { refreshes += 1 }
+
+        store.update(
+            id, status: .starting, detail: "Preparing the agent")
+        XCTAssertEqual(refreshes, 0)
+
+        store.update(id, status: .running, detail: "Working")
+        XCTAssertEqual(refreshes, 1)
+    }
+
+    @MainActor
     func testCompletedChatAgentCanReceiveAnotherVoiceFollowUp() throws {
         let store = VoiceAgentDockStore()
         var sent = ""

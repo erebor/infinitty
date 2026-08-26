@@ -297,6 +297,27 @@ struct VoiceComputerPermissionAccess {
         }
     }
 
+    static func serializedRequestPlan(
+        _ requested: [VoicePermissionCapability],
+        isGranted: (VoicePermissionCapability) -> Bool
+    ) -> [VoicePermissionCapability] {
+        let requestedSet = Set(requested)
+        var plan = [VoicePermissionCapability]()
+        for capability in [VoicePermissionCapability.camera, .microphone]
+        where requestedSet.contains(capability) && !isGranted(capability) {
+            plan.append(capability)
+        }
+        // These APIs return after presenting system-owned recovery UI rather
+        // than after the user has finished with it. Present at most one per
+        // launch so a later prompt cannot race or cover that UI.
+        if let settingsMediated = [
+            VoicePermissionCapability.screenRecording, .accessibility, .fullDiskAccess,
+        ].first(where: { requestedSet.contains($0) && !isGranted($0) }) {
+            plan.append(settingsMediated)
+        }
+        return plan
+    }
+
     func ensureScreenRecording() -> Bool {
         screenGranted() || requestScreen()
     }

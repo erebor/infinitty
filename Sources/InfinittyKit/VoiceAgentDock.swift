@@ -39,10 +39,17 @@ enum VoiceAgentDockLayout {
     static let cardWidth: CGFloat = 310
     static let cardHeight: CGFloat = 300
 
+    static func panelSize(in visibleFrame: NSRect) -> NSSize {
+        NSSize(
+            width: min(panelSize.width, max(1, visibleFrame.width - 2 * screenInset)),
+            height: min(panelSize.height, max(1, visibleFrame.height - 2 * screenInset)))
+    }
+
     static func panelOrigin(in visibleFrame: NSRect) -> CGPoint {
-        CGPoint(
+        let size = panelSize(in: visibleFrame)
+        return CGPoint(
             x: visibleFrame.minX + screenInset,
-            y: visibleFrame.maxY - panelSize.height - screenInset)
+            y: visibleFrame.maxY - size.height - screenInset)
     }
 
     static func iconCenter(in panelFrame: NSRect, reversedIndex: Int) -> CGPoint {
@@ -52,12 +59,44 @@ enum VoiceAgentDockLayout {
                 - CGFloat(reversedIndex) * (avatarSize + itemSpacing))
     }
 
-    static func expandedHitRect(in panelFrame: NSRect, iconCenter: CGPoint) -> CGRect {
-        CGRect(
+    static func cardVerticalOffset(reversedIndex: Int, panelHeight: CGFloat) -> CGFloat {
+        let rowTop = CGFloat(reversedIndex) * (avatarSize + itemSpacing)
+        let availableBottom = panelHeight - contentInset
+        return min(0, availableBottom - rowTop - cardHeight)
+    }
+
+    static func expandedHitRect(
+        in panelFrame: NSRect,
+        iconCenter: CGPoint,
+        reversedIndex: Int
+    ) -> CGRect {
+        let swiftOffset = cardVerticalOffset(
+            reversedIndex: reversedIndex,
+            panelHeight: panelFrame.height)
+        let cardTop = iconCenter.y + avatarSize / 2 - swiftOffset
+        return CGRect(
             x: panelFrame.minX + contentInset,
-            y: iconCenter.y + avatarSize / 2 - cardHeight,
+            y: cardTop - cardHeight,
             width: avatarSize + cardSpacing + cardWidth,
             height: cardHeight)
+    }
+}
+
+struct VoiceAgentDockExpansionState: Equatable {
+    var pinnedID: UUID?
+    var hoveredID: UUID?
+    var visibleID: UUID? { hoveredID ?? pinnedID }
+
+    mutating func togglePin(_ id: UUID) {
+        pinnedID = pinnedID == id ? nil : id
+    }
+
+    mutating func setHovered(_ hovering: Bool, id: UUID) {
+        if hovering {
+            hoveredID = id
+        } else if hoveredID == id {
+            hoveredID = nil
+        }
     }
 }
 
@@ -235,9 +274,12 @@ final class VoiceAgentDockStore: ObservableObject {
         recentOutput: String? = nil
     ) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
-        if let status { items[index].status = status }
-        if let detail { items[index].detail = detail }
-        if let recentOutput { items[index].recentOutput = recentOutput }
+        var candidate = items[index]
+        if let status { candidate.status = status }
+        if let detail { candidate.detail = detail }
+        if let recentOutput { candidate.recentOutput = recentOutput }
+        guard candidate != items[index] else { return }
+        items[index] = candidate
         changed()
     }
 
@@ -555,43 +597,41 @@ final class VoiceChatAgentMonitor {
 private struct VoiceAgentDockRootView: View {
     @ObservedObject var store: VoiceAgentDockStore
     let onExpansionChanged: (UUID?) -> Void
-    @State private var expandedID: UUID?
-    @State private var pinnedID: UUID?
-    @State private var hoveredIDs: Set<UUID> = []
+    @State private var expansion = VoiceAgentDockExpansionState()
     @State private var drafts: [UUID: String] = [:]
     @State private var sendErrors: [UUID: String] = [:]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: VoiceAgentDockLayout.itemSpacing) {
-            ForEach(store.items.reversed()) { item in
-                HStack(alignment: .top, spacing: VoiceAgentDockLayout.cardSpacing) {
-                    dockButton(item)
-                        .onHover { setHover($0, for: item.id) }
-                    if expandedID == item.id {
-                        card(item)
-                            .transition(.move(edge: .leading).combined(with: .opacity))
+        GeometryReader { geometry in
+            VStack(alignment: .leading, spacing: VoiceAgentDockLayout.itemSpacing) {
+                ForEach(Array(store.items.reversed().enumerated()), id: \.element.id) {
+                    index, item in
+                    HStack(alignment: .top, spacing: VoiceAgentDockLayout.cardSpacing) {
+                        dockButton(item)
                             .onHover { setHover($0, for: item.id) }
+                        if expansion.visibleID == item.id {
+                            card(item)
+                                .offset(y: VoiceAgentDockLayout.cardVerticalOffset(
+                                    reversedIndex: index,
+                                    panelHeight: geometry.size.height))
+                                .transition(.move(edge: .leading).combined(with: .opacity))
+                                .onHover { setHover($0, for: item.id) }
+                        }
                     }
+                    .frame(height: VoiceAgentDockLayout.avatarSize, alignment: .top)
+                    .zIndex(expansion.visibleID == item.id ? 1 : 0)
                 }
-                .frame(height: VoiceAgentDockLayout.avatarSize, alignment: .top)
-                .zIndex(expandedID == item.id ? 1 : 0)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(VoiceAgentDockLayout.contentInset)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .padding(VoiceAgentDockLayout.contentInset)
-        .onChange(of: expandedID) { _, value in onExpansionChanged(value) }
+        .onChange(of: expansion.visibleID) { _, value in onExpansionChanged(value) }
     }
 
     private func dockButton(_ item: VoiceAgentDockItem) -> some View {
         Button {
             withAnimation(.easeOut(duration: 0.16)) {
-                if pinnedID == item.id {
-                    pinnedID = nil
-                    expandedID = nil
-                } else {
-                    pinnedID = item.id
-                    expandedID = item.id
-                }
+                expansion.togglePin(item.id)
             }
         } label: {
             ZStack(alignment: .topTrailing) {
@@ -617,19 +657,23 @@ private struct VoiceAgentDockRootView: View {
         }
         .buttonStyle(.plain)
         .help("\(item.agentName): \(item.task)")
+        .accessibilityLabel("\(item.agentName) agent")
+        .accessibilityValue(item.status.label)
+        .accessibilityHint(item.task)
     }
 
     private func setHover(_ hovering: Bool, for itemID: UUID) {
         if hovering {
-            hoveredIDs.insert(itemID)
-            withAnimation(.easeOut(duration: 0.16)) { expandedID = itemID }
+            withAnimation(.easeOut(duration: 0.16)) {
+                expansion.setHovered(true, id: itemID)
+            }
             return
         }
-        hoveredIDs.remove(itemID)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            guard !hoveredIDs.contains(itemID), pinnedID != itemID,
-                  expandedID == itemID else { return }
-            withAnimation(.easeOut(duration: 0.16)) { expandedID = nil }
+            guard expansion.hoveredID == itemID else { return }
+            withAnimation(.easeOut(duration: 0.16)) {
+                expansion.setHovered(false, id: itemID)
+            }
         }
     }
 
@@ -805,6 +849,7 @@ final class VoiceAgentDockWindowManager {
             }))
         if #available(macOS 13.0, *) { hosting.sizingOptions = [] }
         hosting.frame = NSRect(origin: .zero, size: size)
+        hosting.autoresizingMask = [.width, .height]
         panel.contentView = hosting
         return panel
     }
@@ -813,7 +858,11 @@ final class VoiceAgentDockWindowManager {
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main
         guard let frame = screen?.visibleFrame else { return }
-        panel.setFrameOrigin(VoiceAgentDockLayout.panelOrigin(in: frame))
+        panel.setFrame(
+            NSRect(
+                origin: VoiceAgentDockLayout.panelOrigin(in: frame),
+                size: VoiceAgentDockLayout.panelSize(in: frame)),
+            display: panel.isVisible)
     }
 
     private func installMouseMonitoring() {
@@ -836,10 +885,13 @@ final class VoiceAgentDockWindowManager {
             return hypot(point.x - center.x, point.y - center.y) <= 30
         }) ?? false
         let overExpandedCard: Bool
-        if let expandedID, let center = iconCenter(for: expandedID) {
+        if let expandedID, let center = iconCenter(for: expandedID),
+           let reversedIndex = store.map({ Array($0.items.reversed()) })?
+            .firstIndex(where: { $0.id == expandedID }) {
             let cardRect = VoiceAgentDockLayout.expandedHitRect(
                 in: panel.frame,
-                iconCenter: center)
+                iconCenter: center,
+                reversedIndex: reversedIndex)
             overExpandedCard = cardRect.contains(point)
         } else {
             overExpandedCard = false

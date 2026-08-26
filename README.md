@@ -412,7 +412,9 @@ scripts/verify-dev-app.sh .build/dev-app/Infinitty.app
 Accessibility and Full Disk Access can be named in the same lists. Screen
 Recording changes require quitting and reopening Infinitty after enabling the
 System Settings switch; camera and microphone status can be rechecked without
-discarding the signed development identity.
+discarding the signed development identity. When more than one outstanding
+System Settings-mediated grant is named, the launcher opens one per run so
+macOS permission sheets cannot overlap; rerun it after completing that grant.
 
 ### Releasing
 

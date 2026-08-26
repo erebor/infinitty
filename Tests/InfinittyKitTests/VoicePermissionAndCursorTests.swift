@@ -126,6 +126,24 @@ final class VoicePermissionAndCursorTests: XCTestCase {
                 .isEmpty)
     }
 
+    func testPermissionRequestPlanAwaitsMediaThenOpensOneSettingsFlow() {
+        XCTAssertEqual(
+            VoiceComputerPermissionAccess.serializedRequestPlan(
+                VoicePermissionCapability.allCases,
+                isGranted: { _ in false }),
+            [.camera, .microphone, .screenRecording])
+        XCTAssertEqual(
+            VoiceComputerPermissionAccess.serializedRequestPlan(
+                VoicePermissionCapability.allCases,
+                isGranted: { [.camera, .microphone, .screenRecording].contains($0) }),
+            [.accessibility])
+        XCTAssertEqual(
+            VoiceComputerPermissionAccess.serializedRequestPlan(
+                VoicePermissionCapability.allCases,
+                isGranted: { $0 != .fullDiskAccess }),
+            [.fullDiskAccess])
+    }
+
     func testPermissionErrorHasStructuredRemediation() throws {
         let access = VoiceComputerPermissionAccess(
             screenGranted: { false }, requestScreen: { false },
