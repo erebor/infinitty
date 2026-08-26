@@ -253,7 +253,7 @@ final class ConversationQualityLogTests: XCTestCase {
         XCTAssertEqual(migrated.messageCount, 13)
     }
 
-    func testLegacyMigrationReplaysCrashTailSuffixFromExistingSegment() throws {
+    func testLegacyMigrationMarksSameSecondExistingTailUnresolved() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -307,11 +307,15 @@ final class ConversationQualityLogTests: XCTestCase {
             ofItemAtPath: segmentURL.path)
 
         let migrated = ConversationQualityLog(directoryURL: directory).summary()
-        XCTAssertEqual(migrated.eventCount, 14)
-        XCTAssertEqual(migrated.messageCount, 14)
+        XCTAssertEqual(migrated.eventCount, 12)
+        XCTAssertEqual(migrated.messageCount, 12)
+        XCTAssertEqual(
+            ConversationQualityLog(directoryURL: directory)
+                .legacyUnresolvedSegmentCount(),
+            1)
     }
 
-    func testLegacyMigrationReplaysBackdatedImportedTailSuffix() throws {
+    func testLegacyMigrationMarksBackdatedExistingTailUnresolved() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -354,8 +358,12 @@ final class ConversationQualityLogTests: XCTestCase {
             ofItemAtPath: segmentURL.path)
 
         let migrated = ConversationQualityLog(directoryURL: directory).summary()
-        XCTAssertEqual(migrated.eventCount, 22)
-        XCTAssertEqual(migrated.messageCount, 22)
+        XCTAssertEqual(migrated.eventCount, 20)
+        XCTAssertEqual(migrated.messageCount, 20)
+        XCTAssertEqual(
+            ConversationQualityLog(directoryURL: directory)
+                .legacyUnresolvedSegmentCount(),
+            1)
     }
 
     func testOversizedToolMetadataIsBoundedWithinFileAndRetentionCaps() throws {
@@ -481,6 +489,7 @@ final class ConversationQualityLogTests: XCTestCase {
         XCTAssertEqual(result["ok"] as? Bool, true)
         XCTAssertEqual(result["messages"] as? Int, 1)
         XCTAssertEqual(result["storage"] as? String, "private_local")
+        XCTAssertEqual(result["legacy_unresolved_segments"] as? Int, 0)
         XCTAssertFalse(raw.contains("The private message body"))
         XCTAssertNil(result["log_directory"])
         XCTAssertFalse(raw.contains(directory.path))

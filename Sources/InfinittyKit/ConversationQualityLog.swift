@@ -27,6 +27,7 @@ struct ConversationQualitySummary: Codable, Equatable {
 private struct ConversationQualityCheckpoint: Codable {
     let summary: ConversationQualitySummary
     let processedBytes: [String: Int]
+    let legacyUnresolvedSegments: [String]?
 }
 
 enum ConversationQualityAnalyzer {
@@ -108,6 +109,7 @@ final class ConversationQualityLog: @unchecked Sendable {
     private var aggregateSignalCounts: [String: Int] = [:]
     private var aggregateToolFailureCounts: [String: Int] = [:]
     private var processedBytes: [String: Int] = [:]
+    private var legacyUnresolvedSegments = Set<String>()
 
     init(
         directoryURL: URL? = nil,
@@ -232,6 +234,13 @@ final class ConversationQualityLog: @unchecked Sendable {
         }
     }
 
+    func legacyUnresolvedSegmentCount() -> Int {
+        ioQueue.sync {
+            loadAggregateIfNeeded()
+            return legacyUnresolvedSegments.count
+        }
+    }
+
     private func enqueue(_ event: ConversationQualityEvent) {
         ioQueue.async { [weak self] in self?.append(event) }
     }
@@ -279,6 +288,8 @@ final class ConversationQualityLog: @unchecked Sendable {
             ConversationQualityCheckpoint.self, from: data) {
             setAggregate(checkpoint.summary)
             processedBytes = checkpoint.processedBytes
+            legacyUnresolvedSegments = Set(
+                checkpoint.legacyUnresolvedSegments ?? [])
         } else if let data = try? Data(contentsOf: summaryURL),
                   let legacy = try? JSONDecoder().decode(
                     ConversationQualitySummary.self, from: data) {
@@ -352,11 +363,11 @@ final class ConversationQualityLog: @unchecked Sendable {
         })
     }
 
-    /// The bare legacy summary stored no byte offsets. A segment created after
-    /// the summary is wholly new. For an older segment, realtime events stamped
-    /// after the summary identify the appended suffix; the final record remains
-    /// a storage-order fallback for a same-second or explicitly backdated tail.
-    /// The checkpoint written afterward makes later recovery exact.
+    /// A bare legacy summary has no byte offsets, so an existing segment's
+    /// summarized prefix and crash tail cannot be separated without guessing.
+    /// Preserve and report that segment as unresolved instead of corrupting the
+    /// aggregate. A segment created after the summary is wholly new and safe to
+    /// replay. The checkpoint written afterward makes later recovery exact.
     private func replayLegacyModifiedSegments(after checkpointDate: Date) {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -378,36 +389,12 @@ final class ConversationQualityLog: @unchecked Sendable {
             let createdAfterCheckpoint = values?.creationDate.map {
                 $0 >= checkpointDate
             } ?? false
-            let eventsToReplay: ArraySlice<ConversationQualityEvent>
             if createdAfterCheckpoint {
-                eventsToReplay = events[...]
-            } else if let suffixStart = events.firstIndex(where: {
-                $0.timestamp > checkpointDate
-            }) {
-                eventsToReplay = events[suffixStart...]
-            } else if let finalEvent = events.last,
-                      Self.filesystemSecond(finalEvent.timestamp)
-                        == Self.filesystemSecond(checkpointDate) {
-                let second = Self.filesystemSecond(finalEvent.timestamp)
-                let suffixStart = events.lastIndex(where: {
-                    Self.filesystemSecond($0.timestamp) != second
-                }).map { events.index(after: $0) } ?? events.startIndex
-                eventsToReplay = events[suffixStart...]
-            } else if let suffixStart = events.indices.dropFirst().last(where: {
-                events[$0].timestamp < events[events.index(before: $0)].timestamp
-            }) {
-                eventsToReplay = events[suffixStart...]
+                for event in events { applyToAggregate(event) }
             } else {
-                eventsToReplay = events.suffix(1)
-            }
-            for event in eventsToReplay {
-                applyToAggregate(event)
+                legacyUnresolvedSegments.insert(url.lastPathComponent)
             }
         }
-    }
-
-    private static func filesystemSecond(_ date: Date) -> Int64 {
-        Int64(date.timeIntervalSince1970.rounded(.down))
     }
 
     private func compactStorageEvent(
@@ -479,7 +466,8 @@ final class ConversationQualityLog: @unchecked Sendable {
     private func persistCheckpoint() {
         do {
             let data = try JSONEncoder().encode(ConversationQualityCheckpoint(
-                summary: aggregateSummary(), processedBytes: processedBytes))
+                summary: aggregateSummary(), processedBytes: processedBytes,
+                legacyUnresolvedSegments: legacyUnresolvedSegments.sorted()))
             try data.write(to: summaryURL, options: .atomic)
             try fileManager.setAttributes(
                 [.posixPermissions: 0o600], ofItemAtPath: summaryURL.path)
