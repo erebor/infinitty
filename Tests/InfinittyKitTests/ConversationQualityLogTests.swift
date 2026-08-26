@@ -433,6 +433,42 @@ final class ConversationQualityLogTests: XCTestCase {
             1)
     }
 
+    func testLegacyMigrationMarksInjectedReadFailureUnresolvedAcrossRestart() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        let summaryURL = directory.appendingPathComponent("quality-summary.json")
+        try JSONEncoder().encode(ConversationQualitySummary(
+            eventCount: 3, messageCount: 3, toolCallCount: 0,
+            failedToolCallCount: 0, signalCounts: [:], toolFailureCounts: [:]))
+            .write(to: summaryURL)
+        let checkpointDate = try XCTUnwrap(summaryURL.resourceValues(
+            forKeys: [.contentModificationDateKey]).contentModificationDate)
+        let segmentURL = directory.appendingPathComponent("2026-08-27.jsonl")
+        try Data("valid bytes hidden by injected read failure\n".utf8)
+            .write(to: segmentURL)
+        try FileManager.default.setAttributes(
+            [.creationDate: checkpointDate.addingTimeInterval(1),
+             .modificationDate: checkpointDate.addingTimeInterval(1)],
+            ofItemAtPath: segmentURL.path)
+        let migrated = ConversationQualityLog(
+            directoryURL: directory,
+            readData: { url in
+                if url.lastPathComponent == segmentURL.lastPathComponent {
+                    throw CocoaError(.fileReadNoPermission)
+                }
+                return try Data(contentsOf: url)
+            })
+        XCTAssertEqual(migrated.summary().eventCount, 3)
+        XCTAssertEqual(migrated.legacyUnresolvedSegmentCount(), 1)
+        XCTAssertEqual(
+            ConversationQualityLog(directoryURL: directory)
+                .legacyUnresolvedSegmentCount(),
+            1)
+    }
+
     func testRetentionPreservesUnresolvedLegacyEvidence() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -468,6 +504,45 @@ final class ConversationQualityLogTests: XCTestCase {
 
         XCTAssertTrue(FileManager.default.fileExists(atPath: segmentURL.path))
         XCTAssertEqual(log.legacyUnresolvedSegmentCount(), 1)
+    }
+
+    func testUnresolvedLegacyEvidenceUsesBoundedQuarantine() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        let summaryURL = directory.appendingPathComponent("quality-summary.json")
+        try JSONEncoder().encode(ConversationQualitySummary(
+            eventCount: 1, messageCount: 1, toolCallCount: 0,
+            failedToolCallCount: 0, signalCounts: [:], toolFailureCounts: [:]))
+            .write(to: summaryURL)
+        let checkpointDate = try XCTUnwrap(summaryURL.resourceValues(
+            forKeys: [.contentModificationDateKey]).contentModificationDate)
+        for index in 0..<4 {
+            let url = directory.appendingPathComponent("2026-08-2\(index).jsonl")
+            try Data(String(repeating: "invalid", count: 60).utf8).write(to: url)
+            try FileManager.default.setAttributes(
+                [.creationDate: checkpointDate.addingTimeInterval(1),
+                 .modificationDate: checkpointDate.addingTimeInterval(1)],
+                ofItemAtPath: url.path)
+        }
+        let log = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 1_024)
+        _ = log.summary()
+        let retainedBytes = try FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.fileSizeKey])
+            .filter { $0.pathExtension == "jsonl" }
+            .reduce(0) {
+                $0 + (try $1.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+            }
+        XCTAssertLessThanOrEqual(retainedBytes, 256)
+        XCTAssertGreaterThan(log.legacyDiscardedSegmentCountValue(), 0)
+        XCTAssertEqual(
+            log.legacyUnresolvedSegmentCount()
+                + log.legacyDiscardedSegmentCountValue(),
+            4)
     }
 
     func testOversizedToolMetadataIsBoundedWithinFileAndRetentionCaps() throws {
@@ -594,6 +669,7 @@ final class ConversationQualityLogTests: XCTestCase {
         XCTAssertEqual(result["messages"] as? Int, 1)
         XCTAssertEqual(result["storage"] as? String, "private_local")
         XCTAssertEqual(result["legacy_unresolved_segments"] as? Int, 0)
+        XCTAssertEqual(result["legacy_discarded_segments"] as? Int, 0)
         XCTAssertFalse(raw.contains("The private message body"))
         XCTAssertNil(result["log_directory"])
         XCTAssertFalse(raw.contains(directory.path))

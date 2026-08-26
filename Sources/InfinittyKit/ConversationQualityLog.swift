@@ -28,6 +28,7 @@ private struct ConversationQualityCheckpoint: Codable {
     let summary: ConversationQualitySummary
     let processedBytes: [String: Int]
     let legacyUnresolvedSegments: [String]?
+    let legacyDiscardedSegmentCount: Int?
 }
 
 enum ConversationQualityAnalyzer {
@@ -98,6 +99,7 @@ final class ConversationQualityLog: @unchecked Sendable {
     private let maximumMessageBytes: Int
     private let maximumMetadataBytes: Int
     private let maximumArgumentKeys: Int
+    private let readData: (URL) throws -> Data
     private var previousAssistantText: [String: String] = [:]
     private var conversationRecency: [String: UInt64] = [:]
     private var conversationClock: UInt64 = 0
@@ -110,12 +112,14 @@ final class ConversationQualityLog: @unchecked Sendable {
     private var aggregateToolFailureCounts: [String: Int] = [:]
     private var processedBytes: [String: Int] = [:]
     private var legacyUnresolvedSegments = Set<String>()
+    private var legacyDiscardedSegmentCount = 0
 
     init(
         directoryURL: URL? = nil,
         fileManager: FileManager = .default,
         maximumFileBytes: Int = 5 * 1_024 * 1_024,
-        maximumTotalBytes: Int = 128 * 1_024 * 1_024
+        maximumTotalBytes: Int = 128 * 1_024 * 1_024,
+        readData: @escaping (URL) throws -> Data = { try Data(contentsOf: $0) }
     ) {
         self.fileManager = fileManager
         self.maximumFileBytes = max(1_024, maximumFileBytes)
@@ -129,6 +133,7 @@ final class ConversationQualityLog: @unchecked Sendable {
             32, min(512, self.maximumFileBytes / 16))
         self.maximumArgumentKeys = max(
             1, min(16, self.maximumFileBytes / 256))
+        self.readData = readData
         self.ioQueue = DispatchQueue(
             label: "com.jasonkneen.infinitty.conversation-quality",
             qos: .utility)
@@ -241,6 +246,13 @@ final class ConversationQualityLog: @unchecked Sendable {
         }
     }
 
+    func legacyDiscardedSegmentCountValue() -> Int {
+        ioQueue.sync {
+            loadAggregateIfNeeded()
+            return legacyDiscardedSegmentCount
+        }
+    }
+
     private func enqueue(_ event: ConversationQualityEvent) {
         ioQueue.async { [weak self] in self?.append(event) }
     }
@@ -290,6 +302,8 @@ final class ConversationQualityLog: @unchecked Sendable {
             processedBytes = checkpoint.processedBytes
             legacyUnresolvedSegments = Set(
                 checkpoint.legacyUnresolvedSegments ?? [])
+            legacyDiscardedSegmentCount =
+                checkpoint.legacyDiscardedSegmentCount ?? 0
         } else if let data = try? Data(contentsOf: summaryURL),
                   let legacy = try? JSONDecoder().decode(
                     ConversationQualitySummary.self, from: data) {
@@ -298,6 +312,7 @@ final class ConversationQualityLog: @unchecked Sendable {
             replayLegacyModifiedSegments(after: summaryModificationDate)
         }
         replayUncheckpointedEvents()
+        enforceRetention()
         persistCheckpoint()
     }
 
@@ -385,7 +400,7 @@ final class ConversationQualityLog: @unchecked Sendable {
             let createdAfterCheckpoint = values?.creationDate.map {
                 $0 > checkpointDate
             } ?? false
-            guard let data = try? Data(contentsOf: url) else {
+            guard let data = try? readData(url) else {
                 legacyUnresolvedSegments.insert(url.lastPathComponent)
                 continue
             }
@@ -473,7 +488,8 @@ final class ConversationQualityLog: @unchecked Sendable {
         do {
             let data = try JSONEncoder().encode(ConversationQualityCheckpoint(
                 summary: aggregateSummary(), processedBytes: processedBytes,
-                legacyUnresolvedSegments: legacyUnresolvedSegments.sorted()))
+                legacyUnresolvedSegments: legacyUnresolvedSegments.sorted(),
+                legacyDiscardedSegmentCount: legacyDiscardedSegmentCount))
             try data.write(to: summaryURL, options: .atomic)
             try fileManager.setAttributes(
                 [.posixPermissions: 0o600], ofItemAtPath: summaryURL.path)
@@ -490,6 +506,24 @@ final class ConversationQualityLog: @unchecked Sendable {
             (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         }
         var total = sizes.reduce(0, +)
+        let unresolvedBudget = max(1, maximumTotalBytes / 4)
+        var unresolvedTotal = zip(files, sizes).reduce(0) { result, entry in
+            legacyUnresolvedSegments.contains(entry.0.lastPathComponent)
+                ? result + entry.1 : result
+        }
+        while unresolvedTotal > unresolvedBudget,
+              let expiredIndex = files.firstIndex(where: {
+                legacyUnresolvedSegments.contains($0.lastPathComponent)
+              }) {
+            let expiredSize = sizes.remove(at: expiredIndex)
+            let expired = files.remove(at: expiredIndex)
+            total -= expiredSize
+            unresolvedTotal -= expiredSize
+            processedBytes.removeValue(forKey: expired.lastPathComponent)
+            legacyUnresolvedSegments.remove(expired.lastPathComponent)
+            legacyDiscardedSegmentCount += 1
+            try? fileManager.removeItem(at: expired)
+        }
         while files.count > 1, total > maximumTotalBytes {
             guard let expiredIndex = files.firstIndex(where: {
                 !legacyUnresolvedSegments.contains($0.lastPathComponent)

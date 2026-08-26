@@ -231,12 +231,15 @@ final class FloatingCursorToolHandler: NSObject {
     let summary = await conversationQualityLog.summaryAsync()
     let unresolvedLegacySegments = conversationQualityLog
       .legacyUnresolvedSegmentCount()
+    let discardedLegacySegments = conversationQualityLog
+      .legacyDiscardedSegmentCountValue()
     let toolFailures = Dictionary(uniqueKeysWithValues: Array(
       summary.toolFailureCounts.sorted(by: { $0.key < $1.key }).prefix(64)))
     return try jsonString([
       "ok": true,
       "storage": "private_local",
       "legacy_unresolved_segments": unresolvedLegacySegments,
+      "legacy_discarded_segments": discardedLegacySegments,
       "events": summary.eventCount,
       "messages": summary.messageCount,
       "tool_calls": summary.toolCallCount,
