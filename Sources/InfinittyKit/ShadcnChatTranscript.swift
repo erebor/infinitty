@@ -102,7 +102,8 @@ private struct ShadcnTranscriptView: View {
                     message: UIMessage(
                         id: "in-flight", role: .assistant, text: streamingText,
                         author: model.streamingAuthor),
-                    messageFontSize: model.messageFontSize
+                    messageFontSize: model.messageFontSize,
+                    isStreaming: true
                 )
             } else if model.isThinking {
                 AIMessage(.assistant) {

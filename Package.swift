@@ -12,6 +12,14 @@ let package = Package(
         // picked up here without a tag and push each time. Swap to
         // `.package(url: …, from: "0.1.0")` once it settles.
         .package(path: "../ShadKit"),
+
+        // BlobatarKit — native SwiftUI port of Blobatar, the deterministic
+        // avatar character set. https://github.com/jasonkneen/blobatarKit
+        //
+        // Sibling checkout for the same reason as ShadKit above. Draws with
+        // SwiftUI paths only: no WebView, JavaScript runtime, SVG parser, or
+        // third-party dependency rides along with it.
+        .package(path: "../blobatarKit"),
     ],
     targets: [
         .target(name: "CPty"),
@@ -22,6 +30,7 @@ let package = Package(
                 .product(name: "ShadcnUI", package: "ShadKit"),
                 .product(name: "AIElementsUI", package: "ShadKit"),
                 .product(name: "AIElementsGallery", package: "ShadKit"),
+                .product(name: "BlobatarSwiftUI", package: "blobatarKit"),
             ],
             resources: [.process("Resources")]
         ),

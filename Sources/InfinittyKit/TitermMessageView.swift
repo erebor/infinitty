@@ -50,6 +50,11 @@ struct TitermMessageView: View {
     let onRegenerate: ((UIMessage) -> Void)?
     let onOpenLink: ((URL) -> Bool)?
     let usesAgentBubble: Bool
+    /// True only for the in-flight row the transcript renders from
+    /// `streamingText`. It is what puts the byline avatar into its working
+    /// pose, so the face answering right now is distinguishable from the
+    /// completed turns above it.
+    let isStreaming: Bool
 
     @Environment(\.shadcnPalette) private var palette
     @Environment(\.shadcnTheme) private var theme
@@ -61,7 +66,8 @@ struct TitermMessageView: View {
         onCopy: ((UIMessage) -> Void)? = nil,
         onRegenerate: ((UIMessage) -> Void)? = nil,
         onOpenLink: ((URL) -> Bool)? = nil,
-        usesAgentBubble: Bool = false
+        usesAgentBubble: Bool = false,
+        isStreaming: Bool = false
     ) {
         self.message = message
         self.messageFontSize = TitermChatTypography.messageSize(for: messageFontSize)
@@ -70,6 +76,7 @@ struct TitermMessageView: View {
         self.onRegenerate = onRegenerate
         self.onOpenLink = onOpenLink
         self.usesAgentBubble = usesAgentBubble
+        self.isStreaming = isStreaming
     }
 
     private var sources: [AISource] {
@@ -103,10 +110,10 @@ struct TitermMessageView: View {
         AIMessage(message.role) {
             if message.role == .assistant, let author = message.author {
                 HStack(spacing: Space.x1_5) {
-                    ShadcnAvatar(
-                        initials: Self.initials(for: author),
-                        size: .small,
-                        tint: agentColor
+                    TitermAgentAvatar(
+                        name: author,
+                        size: 24,
+                        activity: isStreaming ? .working : .idle
                     )
 
                     VStack(alignment: .leading, spacing: 2) {
@@ -239,15 +246,6 @@ struct TitermMessageView: View {
             .opacity(palette.isDark ? 0.14 : 0.09)
     }
 
-    private var agentColor: Color? {
-        guard message.role == .assistant, let author = message.author, !author.isEmpty else { return nil }
-        let colors = [
-            palette.chart1, palette.chart2, palette.chart3,
-            palette.chart4, palette.chart5,
-        ]
-        return colors[Self.agentColorSlot(for: author)]
-    }
-
     /// Stable across launches, so an auto-named agent keeps its bubble colour.
     static func agentColorSlot(for author: String) -> Int {
         var hash: UInt32 = 2_166_136_261
@@ -257,14 +255,6 @@ struct TitermMessageView: View {
         return Int(hash % 5)
     }
 
-    /// Initials from author name for avatar display.
-    private static func initials(for name: String) -> String {
-        let words = name.split(whereSeparator: { $0.isWhitespace || $0 == "-" })
-        if words.count > 1 {
-            return String(words.prefix(2).compactMap(\.first)).uppercased()
-        }
-        return String(name.prefix(2)).uppercased()
-    }
 }
 
 private struct TitermMessageContent<Content: View>: View {

@@ -73,16 +73,22 @@ struct TitermAgentReceiptStack: View {
     private func avatar(_ agent: TitermAgentReceipt, index: Int) -> some View {
         let color = chartColor(at: index)
         return ZStack(alignment: .bottomTrailing) {
-            ShadcnAvatar(initials: Self.initials(for: agent.name), size: .small, tint: color)
-                .opacity(agent.isRead ? 1 : 0.42)
-                .overlay {
-                    Circle()
-                        .stroke(
-                            agent.isRead
-                                ? color
-                                : palette.mutedForeground.opacity(0.35),
-                            lineWidth: 1.5)
-                }
+            // A read receipt means that lane has started, so a read agent
+            // thinks and an unread one dozes until its turn comes up.
+            TitermAgentAvatar(
+                name: agent.name,
+                size: 24,
+                activity: agent.isRead ? .working : .waiting
+            )
+            .opacity(agent.isRead ? 1 : 0.42)
+            .overlay {
+                Circle()
+                    .stroke(
+                        agent.isRead
+                            ? color
+                            : palette.mutedForeground.opacity(0.35),
+                        lineWidth: 1.5)
+            }
 
             if agent.isRead {
                 ZStack {
@@ -108,11 +114,4 @@ struct TitermAgentReceiptStack: View {
             index % 5]
     }
 
-    private static func initials(for name: String) -> String {
-        let words = name.split(whereSeparator: { $0.isWhitespace || $0 == "-" })
-        if words.count > 1 {
-            return String(words.prefix(2).compactMap(\.first)).uppercased()
-        }
-        return String(name.prefix(2)).uppercased()
-    }
 }

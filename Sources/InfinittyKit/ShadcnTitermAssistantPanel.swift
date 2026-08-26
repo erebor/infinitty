@@ -280,8 +280,11 @@ struct TitermAssistantPanel: View {
                     .foregroundStyle(palette.mutedForeground)
 
                 HStack(spacing: Space.x1_5) {
-                    ForEach(Array(model.roster.enumerated()), id: \.element.id) { index, agent in
-                        rosterAgentButton(agent, index: index)
+                    // No enumeration: the avatar's colour now comes off the
+                    // agent's name, so a roster reorder no longer restyles
+                    // every chip after the moved one.
+                    ForEach(model.roster) { agent in
+                        rosterAgentButton(agent)
                     }
                 }
             }
@@ -296,21 +299,22 @@ struct TitermAssistantPanel: View {
         }
     }
 
-    private func rosterAgentButton(_ agent: AIAssistantRosterEntry, index: Int) -> some View {
+    private func rosterAgentButton(_ agent: AIAssistantRosterEntry) -> some View {
         let isDefaultAgent = agent.name.lowercased() == "auto"
         let protectsLastEnabledAgent = agent.isEnabled
             && model.roster.filter(\.isEnabled).count == 1
         let cannotDisable = isDefaultAgent || protectsLastEnabledAgent
-        let agentColor = chartColor(at: index)
 
         return Button(action: {
             if !cannotDisable { model.toggleAgent(agent.id) }
         }) {
             HStack(spacing: Space.x1) {
-                ShadcnAvatar(
-                    initials: agentInitials(agent.name),
-                    size: .small,
-                    tint: agentColor
+                // A disabled agent is off duty, so it holds a static sleeping
+                // pose rather than the dimmed chip being the only signal.
+                TitermAgentAvatar(
+                    name: agent.name,
+                    size: 24,
+                    activity: agent.isEnabled ? .idle : .resting
                 )
                 Text(agent.name)
                     .font(theme.typography.sans(theme.typography.xs, weight: .medium))
@@ -336,19 +340,6 @@ struct TitermAssistantPanel: View {
         .accessibilityLabel(
             "\(agent.name), \(agent.isEnabled ? "enabled" : "disabled")"
                 + (cannotDisable ? ", always enabled" : ""))
-    }
-
-    private func chartColor(at index: Int) -> Color {
-        [palette.chart1, palette.chart2, palette.chart3, palette.chart4, palette.chart5][
-            index % 5]
-    }
-
-    private func agentInitials(_ name: String) -> String {
-        let words = name.split(whereSeparator: { $0.isWhitespace || $0 == "-" })
-        if words.count > 1 {
-            return String(words.prefix(2).compactMap(\.first)).uppercased()
-        }
-        return String(name.prefix(2)).uppercased()
     }
 
     // MARK: Transcript
@@ -393,7 +384,8 @@ struct TitermAssistantPanel: View {
                             author: model.streamingAuthor),
                         messageFontSize: model.messageFontSize,
                         onOpenLink: onOpenLink,
-                        usesAgentBubble: model.roster.count > 1)
+                        usesAgentBubble: model.roster.count > 1,
+                        isStreaming: true)
                 }
             }
             .id(conversationIdentity)
