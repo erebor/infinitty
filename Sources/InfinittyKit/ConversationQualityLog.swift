@@ -114,6 +114,7 @@ final class ConversationQualityLog: @unchecked Sendable {
     private var conversationRecency: [String: UInt64] = [:]
     private var conversationClock: UInt64 = 0
     private var aggregateLoaded = false
+    private var isInitialRecovery = false
     private var loadedBareLegacySummary = false
     private var aggregateEventCount = 0
     private var aggregateMessageCount = 0
@@ -319,6 +320,8 @@ final class ConversationQualityLog: @unchecked Sendable {
     private func loadAggregateIfNeeded() {
         guard !aggregateLoaded else { return }
         aggregateLoaded = true
+        isInitialRecovery = true
+        defer { isInitialRecovery = false }
         if let data = try? Data(contentsOf: summaryURL),
            let checkpoint = try? JSONDecoder().decode(
             ConversationQualityCheckpoint.self, from: data) {
@@ -570,6 +573,9 @@ final class ConversationQualityLog: @unchecked Sendable {
     }
 
     private func discardLegacyEvidence(at url: URL) -> String? {
+        guard !hasPreparedDiscardMarker(for: url.lastPathComponent) else {
+            return nil
+        }
         guard let discard = try? createDiscardMarker(for: url) else { return nil }
         do {
             try moveData(url, discard.evidence)
@@ -589,6 +595,23 @@ final class ConversationQualityLog: @unchecked Sendable {
             return discard.id
         } catch {
             return nil
+        }
+    }
+
+    private func hasPreparedDiscardMarker(for originalName: String) -> Bool {
+        let markers = (try? fileManager.contentsOfDirectory(
+            at: discardMarkerDirectoryURL,
+            includingPropertiesForKeys: nil))?.filter {
+                $0.pathExtension == "marker"
+            } ?? []
+        return markers.contains { marker in
+            guard let data = try? Data(contentsOf: marker) else { return false }
+            if let decoded = try? JSONDecoder().decode(
+                ConversationQualityDiscardMarker.self, from: data) {
+                return decoded.originalName == originalName
+                    && decoded.phase != "quarantined"
+            }
+            return String(data: data, encoding: .utf8) == originalName
         }
     }
 
@@ -632,15 +655,20 @@ final class ConversationQualityLog: @unchecked Sendable {
                 legacyDiscardedSegmentIDs.insert(id)
                 guard !alreadyCheckpointed else { continue }
             } else {
+                let original = directoryURL.appendingPathComponent(name)
+                guard !fileManager.fileExists(atPath: original.path) else {
+                    try? removeMarkerData(marker)
+                    continue
+                }
                 completedLegacyMarkers.append((id, name))
                 continue
             }
 
-            legacyUnresolvedSegments.remove(name)
             let original = directoryURL.appendingPathComponent(name)
             if fileManager.fileExists(atPath: original.path) {
-                if !loadedBareLegacySummary { processedBytes[name] = 0 }
+                reconcileReplacementMetadata(name: name, url: original)
             } else {
+                legacyUnresolvedSegments.remove(name)
                 processedBytes.removeValue(forKey: name)
             }
         }
@@ -651,16 +679,44 @@ final class ConversationQualityLog: @unchecked Sendable {
         let baselineCoverage = min(
             legacyDiscardedBaselineCount, unidentifiedLegacyMarkers.count)
         for entry in unidentifiedLegacyMarkers.dropFirst(baselineCoverage) {
-            let original = directoryURL.appendingPathComponent(entry.name)
-            guard !fileManager.fileExists(atPath: original.path) else {
-                try? removeMarkerData(
-                    discardMarkerDirectoryURL
-                        .appendingPathComponent(entry.id + ".marker"))
-                continue
-            }
             legacyDiscardedSegmentIDs.insert(entry.id)
             legacyUnresolvedSegments.remove(entry.name)
             processedBytes.removeValue(forKey: entry.name)
+        }
+    }
+
+    private func reconcileReplacementMetadata(name: String, url: URL) {
+        let size = (try? url.resourceValues(
+            forKeys: [.fileSizeKey]).fileSize) ?? 0
+        if !isInitialRecovery {
+            if processedBytes[name] == size {
+                legacyUnresolvedSegments.remove(name)
+            } else {
+                legacyUnresolvedSegments.insert(name)
+                processedBytes[name] = size
+            }
+            return
+        }
+        guard !loadedBareLegacySummary else { return }
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let data = try? readData(url) else {
+            legacyUnresolvedSegments.insert(name)
+            processedBytes[name] = size
+            return
+        }
+        let lines = data.split(separator: 0x0A)
+        let fullyDecodable = !lines.isEmpty && lines.allSatisfy {
+            (try? decoder.decode(
+                ConversationQualityEvent.self, from: Data($0))) != nil
+        }
+        if fullyDecodable {
+            legacyUnresolvedSegments.remove(name)
+            processedBytes[name] = 0
+        } else {
+            legacyUnresolvedSegments.insert(name)
+            processedBytes[name] = size
         }
     }
 
