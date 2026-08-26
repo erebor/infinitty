@@ -250,8 +250,10 @@ final class ConversationQualityLog: @unchecked Sendable {
 
     func summary() -> ConversationQualitySummary {
         ioQueue.sync {
-            loadAggregateIfNeeded()
-            return aggregateSummary()
+            (try? withDirectoryLock {
+                refreshAggregateLocked()
+                return aggregateSummary()
+            }) ?? aggregateSummary()
         }
     }
 
@@ -265,24 +267,32 @@ final class ConversationQualityLog: @unchecked Sendable {
                         toolFailureCounts: [:]))
                     return
                 }
-                self.loadAggregateIfNeeded()
-                continuation.resume(returning: self.aggregateSummary())
+                let summary = (try? self.withDirectoryLock {
+                    self.refreshAggregateLocked()
+                    return self.aggregateSummary()
+                }) ?? self.aggregateSummary()
+                continuation.resume(returning: summary)
             }
         }
     }
 
     func legacyUnresolvedSegmentCount() -> Int {
         ioQueue.sync {
-            loadAggregateIfNeeded()
-            return legacyUnresolvedSegments.count
+            (try? withDirectoryLock {
+                refreshAggregateLocked()
+                return legacyUnresolvedSegments.count
+            }) ?? legacyUnresolvedSegments.count
         }
     }
 
     func legacyDiscardedSegmentCountValue() -> Int {
         ioQueue.sync {
-            loadAggregateIfNeeded()
-            return legacyDiscardedBaselineCount
-                + legacyDiscardedSegmentIDs.count
+            (try? withDirectoryLock {
+                refreshAggregateLocked()
+                return legacyDiscardedBaselineCount
+                    + legacyDiscardedSegmentIDs.count
+            }) ?? (legacyDiscardedBaselineCount
+                + legacyDiscardedSegmentIDs.count)
         }
     }
 
@@ -292,40 +302,61 @@ final class ConversationQualityLog: @unchecked Sendable {
 
     private func append(_ event: ConversationQualityEvent) {
         do {
-            loadAggregateIfNeeded()
-            try fileManager.createDirectory(
-                at: directoryURL, withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700])
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            var storedEvent = event
-            var data = try encoder.encode(storedEvent)
-            if data.count + 1 > maximumFileBytes {
-                storedEvent = compactStorageEvent(from: event)
-                data = try encoder.encode(storedEvent)
+            try withDirectoryLock {
+                refreshAggregateLocked()
+                let encoder = JSONEncoder()
+                encoder.dateEncodingStrategy = .iso8601
+                var storedEvent = event
+                var data = try encoder.encode(storedEvent)
+                if data.count + 1 > maximumFileBytes {
+                    storedEvent = compactStorageEvent(from: event)
+                    data = try encoder.encode(storedEvent)
+                }
+                guard data.count + 1 <= maximumFileBytes else { return }
+                data.append(0x0A)
+                let url = logURL(
+                    for: event.timestamp, anticipatedBytes: data.count)
+                beforeDataFileOpen?(url)
+                let opened = try openLogFile(at: url)
+                if let identity = opened.createdIdentity {
+                    processCreatedFileIdentities[
+                        url.lastPathComponent] = identity
+                }
+                let handle = opened.handle
+                defer { try? handle.close() }
+                try handle.seekToEnd()
+                try handle.write(contentsOf: data)
+                applyToAggregate(storedEvent)
+                processedBytes[url.lastPathComponent] = Int(handle.offsetInFile)
+                enforceRetention()
+                persistCheckpoint()
             }
-            guard data.count + 1 <= maximumFileBytes else { return }
-            data.append(0x0A)
-            let url = logURL(for: event.timestamp, anticipatedBytes: data.count)
-            beforeDataFileOpen?(url)
-            let opened = try openLogFile(at: url)
-            if let identity = opened.createdIdentity {
-                processCreatedFileIdentities[url.lastPathComponent] = identity
-            }
-            let handle = opened.handle
-            defer { try? handle.close() }
-            try handle.seekToEnd()
-            try handle.write(contentsOf: data)
-            applyToAggregate(storedEvent)
-            processedBytes[url.lastPathComponent] = Int(handle.offsetInFile)
-            enforceRetention()
-            persistCheckpoint()
         } catch {
             // Diagnostics must never break or leak into the user's conversation.
         }
     }
 
     private func loadAggregateIfNeeded() {
+        try? withDirectoryLock { refreshAggregateLocked() }
+    }
+
+    private func refreshAggregateLocked() {
+        aggregateLoaded = false
+        aggregateEventCount = 0
+        aggregateMessageCount = 0
+        aggregateToolCallCount = 0
+        aggregateFailedToolCallCount = 0
+        aggregateSignalCounts = [:]
+        aggregateToolFailureCounts = [:]
+        processedBytes = [:]
+        legacyUnresolvedSegments = []
+        legacyDiscardedBaselineCount = 0
+        legacyDiscardedSegmentIDs = []
+        loadedBareLegacySummary = false
+        loadAggregateFromDiskLocked()
+    }
+
+    private func loadAggregateFromDiskLocked() {
         guard !aggregateLoaded else { return }
         aggregateLoaded = true
         isInitialRecovery = true
@@ -353,6 +384,30 @@ final class ConversationQualityLog: @unchecked Sendable {
         replayUncheckpointedEvents()
         enforceRetention()
         persistCheckpoint()
+    }
+
+    private func withDirectoryLock<T>(_ body: () throws -> T) throws -> T {
+        try fileManager.createDirectory(
+            at: directoryURL, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        let lockURL = directoryURL.appendingPathComponent(".quality.lock")
+        let descriptor = Darwin.open(
+            lockURL.path,
+            O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW,
+            mode_t(0o600))
+        guard descriptor >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard flock(descriptor, LOCK_EX) == 0 else {
+            let code = errno
+            Darwin.close(descriptor)
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+        defer {
+            _ = flock(descriptor, LOCK_UN)
+            Darwin.close(descriptor)
+        }
+        return try body()
     }
 
     private func replayUncheckpointedEvents() {

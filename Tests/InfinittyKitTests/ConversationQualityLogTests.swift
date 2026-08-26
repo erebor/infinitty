@@ -658,13 +658,14 @@ final class ConversationQualityLogTests: XCTestCase {
             [.creationDate: checkpointDate.addingTimeInterval(1),
              .modificationDate: checkpointDate.addingTimeInterval(1)],
             ofItemAtPath: segmentURL.path)
-        var failedEvidenceRemoval = false
+        var evidenceRemovalFailures = 0
         let log = ConversationQualityLog(
             directoryURL: directory, maximumFileBytes: 1_024,
             maximumTotalBytes: 1_024,
             removeData: { url in
-                if url.pathExtension == "evidence", !failedEvidenceRemoval {
-                    failedEvidenceRemoval = true
+                if url.pathExtension == "evidence",
+                   evidenceRemovalFailures < 5 {
+                    evidenceRemovalFailures += 1
                     throw CocoaError(.fileWriteNoPermission)
                 }
                 try FileManager.default.removeItem(at: url)
@@ -725,13 +726,14 @@ final class ConversationQualityLogTests: XCTestCase {
                  .modificationDate: checkpointDate.addingTimeInterval(1)],
                 ofItemAtPath: url.path)
         }
-        var failedEvidenceRemoval = false
+        var evidenceRemovalFailures = 0
         let log = ConversationQualityLog(
             directoryURL: directory, maximumFileBytes: 1_024,
             maximumTotalBytes: 2_048,
             removeData: { url in
-                if url.pathExtension == "evidence", !failedEvidenceRemoval {
-                    failedEvidenceRemoval = true
+                if url.pathExtension == "evidence",
+                   evidenceRemovalFailures < 4 {
+                    evidenceRemovalFailures += 1
                     throw CocoaError(.fileWriteNoPermission)
                 }
                 try FileManager.default.removeItem(at: url)
@@ -744,15 +746,13 @@ final class ConversationQualityLogTests: XCTestCase {
                 try? externalPrefix.write(to: url)
             },
             readFileIdentity: { _ in nil })
-        XCTAssertEqual(log.legacyUnresolvedSegmentCount(), 2)
-        try FileManager.default.removeItem(at: otherURL)
         log.recordMessage(
             conversationID: "live-race", surface: "chat", role: "You",
             text: "trigger recovery", timestamp: replacementDate)
         _ = log.summary()
 
-        XCTAssertEqual(log.legacyUnresolvedSegmentCount(), 2)
-        XCTAssertEqual(log.legacyDiscardedSegmentCountValue(), 1)
+        XCTAssertEqual(log.legacyUnresolvedSegmentCount(), 1)
+        XCTAssertEqual(log.legacyDiscardedSegmentCountValue(), 2)
         XCTAssertTrue(FileManager.default.fileExists(atPath: segmentURL.path))
     }
 
@@ -802,6 +802,59 @@ final class ConversationQualityLogTests: XCTestCase {
             try decoder.decode(ConversationQualityEvent.self, from: Data($0))
         }
         XCTAssertEqual(Set(events.compactMap(\.text)).count, 200)
+        let restarted = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024 * 1_024,
+            maximumTotalBytes: 2 * 1_024 * 1_024)
+        XCTAssertEqual(restarted.summary().eventCount, 200)
+    }
+
+    func testConcurrentSelectionHonorsFileAndTotalRetentionCaps() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let first = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 1_024)
+        let second = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 1_024)
+        let group = DispatchGroup()
+        let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
+        for index in 0..<40 {
+            group.enter()
+            DispatchQueue.global().async {
+                first.recordMessage(
+                    conversationID: "first", surface: "chat", role: "You",
+                    text: "first-\(index)-" + String(repeating: "x", count: 700),
+                    timestamp: timestamp)
+                group.leave()
+            }
+            group.enter()
+            DispatchQueue.global().async {
+                second.recordMessage(
+                    conversationID: "second", surface: "chat", role: "You",
+                    text: "second-\(index)-" + String(repeating: "y", count: 700),
+                    timestamp: timestamp)
+                group.leave()
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 10), .success)
+        _ = first.summary()
+        _ = second.summary()
+
+        let files = try FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.fileSizeKey]).filter {
+                $0.pathExtension == "jsonl"
+            }
+        let sizes = try files.map {
+            try $0.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        }
+        XCTAssertTrue(sizes.allSatisfy { $0 <= 1_024 })
+        XCTAssertLessThanOrEqual(sizes.reduce(0, +), 1_024)
+        let restarted = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 1_024)
+        XCTAssertEqual(restarted.summary().eventCount, 80)
     }
 
     func testLegacyScalarReceiptCoverageIgnoresPendingOriginals() throws {
