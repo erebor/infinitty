@@ -102,15 +102,28 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
 
   func stop() {
     queue.async { [self] in
-      guard !isStopped else { return }
-      isStopped = true
-      socket?.cancel(with: .goingAway, reason: nil)
-      socket = nil
-      urlSession?.invalidateAndCancel()
-      urlSession = nil
+      stopLocked(stopAudioEngine: true)
     }
-    stopAudio()
-    onStopped?()
+  }
+
+  private func stopLocked(stopAudioEngine: Bool) {
+    guard !isStopped else { return }
+    isStopped = true
+    socket?.cancel(with: .goingAway, reason: nil)
+    socket = nil
+    urlSession?.invalidateAndCancel()
+    urlSession = nil
+
+    if stopAudioEngine {
+      stopAudio()
+    } else {
+      stopRecordingInput()
+    }
+
+    if !didNotifyStopped {
+      didNotifyStopped = true
+      onStopped?()
+    }
   }
 
   /// Push-to-talk release: stop capturing, commit the buffered audio, and ask
@@ -388,8 +401,7 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
         }
       }
       if shouldStopAfterResponse, !startedTool {
-        print("[Voice] push-to-talk response complete; closing session")
-        stop()
+        closeAfterPlaybackDrains()
       }
 
     default:
@@ -402,6 +414,16 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
     onTranscript?(
       VoiceTranscriptTurn(
         id: UUID().uuidString, role: role, text: text, timestamp: Date()))
+  }
+
+  private func closeAfterPlaybackDrains() {
+    let queuedSeconds = Double(playbackByteCount) / (Self.sampleRate * Double(MemoryLayout<Int16>.size))
+    let delay = max(0.35, queuedSeconds + 0.25)
+    print("[Voice] response complete; closing after playback drain seconds=\(String(format: "%.2f", delay))")
+    queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+      guard let self, self.shouldStopAfterResponse else { return }
+      self.stopLocked(stopAudioEngine: true)
+    }
   }
 
   // MARK: - Tool calls
