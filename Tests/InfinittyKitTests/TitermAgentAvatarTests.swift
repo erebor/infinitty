@@ -89,4 +89,33 @@ final class TitermAgentAvatarTests: XCTestCase {
             TitermAgentAvatar.Activity.resting.animation, BlobatarAnimation.none,
             "a switched-off agent should not even wake on hover")
     }
+
+    func testParkedAgentStatusAnimatesOnlyWhileWorkIsActive() {
+        XCTAssertEqual(VoiceAgentDockStatus.starting.avatarActivity, .waiting)
+        XCTAssertEqual(VoiceAgentDockStatus.running.avatarActivity, .working)
+        XCTAssertEqual(VoiceAgentDockStatus.done.avatarActivity, .resting)
+        XCTAssertEqual(VoiceAgentDockStatus.failed.avatarActivity, .resting)
+        XCTAssertEqual(VoiceAgentDockStatus.stopped.avatarActivity, .resting)
+        XCTAssertEqual(VoiceAgentDockStatus.running.avatarActivity.animation, .always)
+    }
+
+    func testParkedAgentDockIsAnchoredToTheLeftAndExpandsRight() {
+        let screen = NSRect(x: -900, y: 30, width: 1440, height: 900)
+        let origin = VoiceAgentDockLayout.panelOrigin(in: screen)
+        XCTAssertEqual(origin.x, screen.minX + 12)
+        XCTAssertEqual(origin.y, screen.maxY - 712)
+
+        let panel = NSRect(origin: origin, size: VoiceAgentDockLayout.panelSize)
+        let first = VoiceAgentDockLayout.iconCenter(in: panel, reversedIndex: 0)
+        let second = VoiceAgentDockLayout.iconCenter(in: panel, reversedIndex: 1)
+        XCTAssertEqual(first.x, panel.minX + 41)
+        XCTAssertEqual(first.y - second.y, 56)
+
+        let expanded = VoiceAgentDockLayout.expandedHitRect(
+            in: panel,
+            iconCenter: first)
+        XCTAssertEqual(expanded.minX, panel.minX + 18)
+        XCTAssertGreaterThan(expanded.maxX, first.x)
+        XCTAssertLessThanOrEqual(expanded.maxX, panel.maxX)
+    }
 }

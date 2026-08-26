@@ -125,8 +125,134 @@ enum PaneMetrics {
 
 /// Pane dividers are geometry handles only. Painting their native black rule
 /// breaks the window's one continuous tinted surface.
-final class PaneSplitView: NSSplitView {
+final class PaneSplitView: NSSplitView, NSSplitViewDelegate {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        delegate = self
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        delegate = self
+    }
+
     override var dividerColor: NSColor { .clear }
+
+    func splitView(
+        _ splitView: NSSplitView,
+        constrainMinCoordinate proposedMinimumPosition: CGFloat,
+        ofSubviewAt dividerIndex: Int
+    ) -> CGFloat {
+        guard PaneLayoutSizing.minimumsFit(in: splitView) else {
+            return proposedMinimumPosition
+        }
+        let prefix = splitView.arrangedSubviews.prefix(dividerIndex + 1)
+        return prefix.reduce(CGFloat.zero) {
+            $0 + PaneLayoutSizing.minimumExtent(
+                of: $1, alongVerticalAxis: splitView.isVertical)
+        } + splitView.dividerThickness * CGFloat(dividerIndex)
+    }
+
+    func splitView(
+        _ splitView: NSSplitView,
+        constrainMaxCoordinate proposedMaximumPosition: CGFloat,
+        ofSubviewAt dividerIndex: Int
+    ) -> CGFloat {
+        guard PaneLayoutSizing.minimumsFit(in: splitView) else {
+            return proposedMaximumPosition
+        }
+        let suffix = splitView.arrangedSubviews.suffix(
+            splitView.arrangedSubviews.count - dividerIndex - 1)
+        let suffixMinimum = suffix.reduce(CGFloat.zero) {
+            $0 + PaneLayoutSizing.minimumExtent(
+                of: $1, alongVerticalAxis: splitView.isVertical)
+        }
+        let remainingDividers = splitView.arrangedSubviews.count - dividerIndex - 1
+        let length = splitView.isVertical ? splitView.bounds.width : splitView.bounds.height
+        return length - suffixMinimum
+            - splitView.dividerThickness * CGFloat(remainingDividers)
+    }
+}
+
+enum PaneLayoutSizing {
+    static let minimumTerminalWidth: CGFloat = 280
+    static let minimumUtilityHeight: CGFloat = 220
+
+    static func minimumSize(of view: NSView) -> NSSize {
+        if view is TerminalView {
+            return NSSize(width: minimumTerminalWidth, height: minimumUtilityHeight)
+        }
+        if let utility = view as? UtilityPaneView {
+            let width: CGFloat
+            switch utility.kind {
+            case .files: width = 280
+            case .chat: width = 340
+            case .browser: width = 360
+            case .surface: width = 320
+            }
+            return NSSize(width: width, height: minimumUtilityHeight)
+        }
+        guard let split = view as? NSSplitView, !split.arrangedSubviews.isEmpty else {
+            return NSSize(width: minimumTerminalWidth, height: minimumUtilityHeight)
+        }
+        let childSizes = split.arrangedSubviews.map(minimumSize)
+        let dividerTotal = split.dividerThickness
+            * CGFloat(max(split.arrangedSubviews.count - 1, 0))
+        if split.isVertical {
+            return NSSize(
+                width: childSizes.reduce(dividerTotal) { $0 + $1.width },
+                height: childSizes.map(\.height).max() ?? minimumUtilityHeight)
+        }
+        return NSSize(
+            width: childSizes.map(\.width).max() ?? minimumTerminalWidth,
+            height: childSizes.reduce(dividerTotal) { $0 + $1.height })
+    }
+
+    static func minimumExtent(
+        of view: NSView, alongVerticalAxis vertical: Bool
+    ) -> CGFloat {
+        let size = minimumSize(of: view)
+        return vertical ? size.width : size.height
+    }
+
+    static func minimumsFit(in split: NSSplitView) -> Bool {
+        let length = split.isVertical ? split.bounds.width : split.bounds.height
+        let required = split.arrangedSubviews.reduce(CGFloat.zero) {
+            $0 + minimumExtent(of: $1, alongVerticalAxis: split.isVertical)
+        } + split.dividerThickness * CGFloat(max(split.arrangedSubviews.count - 1, 0))
+        return required <= length + 0.5
+    }
+
+    /// Creation-time distribution: satisfy each pane's usable minimum, then
+    /// share any remaining space evenly. Subsequent window resizes preserve
+    /// the user's ratios within the divider constraints above.
+    static func balance(_ split: NSSplitView) {
+        let children = split.arrangedSubviews
+        guard children.count > 1 else { return }
+        split.layoutSubtreeIfNeeded()
+        let length = split.isVertical ? split.bounds.width : split.bounds.height
+        let dividerTotal = split.dividerThickness * CGFloat(children.count - 1)
+        let available = max(length - dividerTotal, 0)
+        let minimums = children.map {
+            minimumExtent(of: $0, alongVerticalAxis: split.isVertical)
+        }
+        let minimumTotal = minimums.reduce(0, +)
+        let sizes: [CGFloat]
+        if minimumTotal <= available {
+            let extra = (available - minimumTotal) / CGFloat(children.count)
+            sizes = minimums.map { $0 + extra }
+        } else if minimumTotal > 0 {
+            sizes = minimums.map { available * ($0 / minimumTotal) }
+        } else {
+            sizes = Array(repeating: available / CGFloat(children.count), count: children.count)
+        }
+        var position: CGFloat = 0
+        for dividerIndex in 0..<(children.count - 1) {
+            position += sizes[dividerIndex]
+            split.setPosition(position, ofDividerAt: dividerIndex)
+            position += split.dividerThickness
+        }
+    }
 }
 
 extension NSView {

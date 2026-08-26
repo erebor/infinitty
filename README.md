@@ -388,6 +388,31 @@ This produces `.build/dev-app/Infinitty.app`, signs it as
 `com.jasonkneen.infinitty`, verifies the signature, and launches that exact app.
 The first run can show the normal macOS permission prompt. Later development
 builds retain the grant because their bundle and signing identity stay stable.
+The same workflow verifies the hardened signature, camera/microphone usage
+descriptions and entitlements, and that App Sandbox is not enabled. Permission
+prompts and TCC resets are explicit options, so an ordinary rebuild never
+changes privacy grants:
+
+```bash
+# Build/sign/verify only
+scripts/run-dev-app.sh --no-launch
+
+# Launch and request the grants needed for screen + camera testing
+scripts/run-dev-app.sh --request-permissions screen_recording,camera,microphone
+
+# Reproduce a first-run screen/camera flow (explicitly destructive to these grants)
+scripts/run-dev-app.sh \
+  --reset-tcc screen_recording,camera,microphone \
+  --request-permissions screen_recording,camera,microphone
+
+# Recheck an already assembled bundle
+scripts/verify-dev-app.sh .build/dev-app/Infinitty.app
+```
+
+Accessibility and Full Disk Access can be named in the same lists. Screen
+Recording changes require quitting and reopening Infinitty after enabling the
+System Settings switch; camera and microphone status can be rechecked without
+discarding the signed development identity.
 
 ### Releasing
 

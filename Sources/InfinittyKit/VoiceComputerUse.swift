@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import AVFoundation
 import CoreGraphics
 import Foundation
 import ScreenCaptureKit
@@ -114,21 +115,39 @@ enum VoiceComputerUseError: LocalizedError {
 enum VoicePermissionCapability: String, CaseIterable {
     case screenRecording = "screen_recording"
     case accessibility
+    case camera
+    case microphone
+    case fullDiskAccess = "full_disk_access"
 
     init?(toolValue: String) {
         switch toolValue.lowercased().replacingOccurrences(of: "-", with: "_") {
         case "screen", "screen_capture", "screen_recording": self = .screenRecording
         case "accessibility", "computer_control": self = .accessibility
+        case "camera", "video": self = .camera
+        case "microphone", "mic", "audio", "audio_input": self = .microphone
+        case "full_disk", "full_disk_access", "all_files": self = .fullDiskAccess
         default: return nil
         }
     }
 
     var displayName: String {
-        self == .screenRecording ? "Screen Recording" : "Accessibility"
+        switch self {
+        case .screenRecording: "Screen Recording"
+        case .accessibility: "Accessibility"
+        case .camera: "Camera"
+        case .microphone: "Microphone"
+        case .fullDiskAccess: "Full Disk Access"
+        }
     }
 
     var settingsURL: URL {
-        let pane = self == .screenRecording ? "Privacy_ScreenCapture" : "Privacy_Accessibility"
+        let pane = switch self {
+        case .screenRecording: "Privacy_ScreenCapture"
+        case .accessibility: "Privacy_Accessibility"
+        case .camera: "Privacy_Camera"
+        case .microphone: "Privacy_Microphone"
+        case .fullDiskAccess: "Privacy_AllFiles"
+        }
         return URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!
     }
 }
@@ -221,6 +240,29 @@ struct VoiceComputerPermissionAccess {
     var screenGranted: () -> Bool
     var requestScreen: () -> Bool
     var accessibilityTrusted: (_ prompt: Bool) -> Bool
+    var cameraGranted: () -> Bool = {
+        AVCaptureDevice.authorizationStatus(for: .video) == .authorized
+    }
+    var requestCamera: () -> Bool = {
+        if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .video) { _ in }
+        }
+        return AVCaptureDevice.authorizationStatus(for: .video) == .authorized
+    }
+    var microphoneGranted: () -> Bool = {
+        AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+    }
+    var requestMicrophone: () -> Bool = {
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { _ in }
+        }
+        return AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+    }
+    var fullDiskAccessGranted: () -> Bool = { FullDiskAccessAssistant.isGranted() }
+    var requestFullDiskAccess: () -> Bool = {
+        _ = NSWorkspace.shared.open(FullDiskAccessAssistant.settingsURL)
+        return FullDiskAccessAssistant.isGranted()
+    }
     var appIdentity: () -> VoiceAppPermissionIdentity = { .current() }
     var openSettingsURL: (URL) -> Bool = { NSWorkspace.shared.open($0) }
 
@@ -232,6 +274,21 @@ struct VoiceComputerPermissionAccess {
             return AXIsProcessTrustedWithOptions([key: prompt] as CFDictionary)
         })
 
+    static func requestedCapabilities(arguments: [String]) -> [VoicePermissionCapability] {
+        guard let flagIndex = arguments.firstIndex(of: "--infinitty-request-permissions"),
+              arguments.indices.contains(flagIndex + 1) else { return [] }
+        let values = arguments[flagIndex + 1]
+            .split(separator: ",")
+            .map(String.init)
+        if values.contains(where: { $0.lowercased() == "all" }) {
+            return VoicePermissionCapability.allCases
+        }
+        var seen = Set<VoicePermissionCapability>()
+        return values.compactMap(VoicePermissionCapability.init(toolValue:)).filter {
+            seen.insert($0).inserted
+        }
+    }
+
     func ensureScreenRecording() -> Bool {
         screenGranted() || requestScreen()
     }
@@ -241,9 +298,13 @@ struct VoiceComputerPermissionAccess {
     }
 
     func status(_ capability: VoicePermissionCapability) -> VoicePermissionStatus {
-        let granted = capability == .screenRecording
-            ? screenGranted()
-            : accessibilityTrusted(false)
+        let granted = switch capability {
+        case .screenRecording: screenGranted()
+        case .accessibility: accessibilityTrusted(false)
+        case .camera: cameraGranted()
+        case .microphone: microphoneGranted()
+        case .fullDiskAccess: fullDiskAccessGranted()
+        }
         return VoicePermissionStatus(
             capability: capability, granted: granted, identity: appIdentity())
     }
@@ -255,6 +316,12 @@ struct VoiceComputerPermissionAccess {
             if !screenGranted() { _ = requestScreen() }
         case .accessibility:
             if !accessibilityTrusted(false) { _ = accessibilityTrusted(true) }
+        case .camera:
+            if !cameraGranted() { _ = requestCamera() }
+        case .microphone:
+            if !microphoneGranted() { _ = requestMicrophone() }
+        case .fullDiskAccess:
+            if !fullDiskAccessGranted() { _ = requestFullDiskAccess() }
         }
         return status(capability)
     }

@@ -19,6 +19,45 @@ enum VoiceAgentDockStatus: String, Codable, Equatable {
         case .stopped: return "Stopped"
         }
     }
+
+    var avatarActivity: TitermAgentAvatar.Activity {
+        switch self {
+        case .starting: return .waiting
+        case .running: return .working
+        case .done, .failed, .stopped: return .resting
+        }
+    }
+}
+
+enum VoiceAgentDockLayout {
+    static let panelSize = NSSize(width: 410, height: 700)
+    static let screenInset: CGFloat = 12
+    static let contentInset: CGFloat = 18
+    static let avatarSize: CGFloat = 46
+    static let itemSpacing: CGFloat = 10
+    static let cardSpacing: CGFloat = 12
+    static let cardWidth: CGFloat = 310
+
+    static func panelOrigin(in visibleFrame: NSRect) -> CGPoint {
+        CGPoint(
+            x: visibleFrame.minX + screenInset,
+            y: visibleFrame.maxY - panelSize.height - screenInset)
+    }
+
+    static func iconCenter(in panelFrame: NSRect, reversedIndex: Int) -> CGPoint {
+        CGPoint(
+            x: panelFrame.minX + contentInset + avatarSize / 2,
+            y: panelFrame.maxY - contentInset - avatarSize / 2
+                - CGFloat(reversedIndex) * (avatarSize + itemSpacing))
+    }
+
+    static func expandedHitRect(in panelFrame: NSRect, iconCenter: CGPoint) -> CGRect {
+        CGRect(
+            x: panelFrame.minX + contentInset,
+            y: iconCenter.y - 270,
+            width: avatarSize + cardSpacing + cardWidth,
+            height: 300)
+    }
 }
 
 struct VoiceAgentDockItem: Identifiable, Equatable {
@@ -521,14 +560,14 @@ private struct VoiceAgentDockRootView: View {
     @State private var sendErrors: [UUID: String] = [:]
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 10) {
+        VStack(alignment: .leading, spacing: VoiceAgentDockLayout.itemSpacing) {
             ForEach(store.items.reversed()) { item in
-                HStack(alignment: .top, spacing: 12) {
+                HStack(alignment: .top, spacing: VoiceAgentDockLayout.cardSpacing) {
+                    dockButton(item)
                     if expandedID == item.id {
                         card(item)
-                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                            .transition(.move(edge: .leading).combined(with: .opacity))
                     }
-                    dockButton(item)
                 }
                 .onHover { hovering in
                     withAnimation(.easeOut(duration: 0.16)) {
@@ -538,8 +577,8 @@ private struct VoiceAgentDockRootView: View {
                 }
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-        .padding(18)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(VoiceAgentDockLayout.contentInset)
         .onChange(of: expandedID) { _, value in onExpansionChanged(value) }
     }
 
@@ -556,19 +595,25 @@ private struct VoiceAgentDockRootView: View {
             }
         } label: {
             ZStack(alignment: .topTrailing) {
-                Circle()
-                    .fill(.black.opacity(0.88))
-                    .overlay(Circle().stroke(statusColor(item.status).opacity(0.8), lineWidth: 1.5))
+                TitermAgentAvatar(
+                    name: item.agentName,
+                    size: 42,
+                    activity: item.status.avatarActivity,
+                    showsBackdrop: true)
+                    .padding(2)
+                    .overlay(
+                        Circle().stroke(
+                            statusColor(item.status).opacity(0.9),
+                            lineWidth: 1.5))
                     .shadow(color: statusColor(item.status).opacity(0.45), radius: 10)
-                Image(systemName: "cursorarrow.rays")
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(Color(red: 0.49, green: 0.23, blue: 0.93))
                 Circle()
                     .fill(statusColor(item.status))
                     .frame(width: 10, height: 10)
                     .overlay(Circle().stroke(.black.opacity(0.8), lineWidth: 1))
             }
-            .frame(width: 46, height: 46)
+            .frame(
+                width: VoiceAgentDockLayout.avatarSize,
+                height: VoiceAgentDockLayout.avatarSize)
         }
         .buttonStyle(.plain)
         .help("\(item.agentName): \(item.task)")
@@ -576,7 +621,12 @@ private struct VoiceAgentDockRootView: View {
 
     private func card(_ item: VoiceAgentDockItem) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(spacing: 8) {
+                TitermAgentAvatar(
+                    name: item.agentName,
+                    size: 28,
+                    activity: item.status.avatarActivity,
+                    showsBackdrop: true)
                 Text(item.agentName).font(.system(size: 13, weight: .semibold))
                 Spacer()
                 Text(item.status.label)
@@ -633,7 +683,7 @@ private struct VoiceAgentDockRootView: View {
             .font(.system(size: 11, weight: .semibold))
         }
         .padding(14)
-        .frame(width: 310, alignment: .leading)
+        .frame(width: VoiceAgentDockLayout.cardWidth, alignment: .leading)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(.white.opacity(0.14)))
         .shadow(color: .black.opacity(0.42), radius: 18, y: 8)
@@ -679,7 +729,7 @@ final class VoiceAgentDockWindowManager {
     static let shared = VoiceAgentDockWindowManager()
     private var panel: VoiceAgentDockPanel?
     private weak var store: VoiceAgentDockStore?
-    private let size = NSSize(width: 410, height: 700)
+    private let size = VoiceAgentDockLayout.panelSize
     private var localMouseMonitor: Any?
     private var globalMouseMonitor: Any?
     private var expandedID: UUID?
@@ -708,9 +758,9 @@ final class VoiceAgentDockWindowManager {
         guard let store, let panel,
               let reversedIndex = Array(store.items.reversed()).firstIndex(where: { $0.id == itemID })
         else { return nil }
-        return CGPoint(
-            x: panel.frame.maxX - 18 - 23,
-            y: panel.frame.maxY - 18 - 23 - CGFloat(reversedIndex) * 56)
+        return VoiceAgentDockLayout.iconCenter(
+            in: panel.frame,
+            reversedIndex: reversedIndex)
     }
 
     private func makePanel(store: VoiceAgentDockStore) -> VoiceAgentDockPanel {
@@ -742,9 +792,7 @@ final class VoiceAgentDockWindowManager {
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main
         guard let frame = screen?.visibleFrame else { return }
-        panel.setFrameOrigin(CGPoint(
-            x: frame.maxX - size.width - 12,
-            y: frame.maxY - size.height - 12))
+        panel.setFrameOrigin(VoiceAgentDockLayout.panelOrigin(in: frame))
     }
 
     private func installMouseMonitoring() {
@@ -768,11 +816,9 @@ final class VoiceAgentDockWindowManager {
         }) ?? false
         let overExpandedCard: Bool
         if let expandedID, let center = iconCenter(for: expandedID) {
-            let cardRect = CGRect(
-                x: panel.frame.maxX - 18 - 46 - 12 - 310,
-                y: center.y - 270,
-                width: 368,
-                height: 300)
+            let cardRect = VoiceAgentDockLayout.expandedHitRect(
+                in: panel.frame,
+                iconCenter: center)
             overExpandedCard = cardRect.contains(point)
         } else {
             overExpandedCard = false

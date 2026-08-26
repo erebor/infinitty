@@ -571,6 +571,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         case .none:
             break
         }
+        // Explicit development/testing hook used by run-dev-app.sh. It is a
+        // command-line opt-in so ordinary launches never produce a camera,
+        // microphone, screen, or control prompt. Stagger requests so macOS can
+        // finish presenting one TCC sheet before the next begins.
+        let requestedPermissionProbes = VoiceComputerPermissionAccess
+            .requestedCapabilities(arguments: CommandLine.arguments)
+        for (index, capability) in requestedPermissionProbes.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(index) * 0.75) {
+                _ = VoiceComputerPermissionAccess.live.request(capability)
+            }
+        }
 
         // Auto-check for updates (quiet — only lights the top-right indicator),
         // throttled to once per day.
@@ -2144,6 +2155,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 in: win, reason: "invalid-pane-root", origin: reason)
             return
         }
+        if let remaining = paneLeafViews(in: win).first {
+            ensurePaneLayoutFits(in: win, containing: remaining)
+        }
         PaneLog.log("pane root stable after \(reason) tree=\(PaneLog.describe(root))")
     }
 
@@ -2642,6 +2656,55 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 return false
             }
         }
+        // Keep a row/column flat when the requested split uses its existing
+        // axis. Replacing the focused leaf with another 50/50 split made the
+        // common Terminal -> Files -> Chat sequence 50/25/25 and left Chat
+        // below the width its transcript and composer need.
+        if let existing = oldView.superview as? PaneSplitView,
+           existing.isVertical == vertical,
+           let oldIndex = existing.arrangedSubviews.firstIndex(of: oldView) {
+            if let owningWindow {
+                let currentMinimum = PaneLayoutSizing.minimumSize(of: existing)
+                let addedMinimum = PaneLayoutSizing.minimumSize(of: newView)
+                let predicted = vertical
+                    ? NSSize(
+                        width: currentMinimum.width + existing.dividerThickness
+                            + addedMinimum.width,
+                        height: max(currentMinimum.height, addedMinimum.height))
+                    : NSSize(
+                        width: max(currentMinimum.width, addedMinimum.width),
+                        height: currentMinimum.height + existing.dividerThickness
+                            + addedMinimum.height)
+                ensurePaneLayoutFits(
+                    in: owningWindow, containing: oldView,
+                    predictedBranchMinimum: predicted)
+            }
+            newView.autoresizingMask = []
+            let seededMinimum = PaneLayoutSizing.minimumSize(of: newView)
+            newView.frame = vertical
+                ? NSRect(
+                    x: 0, y: 0, width: seededMinimum.width,
+                    height: max(existing.bounds.height, seededMinimum.height))
+                : NSRect(
+                    x: 0, y: 0, width: max(existing.bounds.width, seededMinimum.width),
+                    height: seededMinimum.height)
+            let insertionIndex = newFirst ? oldIndex : oldIndex + 1
+            existing.insertArrangedSubview(newView, at: insertionIndex)
+            if let owningWindow {
+                applyTabTint(to: owningWindow)
+                ensurePaneLayoutFits(in: owningWindow, containing: newView)
+            }
+            existing.layoutSubtreeIfNeeded()
+            PaneLayoutSizing.balance(existing)
+            DispatchQueue.main.async { [weak self, weak existing, weak owningWindow] in
+                guard let existing, existing.superview != nil else { return }
+                if let owningWindow {
+                    self?.ensurePaneLayoutFits(in: owningWindow, containing: existing)
+                }
+                PaneLayoutSizing.balance(existing)
+            }
+            return true
+        }
         let split = PaneSplitView(frame: oldView.frame)
         split.isVertical = vertical
         split.dividerStyle = .thin
@@ -2700,19 +2763,64 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
            let root = paneLayoutHost(of: owningWindow, containing: oldView) {
             PaneLayoutController.stabilizeRoot(in: root)
         }
+        if let owningWindow {
+            ensurePaneLayoutFits(in: owningWindow, containing: split)
+        }
         // Establish usable geometry immediately. The deferred pass below
         // handles the final window layout, but a rapid add-then-close can
         // happen before that runloop turn and must not capture zero ratios.
         split.layoutSubtreeIfNeeded()
-        let initialMid = split.isVertical ? split.bounds.width / 2 : split.bounds.height / 2
-        if initialMid > 0 { split.setPosition(initialMid, ofDividerAt: 0) }
-        DispatchQueue.main.async { [weak split] in
+        PaneLayoutSizing.balance(split)
+        DispatchQueue.main.async { [weak self, weak split, weak owningWindow] in
             guard let split, split.superview != nil,
                   split.arrangedSubviews.count == 2 else { return }
-            let mid = split.isVertical ? split.bounds.width / 2 : split.bounds.height / 2
-            split.setPosition(mid, ofDividerAt: 0)
+            if let owningWindow {
+                self?.ensurePaneLayoutFits(in: owningWindow, containing: split)
+            }
+            PaneLayoutSizing.balance(split)
         }
         return true
+    }
+
+    /// Grow a standard development window when its new pane topology has a
+    /// usable minimum that still fits the current display. This avoids asking
+    /// NSSplitView to satisfy contradictory divider limits on small screens;
+    /// if the full minimum cannot fit, the layout remains proportionally
+    /// compressed but every descendant is still clipped to its own pane.
+    private func ensurePaneLayoutFits(
+        in window: NSWindow, containing view: NSView,
+        predictedBranchMinimum: NSSize? = nil
+    ) {
+        guard let host = paneLayoutHost(of: window, containing: view),
+              let branch = host.subviews.first(where: PaneLayoutController.containsLayoutLeaf)
+                ?? (PaneLayoutController.containsLayoutLeaf(host) ? host : nil),
+              let contentView = window.contentView else { return }
+        let branchMinimum = predictedBranchMinimum ?? PaneLayoutSizing.minimumSize(of: branch)
+        let chromeWidth = max(contentView.bounds.width - host.bounds.width, 0)
+        let chromeHeight = max(contentView.bounds.height - host.bounds.height, 0)
+        let requested = NSSize(
+            width: branchMinimum.width + chromeWidth,
+            height: branchMinimum.height + chromeHeight)
+        let frameDecoration = NSSize(
+            width: max(window.frame.width - contentView.bounds.width, 0),
+            height: max(window.frame.height - contentView.bounds.height, 0))
+        let visible = window.screen?.visibleFrame.size ?? NSScreen.main?.visibleFrame.size
+        let maximum = NSSize(
+            width: max((visible?.width ?? requested.width) - frameDecoration.width, 320),
+            height: max((visible?.height ?? requested.height) - frameDecoration.height, 240))
+        let feasible = NSSize(
+            width: min(requested.width, maximum.width),
+            height: min(requested.height, maximum.height))
+        window.contentMinSize = feasible
+        let current = contentView.bounds.size
+        let target = NSSize(
+            width: max(current.width, feasible.width),
+            height: max(current.height, feasible.height))
+        if target != current {
+            window.setContentSize(target)
+            host.needsLayout = true
+            host.layoutSubtreeIfNeeded()
+        }
     }
 
     @objc func togglePaneZoom(_ sender: Any?) {
@@ -8929,8 +9037,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 .lowercased().replacingOccurrences(of: "-", with: "_") else {
                 return missing("permission")
             }
-            guard ["screen", "screen_recording", "accessibility", "full_disk",
-                   "full_disk_access"].contains(permission) else {
+            guard ["screen", "screen_recording", "accessibility", "camera",
+                   "microphone", "full_disk", "full_disk_access"].contains(permission) else {
                 return (nil, canonicalError(
                     code: "INVALID_PERMISSION", category: "validation",
                     message: "Unsupported permission.", field: "permission"), false)

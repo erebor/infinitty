@@ -179,6 +179,20 @@ final class InfinittyCommandCoreTests: XCTestCase {
         }
     }
 
+    func testExecutionObjectDecodesOmittedFieldsWithDocumentedDefaults() throws {
+        let data = Data(#"{"failureMode":"continue"}"#.utf8)
+        let execution = try JSONDecoder().decode(
+            InfinittyCommandExecution.self, from: data)
+        XCTAssertEqual(execution.failureMode, .continue)
+        XCTAssertFalse(execution.dryRun)
+        XCTAssertNil(execution.timeoutMilliseconds)
+
+        let dryRun = try JSONDecoder().decode(
+            InfinittyCommandExecution.self, from: Data(#"{"dryRun":true}"#.utf8))
+        XCTAssertEqual(dryRun.failureMode, .stop)
+        XCTAssertTrue(dryRun.dryRun)
+    }
+
     func testBatchAllowsMixedDomainsAndCombinesActualEffects() throws {
         let request = InfinittyCommandRequest(
             domain: .batch, requestId: "mixed-1", idempotencyKey: "mixed-effect",

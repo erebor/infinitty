@@ -303,7 +303,10 @@ private struct TitermMessageContent<Content: View>: View {
             .opacity(isStatus ? TitermChatTypography.statusMessageOpacity : 1)
             .fixedSize(horizontal: false, vertical: true)
             .frame(
-                maxWidth: !isUser && assistantBubbleTint == nil ? .infinity : nil,
+                // Agent-coloured bubbles still accept the transcript's
+                // finite proposal. An intrinsic-width tinted bubble lets a
+                // long attributed line shift the entire row outside its pane.
+                maxWidth: !isUser ? .infinity : nil,
                 alignment: .leading)
 
             if !isUser { Spacer(minLength: 0) }

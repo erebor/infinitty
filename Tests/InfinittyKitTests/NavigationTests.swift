@@ -700,6 +700,73 @@ final class NavigationTests: XCTestCase {
         }
     }
 
+    func testPaneSplitClampsDividersToUsableLeafMinimums() {
+        let split = PaneSplitView(frame: NSRect(x: 0, y: 0, width: 1_000, height: 500))
+        split.isVertical = true
+        split.dividerStyle = .thin
+        let terminal = TerminalView(frame: .zero)
+        let files = UtilityPaneView(
+            kind: .files, contentView: NSView(), background: .black)
+        let chat = UtilityPaneView(
+            kind: .chat, contentView: NSView(), background: .black)
+        split.addArrangedSubview(terminal)
+        split.addArrangedSubview(files)
+        split.addArrangedSubview(chat)
+        split.adjustSubviews()
+
+        split.setPosition(20, ofDividerAt: 0)
+        split.setPosition(980, ofDividerAt: 1)
+
+        XCTAssertGreaterThanOrEqual(terminal.frame.width, 279)
+        XCTAssertGreaterThanOrEqual(files.frame.width, 279)
+        XCTAssertGreaterThanOrEqual(chat.frame.width, 339)
+        XCTAssertTrue(files.clipsToBounds)
+        XCTAssertTrue(chat.clipsToBounds)
+    }
+
+    func testTerminalFilesChatSequenceCreatesFlatUsableRow() throws {
+        _ = NSApplication.shared
+        ShadcnChatFeature.overrideForTesting = true
+        defer { ShadcnChatFeature.overrideForTesting = nil }
+        let delegate = AppDelegate()
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 850, height: 700),
+            styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.tabbingIdentifier = "infinitty"
+        window.isReleasedWhenClosed = false
+        let chrome = TerminalChromeView(frame: window.contentView?.bounds ?? .zero)
+        chrome.autoresizingMask = [.width, .height]
+        delegate.installPaneHostForTesting(chrome, in: window)
+        chrome.layoutSubtreeIfNeeded()
+        defer {
+            delegate.windowWillClose(Notification(
+                name: NSWindow.willCloseNotification, object: window))
+            window.close()
+        }
+
+        let terminal = TerminalView(frame: chrome.body.bounds)
+        chrome.body.addSubview(terminal)
+        let files = try XCTUnwrap(delegate.openUtilityPaneForTesting(
+            .files, in: window, relativeTo: terminal))
+        let chat = try XCTUnwrap(delegate.openUtilityPaneForTesting(
+            .chat, in: window, relativeTo: files, forceNewInstance: true))
+        chrome.layoutSubtreeIfNeeded()
+
+        let row = try XCTUnwrap(terminal.superview as? PaneSplitView)
+        XCTAssertTrue(row === files.superview)
+        XCTAssertTrue(row === chat.superview)
+        XCTAssertEqual(row.arrangedSubviews.count, 3)
+        XCTAssertTrue(row.arrangedSubviews[0] === terminal)
+        XCTAssertTrue(row.arrangedSubviews[1] === files)
+        XCTAssertTrue(row.arrangedSubviews[2] === chat)
+        XCTAssertGreaterThanOrEqual(terminal.frame.width, 279)
+        XCTAssertGreaterThanOrEqual(files.frame.width, 279)
+        XCTAssertGreaterThanOrEqual(chat.frame.width, 339)
+        XCTAssertGreaterThanOrEqual(window.contentMinSize.width, 900)
+        XCTAssertTrue(terminal.frame.intersection(files.frame).isEmpty)
+        XCTAssertTrue(files.frame.intersection(chat.frame).isEmpty)
+    }
+
     func testMaximizedPaneResizeKeepsVisiblePaneInsideSplitBounds() {
         for hiddenIndex in [0, 1] {
             let split = PaneSplitView(

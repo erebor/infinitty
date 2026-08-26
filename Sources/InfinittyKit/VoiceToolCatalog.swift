@@ -25,7 +25,7 @@ enum VoiceToolCatalog {
     - canonical operation vocabulary: \(canonicalVocabulary)
 
     visual and computer control:
-    - permission_status checks Screen Recording and Accessibility without prompting. permission_request explicitly re-requests a missing grant, and permission_settings opens its exact System Settings pane. follow returned remediation and relaunch guidance; do not claim a grant changed when status still says false.
+    - permission_status checks Screen Recording, Accessibility, Camera, Microphone, and Full Disk Access without prompting. permission_request explicitly re-requests a missing grant, and permission_settings opens its exact System Settings pane. follow returned remediation and relaunch guidance; do not claim a grant changed when status still says false.
     - cursor_action can show, move, hide, or remove the floating blue cursor and attach a short caption.
     - point_at flies the floating pointer to a visible target, labels it, pauses, then returns to the user's pointer.
     - annotate_screen draws a circle, rectangle, line, or freehand highlight around a visible target. clear_annotations removes the marks.
@@ -71,14 +71,14 @@ enum VoiceToolCatalog {
                 "required": ["op"],
             ]),
         ], required: ["domain", "actions"]),
-        tool("permission_status", "Check Screen Recording and Accessibility grants without prompting", properties: [
-            "capability": enumString(["screen_recording", "accessibility", "all"]),
+        tool("permission_status", "Check screen, control, camera, microphone, and disk grants without prompting", properties: [
+            "capability": enumString(["screen_recording", "accessibility", "camera", "microphone", "full_disk_access", "all"]),
         ]),
-        tool("permission_request", "Explicitly request Screen Recording or Accessibility and return refreshed status plus remediation", properties: [
-            "capability": enumString(["screen_recording", "accessibility", "all"]),
+        tool("permission_request", "Explicitly request a macOS permission and return refreshed status plus remediation", properties: [
+            "capability": enumString(["screen_recording", "accessibility", "camera", "microphone", "full_disk_access", "all"]),
         ]),
         tool("permission_settings", "Open the exact macOS privacy settings pane for a capability", properties: [
-            "capability": enumString(["screen_recording", "accessibility"]),
+            "capability": enumString(["screen_recording", "accessibility", "camera", "microphone", "full_disk_access"]),
         ], required: ["capability"]),
         tool("cursor_action", "Show, move, hide, or remove the floating blue cursor and optionally attach a caption", properties: [
             "action": enumString(["show", "move", "hide", "remove"]),

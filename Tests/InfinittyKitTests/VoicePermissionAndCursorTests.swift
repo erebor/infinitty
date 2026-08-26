@@ -55,6 +55,56 @@ final class VoicePermissionAndCursorTests: XCTestCase {
         XCTAssertEqual(opened, [VoicePermissionCapability.accessibility.settingsURL])
     }
 
+    func testCameraAndMicrophoneAreFirstClassExplicitPermissionRequests() {
+        var camera = false
+        var microphone = false
+        var cameraRequests = 0
+        var microphoneRequests = 0
+        let access = VoiceComputerPermissionAccess(
+            screenGranted: { true }, requestScreen: { true },
+            accessibilityTrusted: { _ in true },
+            cameraGranted: { camera },
+            requestCamera: {
+                cameraRequests += 1
+                camera = true
+                return true
+            },
+            microphoneGranted: { microphone },
+            requestMicrophone: {
+                microphoneRequests += 1
+                microphone = true
+                return true
+            },
+            appIdentity: { self.stableIdentity })
+
+        XCTAssertFalse(access.status(.camera).granted)
+        XCTAssertFalse(access.status(.microphone).granted)
+        XCTAssertTrue(access.request(.camera).granted)
+        XCTAssertTrue(access.request(.microphone).granted)
+        XCTAssertEqual(cameraRequests, 1)
+        XCTAssertEqual(microphoneRequests, 1)
+        XCTAssertEqual(
+            VoicePermissionCapability.camera.settingsURL.absoluteString,
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")
+    }
+
+    func testDevPermissionProbeArgumentsAreExplicitAndDeduplicated() {
+        XCTAssertEqual(
+            VoiceComputerPermissionAccess.requestedCapabilities(arguments: [
+                "infinitty", "--infinitty-request-permissions",
+                "screen_recording,camera,camera,microphone",
+            ]),
+            [.screenRecording, .camera, .microphone])
+        XCTAssertEqual(
+            VoiceComputerPermissionAccess.requestedCapabilities(arguments: [
+                "infinitty", "--infinitty-request-permissions", "all",
+            ]),
+            VoicePermissionCapability.allCases)
+        XCTAssertTrue(
+            VoiceComputerPermissionAccess.requestedCapabilities(arguments: ["infinitty"])
+                .isEmpty)
+    }
+
     func testPermissionErrorHasStructuredRemediation() throws {
         let access = VoiceComputerPermissionAccess(
             screenGranted: { false }, requestScreen: { false },
@@ -174,7 +224,9 @@ final class VoicePermissionAndCursorTests: XCTestCase {
         let json = try XCTUnwrap(
             JSONSerialization.jsonObject(with: data) as? [String: Any])
         XCTAssertEqual(json["ok"] as? Bool, true)
-        XCTAssertEqual((json["permissions"] as? [[String: Any]])?.count, 2)
+        XCTAssertEqual(
+            (json["permissions"] as? [[String: Any]])?.count,
+            VoicePermissionCapability.allCases.count)
         XCTAssertEqual(prompts, [false])
     }
 

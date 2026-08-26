@@ -315,7 +315,16 @@ public enum MCPConfiguration {
         }
         return codexCommandPath(in: block).map {
             canonicalPath($0) == canonicalPath(binaryPath)
+                || isKnownLegacyInstalledMCPPath($0)
         } ?? false
+    }
+
+    /// Before ownership markers were introduced, Infinitty installed this one
+    /// exact application-bundle command. It is safe to adopt and migrate; an
+    /// arbitrary similarly named command elsewhere remains a conflict.
+    private static func isKnownLegacyInstalledMCPPath(_ path: String) -> Bool {
+        canonicalPath(path)
+            == "/Applications/Infinitty.app/Contents/MacOS/infinitty-mcp"
     }
 
     private static func codexCommandPath(in block: String) -> String? {
@@ -747,6 +756,7 @@ public enum MCPConfiguration {
         }
         guard let command = server["command"] as? String else { return false }
         return canonicalPath(command) == canonicalPath(binaryPath)
+            || isKnownLegacyInstalledMCPPath(command)
     }
 
     // MARK: - External CLI installation lifecycle

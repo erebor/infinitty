@@ -107,6 +107,19 @@ public struct InfinittyCommandExecution: Codable, Equatable, Sendable {
         self.dryRun = dryRun
         self.timeoutMilliseconds = timeoutMilliseconds
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case failureMode, dryRun, timeoutMilliseconds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        failureMode = try container.decodeIfPresent(
+            InfinittyCommandFailureMode.self, forKey: .failureMode) ?? .stop
+        dryRun = try container.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false
+        timeoutMilliseconds = try container.decodeIfPresent(
+            Int.self, forKey: .timeoutMilliseconds)
+    }
 }
 
 public struct InfinittyCommandAction: Codable, Equatable, Sendable {

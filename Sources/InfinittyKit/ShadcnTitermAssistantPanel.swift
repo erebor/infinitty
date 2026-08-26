@@ -389,6 +389,7 @@ struct TitermAssistantPanel: View {
                 }
             }
             .id(conversationIdentity)
+            .clipped()
         }
     }
 
@@ -748,7 +749,8 @@ struct TitermAssistantPanel: View {
                 model: completion, palette: palette,
                 onAccept: { acceptCompletion($0) })
         } tools: {
-            HStack(spacing: Space.x1) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: Space.x1) {
                 if model.hasFiles {
                     AIPromptInputButton(
                         systemImage: ShadcnIcon.paperclip, tooltip: "Files") {}
@@ -818,8 +820,11 @@ struct TitermAssistantPanel: View {
                 }
                 .disabled(model.model == nil && model.agent == nil)
                 .accessibilityLabel("Add selected agent")
-                .shadcnTooltip("Add selected agent")
+                    .shadcnTooltip("Add selected agent")
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .layoutPriority(-1)
         }
         .overlay(alignment: .topTrailing) {
             modeControl
@@ -947,7 +952,7 @@ private struct TitermModelContextPicker: View {
         // at the trigger and is clipped by the bottom-docked composer.
         ShadcnDropdownMenu(
             isPresented: $isOpen,
-            minWidth: 340,
+            minWidth: 300,
             edge: .top,
             alignment: .leading,
             contentHeight: menuHeight
@@ -1151,7 +1156,7 @@ private struct TitermAgentContextPicker: View {
     var body: some View {
         ShadcnDropdownMenu(
             isPresented: $isOpen,
-            minWidth: 340,
+            minWidth: 300,
             edge: .top,
             alignment: .leading,
             contentHeight: menuHeight

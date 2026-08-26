@@ -438,11 +438,11 @@ public enum InfinittyCommandOperationGuideCatalog {
             g("system.settings_open", "Open the Settings window."),
             g("system.about_open", "Open the About window."),
             g("system.permission_open", "Open or request permission recovery UI.", [enumeration(
-                "permission", "Permission kind.", ["screen_recording", "accessibility", "full_disk_access"])]),
+                "permission", "Permission kind.", ["screen_recording", "accessibility", "camera", "microphone", "full_disk_access"])]),
             g("system.permission_status", "Read the current permission state without prompting.", [enumeration(
-                "permission", "Permission kind.", ["screen_recording", "accessibility", "full_disk_access"])]),
+                "permission", "Permission kind.", ["screen_recording", "accessibility", "camera", "microphone", "full_disk_access"])]),
             g("system.permission_request", "Request a permission through the supported macOS recovery flow.", [enumeration(
-                "permission", "Permission kind.", ["screen_recording", "accessibility", "full_disk_access"])]),
+                "permission", "Permission kind.", ["screen_recording", "accessibility", "camera", "microphone", "full_disk_access"])]),
             g("system.settings_set", "Update canonical app settings.", [object("values", "Non-empty setting key/value map.")]),
             g("system.pet_select", "Select an installed pet, or none/off.", [string("name", "Pet name, none, or off.")]),
             g("system.pet_visibility_set", "Show or hide the selected pet.", [enumeration("visibility", "Pet visibility.", ["shown", "hidden"])]),

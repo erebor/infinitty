@@ -112,6 +112,7 @@ final class UtilityPaneView: NSView {
         self.contentView = contentView
         super.init(frame: .zero)
         wantsLayer = true
+        clipsToBounds = true
         layer?.masksToBounds = true
         updateSurface(background: background, blurred: blurred)
 

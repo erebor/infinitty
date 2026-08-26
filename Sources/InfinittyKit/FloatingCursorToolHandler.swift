@@ -502,7 +502,9 @@ final class FloatingCursorToolHandler: NSObject {
   private func permissionCapabilities(
     from arguments: [String: Any]
   ) throws -> [VoicePermissionCapability] {
-    let value = (arguments["capability"] as? String) ?? "all"
+    let value = (arguments["capability"] as? String)
+      ?? (arguments["permission"] as? String)
+      ?? "all"
     if value.lowercased() == "all" { return VoicePermissionCapability.allCases }
     guard let capability = VoicePermissionCapability(toolValue: value) else {
       throw NSError(

@@ -47,6 +47,33 @@ final class MCPIntegrationTests: XCTestCase {
         XCTAssertNil(remainingServers["infinitty"])
     }
 
+    func testExactLegacyApplicationEntriesMigrateToSignedDevBundle() throws {
+        let legacy = "/Applications/Infinitty.app/Contents/MacOS/infinitty-mcp"
+        let current = "/workspace/.build/dev-app/Infinitty.app/Contents/MacOS/infinitty-mcp"
+        let codex = """
+        [mcp_servers.infinitty]
+        command = "\(legacy)"
+        """
+        let migratedCodex = MCPConfiguration.mergedCodexConfigTOML(
+            existing: codex, binaryPath: current)
+        XCTAssertTrue(migratedCodex.contains(current))
+        XCTAssertTrue(migratedCodex.contains("INFINITTY_MCP_MANAGED_BY"))
+
+        let claude = Data(
+            #"{"mcpServers":{"infinitty":{"command":"/Applications/Infinitty.app/Contents/MacOS/infinitty-mcp"}}}"#.utf8)
+        let migratedClaude = try XCTUnwrap(
+            MCPConfiguration.mergedClaudeMCPJSON(
+                existing: claude, binaryPath: current))
+        let root = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: migratedClaude) as? [String: Any])
+        let servers = try XCTUnwrap(root["mcpServers"] as? [String: Any])
+        let server = try XCTUnwrap(servers["infinitty"] as? [String: Any])
+        XCTAssertEqual(server["command"] as? String, current)
+        XCTAssertEqual(
+            (server["env"] as? [String: String])?["INFINITTY_MCP_MANAGED_BY"],
+            "com.jasonkneen.infinitty")
+    }
+
     func testOwnedClaudeHooksCanBeRemovedWithoutTouchingUserHooks() throws {
         let userHook = "/usr/local/bin/user-hook"
         let sameNamedUserHook = "/tmp/shell-integration/infinitty-agent-context-session-start.sh"

@@ -411,6 +411,7 @@ struct TitermToolCallDeck: View {
                     .foregroundStyle(palette.foreground)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .frame(maxWidth: 220, alignment: .leading)
                 ShadcnIconView(state.systemImage, size: 10)
                     .foregroundStyle(state.iconTint ?? palette.mutedForeground)
                 ShadcnDisclosureChevron(isOpen: isSelected, size: 10)
