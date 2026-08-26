@@ -295,10 +295,12 @@ final class ConversationQualityLogTests: XCTestCase {
         }
         let summaryDate = try XCTUnwrap(summaryURL.resourceValues(
             forKeys: [.contentModificationDateKey]).contentModificationDate)
+        let collapsedSecond = Date(
+            timeIntervalSince1970: summaryDate.timeIntervalSince1970.rounded(.down))
         try handle.write(contentsOf: encodedLine(
-            "first crash tail", timestamp: summaryDate.addingTimeInterval(1)))
+            "first crash tail", timestamp: collapsedSecond))
         try handle.write(contentsOf: encodedLine(
-            "second crash tail", timestamp: summaryDate.addingTimeInterval(2)))
+            "second crash tail", timestamp: collapsedSecond))
         try handle.close()
         try FileManager.default.setAttributes(
             [.modificationDate: summaryDate.addingTimeInterval(3)],
@@ -307,6 +309,53 @@ final class ConversationQualityLogTests: XCTestCase {
         let migrated = ConversationQualityLog(directoryURL: directory).summary()
         XCTAssertEqual(migrated.eventCount, 14)
         XCTAssertEqual(migrated.messageCount, 14)
+    }
+
+    func testLegacyMigrationReplaysBackdatedImportedTailSuffix() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        let segmentURL = directory.appendingPathComponent("2026-08-26.jsonl")
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        func line(_ text: String, _ timestamp: Date) throws -> Data {
+            var data = try encoder.encode(ConversationQualityEvent(
+                timestamp: timestamp,
+                conversationID: "chat", surface: "chat", kind: "message",
+                role: "You", text: text, tool: nil, toolPhase: nil,
+                toolSucceeded: nil, toolErrorCode: nil, argumentKeys: nil,
+                signals: []))
+            data.append(0x0A)
+            return data
+        }
+        try line("already counted", Date(timeIntervalSince1970: 1_000))
+            .write(to: segmentURL)
+        try FileManager.default.setAttributes(
+            [.creationDate: Date(timeIntervalSince1970: 1)],
+            ofItemAtPath: segmentURL.path)
+        let summaryURL = directory.appendingPathComponent("quality-summary.json")
+        try JSONEncoder().encode(ConversationQualitySummary(
+            eventCount: 20, messageCount: 20, toolCallCount: 0,
+            failedToolCallCount: 0, signalCounts: [:], toolFailureCounts: [:]))
+            .write(to: summaryURL)
+        let handle = try FileHandle(forWritingTo: segmentURL)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: line(
+            "imported first", Date(timeIntervalSince1970: 10)))
+        try handle.write(contentsOf: line(
+            "imported second", Date(timeIntervalSince1970: 20)))
+        try handle.close()
+        let summaryDate = try XCTUnwrap(summaryURL.resourceValues(
+            forKeys: [.contentModificationDateKey]).contentModificationDate)
+        try FileManager.default.setAttributes(
+            [.modificationDate: summaryDate.addingTimeInterval(1)],
+            ofItemAtPath: segmentURL.path)
+
+        let migrated = ConversationQualityLog(directoryURL: directory).summary()
+        XCTAssertEqual(migrated.eventCount, 22)
+        XCTAssertEqual(migrated.messageCount, 22)
     }
 
     func testOversizedToolMetadataIsBoundedWithinFileAndRetentionCaps() throws {

@@ -385,6 +385,18 @@ final class ConversationQualityLog: @unchecked Sendable {
                 $0.timestamp > checkpointDate
             }) {
                 eventsToReplay = events[suffixStart...]
+            } else if let finalEvent = events.last,
+                      Self.filesystemSecond(finalEvent.timestamp)
+                        == Self.filesystemSecond(checkpointDate) {
+                let second = Self.filesystemSecond(finalEvent.timestamp)
+                let suffixStart = events.lastIndex(where: {
+                    Self.filesystemSecond($0.timestamp) != second
+                }).map { events.index(after: $0) } ?? events.startIndex
+                eventsToReplay = events[suffixStart...]
+            } else if let suffixStart = events.indices.dropFirst().last(where: {
+                events[$0].timestamp < events[events.index(before: $0)].timestamp
+            }) {
+                eventsToReplay = events[suffixStart...]
             } else {
                 eventsToReplay = events.suffix(1)
             }
@@ -392,6 +404,10 @@ final class ConversationQualityLog: @unchecked Sendable {
                 applyToAggregate(event)
             }
         }
+    }
+
+    private static func filesystemSecond(_ date: Date) -> Int64 {
+        Int64(date.timeIntervalSince1970.rounded(.down))
     }
 
     private func compactStorageEvent(
