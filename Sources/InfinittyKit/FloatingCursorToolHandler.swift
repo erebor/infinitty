@@ -103,13 +103,21 @@ final class FloatingCursorToolHandler: NSObject {
   }
 
   func permission_request(_ args: [String: Any]) async throws -> String {
+    guard args["capability"] != nil || args["permission"] != nil else {
+      throw NSError(
+        domain: "FloatingCursorToolHandler", code: -5,
+        userInfo: [NSLocalizedDescriptionKey: "Requesting permission requires a capability"])
+    }
     let requested = try permissionCapabilities(from: args)
-    let statuses = requested.map { computerUse.permissionAccess.request($0).dictionary }
+    var statuses: [[String: Any]] = []
+    for capability in requested {
+      statuses.append(await computerUse.permissionAccess.request(capability).dictionary)
+    }
     return try jsonString(["ok": true, "permissions": statuses])
   }
 
   func permission_settings(_ args: [String: Any]) async throws -> String {
-    guard args["capability"] != nil else {
+    guard args["capability"] != nil || args["permission"] != nil else {
       throw NSError(
         domain: "FloatingCursorToolHandler", code: -5,
         userInfo: [NSLocalizedDescriptionKey: "Opening permission settings requires a capability"])

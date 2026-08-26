@@ -243,18 +243,26 @@ struct VoiceComputerPermissionAccess {
     var cameraGranted: () -> Bool = {
         AVCaptureDevice.authorizationStatus(for: .video) == .authorized
     }
-    var requestCamera: () -> Bool = {
+    var requestCamera: () async -> Bool = {
         if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
-            AVCaptureDevice.requestAccess(for: .video) { _ in }
+            return await withCheckedContinuation { continuation in
+                AVCaptureDevice.requestAccess(for: .video) { granted in
+                    continuation.resume(returning: granted)
+                }
+            }
         }
         return AVCaptureDevice.authorizationStatus(for: .video) == .authorized
     }
     var microphoneGranted: () -> Bool = {
         AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
-    var requestMicrophone: () -> Bool = {
+    var requestMicrophone: () async -> Bool = {
         if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-            AVCaptureDevice.requestAccess(for: .audio) { _ in }
+            return await withCheckedContinuation { continuation in
+                AVCaptureDevice.requestAccess(for: .audio) { granted in
+                    continuation.resume(returning: granted)
+                }
+            }
         }
         return AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
@@ -310,16 +318,16 @@ struct VoiceComputerPermissionAccess {
     }
 
     @discardableResult
-    func request(_ capability: VoicePermissionCapability) -> VoicePermissionStatus {
+    func request(_ capability: VoicePermissionCapability) async -> VoicePermissionStatus {
         switch capability {
         case .screenRecording:
             if !screenGranted() { _ = requestScreen() }
         case .accessibility:
             if !accessibilityTrusted(false) { _ = accessibilityTrusted(true) }
         case .camera:
-            if !cameraGranted() { _ = requestCamera() }
+            if !cameraGranted() { _ = await requestCamera() }
         case .microphone:
-            if !microphoneGranted() { _ = requestMicrophone() }
+            if !microphoneGranted() { _ = await requestMicrophone() }
         case .fullDiskAccess:
             if !fullDiskAccessGranted() { _ = requestFullDiskAccess() }
         }

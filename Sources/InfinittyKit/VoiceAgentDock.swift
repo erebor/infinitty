@@ -37,6 +37,7 @@ enum VoiceAgentDockLayout {
     static let itemSpacing: CGFloat = 10
     static let cardSpacing: CGFloat = 12
     static let cardWidth: CGFloat = 310
+    static let cardHeight: CGFloat = 300
 
     static func panelOrigin(in visibleFrame: NSRect) -> CGPoint {
         CGPoint(
@@ -54,9 +55,9 @@ enum VoiceAgentDockLayout {
     static func expandedHitRect(in panelFrame: NSRect, iconCenter: CGPoint) -> CGRect {
         CGRect(
             x: panelFrame.minX + contentInset,
-            y: iconCenter.y - 270,
+            y: iconCenter.y + avatarSize / 2 - cardHeight,
             width: avatarSize + cardSpacing + cardWidth,
-            height: 300)
+            height: cardHeight)
     }
 }
 
@@ -556,6 +557,7 @@ private struct VoiceAgentDockRootView: View {
     let onExpansionChanged: (UUID?) -> Void
     @State private var expandedID: UUID?
     @State private var pinnedID: UUID?
+    @State private var hoveredIDs: Set<UUID> = []
     @State private var drafts: [UUID: String] = [:]
     @State private var sendErrors: [UUID: String] = [:]
 
@@ -564,17 +566,15 @@ private struct VoiceAgentDockRootView: View {
             ForEach(store.items.reversed()) { item in
                 HStack(alignment: .top, spacing: VoiceAgentDockLayout.cardSpacing) {
                     dockButton(item)
+                        .onHover { setHover($0, for: item.id) }
                     if expandedID == item.id {
                         card(item)
                             .transition(.move(edge: .leading).combined(with: .opacity))
+                            .onHover { setHover($0, for: item.id) }
                     }
                 }
-                .onHover { hovering in
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        if hovering { expandedID = item.id }
-                        else if expandedID == item.id, pinnedID != item.id { expandedID = nil }
-                    }
-                }
+                .frame(height: VoiceAgentDockLayout.avatarSize, alignment: .top)
+                .zIndex(expandedID == item.id ? 1 : 0)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -619,6 +619,20 @@ private struct VoiceAgentDockRootView: View {
         .help("\(item.agentName): \(item.task)")
     }
 
+    private func setHover(_ hovering: Bool, for itemID: UUID) {
+        if hovering {
+            hoveredIDs.insert(itemID)
+            withAnimation(.easeOut(duration: 0.16)) { expandedID = itemID }
+            return
+        }
+        hoveredIDs.remove(itemID)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            guard !hoveredIDs.contains(itemID), pinnedID != itemID,
+                  expandedID == itemID else { return }
+            withAnimation(.easeOut(duration: 0.16)) { expandedID = nil }
+        }
+    }
+
     private func card(_ item: VoiceAgentDockItem) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -643,7 +657,10 @@ private struct VoiceAgentDockRootView: View {
                 .font(.system(size: 12, weight: .medium))
                 .lineLimit(3)
             if let detail = item.detail {
-                Text(detail).font(.system(size: 11)).foregroundStyle(.secondary)
+                Text(detail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
             }
             if let output = item.recentOutput, !output.isEmpty {
                 ScrollView {
@@ -669,6 +686,7 @@ private struct VoiceAgentDockRootView: View {
                     Text(error)
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(.red)
+                        .lineLimit(2)
                 }
             }
             HStack {
@@ -683,7 +701,10 @@ private struct VoiceAgentDockRootView: View {
             .font(.system(size: 11, weight: .semibold))
         }
         .padding(14)
-        .frame(width: VoiceAgentDockLayout.cardWidth, alignment: .leading)
+        .frame(
+            width: VoiceAgentDockLayout.cardWidth,
+            height: VoiceAgentDockLayout.cardHeight,
+            alignment: .topLeading)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(.white.opacity(0.14)))
         .shadow(color: .black.opacity(0.42), radius: 18, y: 8)

@@ -143,14 +143,9 @@ final class PaneSplitView: NSSplitView, NSSplitViewDelegate {
         constrainMinCoordinate proposedMinimumPosition: CGFloat,
         ofSubviewAt dividerIndex: Int
     ) -> CGFloat {
-        guard PaneLayoutSizing.minimumsFit(in: splitView) else {
-            return proposedMinimumPosition
-        }
-        let prefix = splitView.arrangedSubviews.prefix(dividerIndex + 1)
-        return prefix.reduce(CGFloat.zero) {
-            $0 + PaneLayoutSizing.minimumExtent(
-                of: $1, alongVerticalAxis: splitView.isVertical)
-        } + splitView.dividerThickness * CGFloat(dividerIndex)
+        let extents = PaneLayoutSizing.constrainedMinimumExtents(in: splitView)
+        return extents.prefix(dividerIndex + 1).reduce(0, +)
+            + splitView.dividerThickness * CGFloat(dividerIndex)
     }
 
     func splitView(
@@ -158,15 +153,9 @@ final class PaneSplitView: NSSplitView, NSSplitViewDelegate {
         constrainMaxCoordinate proposedMaximumPosition: CGFloat,
         ofSubviewAt dividerIndex: Int
     ) -> CGFloat {
-        guard PaneLayoutSizing.minimumsFit(in: splitView) else {
-            return proposedMaximumPosition
-        }
-        let suffix = splitView.arrangedSubviews.suffix(
-            splitView.arrangedSubviews.count - dividerIndex - 1)
-        let suffixMinimum = suffix.reduce(CGFloat.zero) {
-            $0 + PaneLayoutSizing.minimumExtent(
-                of: $1, alongVerticalAxis: splitView.isVertical)
-        }
+        let extents = PaneLayoutSizing.constrainedMinimumExtents(in: splitView)
+        let suffixMinimum = extents.suffix(
+            extents.count - dividerIndex - 1).reduce(0, +)
         let remainingDividers = splitView.arrangedSubviews.count - dividerIndex - 1
         let length = splitView.isVertical ? splitView.bounds.width : splitView.bounds.height
         return length - suffixMinimum
@@ -221,6 +210,21 @@ enum PaneLayoutSizing {
             $0 + minimumExtent(of: $1, alongVerticalAxis: split.isVertical)
         } + split.dividerThickness * CGFloat(max(split.arrangedSubviews.count - 1, 0))
         return required <= length + 0.5
+    }
+
+    static func constrainedMinimumExtents(in split: NSSplitView) -> [CGFloat] {
+        let children = split.arrangedSubviews
+        let minimums = children.map {
+            minimumExtent(of: $0, alongVerticalAxis: split.isVertical)
+        }
+        let dividerTotal = split.dividerThickness
+            * CGFloat(max(children.count - 1, 0))
+        let length = split.isVertical ? split.bounds.width : split.bounds.height
+        let available = max(length - dividerTotal, 0)
+        let minimumTotal = minimums.reduce(0, +)
+        guard minimumTotal > available, minimumTotal > 0 else { return minimums }
+        let scale = available / minimumTotal
+        return minimums.map { $0 * scale }
     }
 
     /// Creation-time distribution: satisfy each pane's usable minimum, then

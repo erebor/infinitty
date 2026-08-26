@@ -573,13 +573,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
         // Explicit development/testing hook used by run-dev-app.sh. It is a
         // command-line opt-in so ordinary launches never produce a camera,
-        // microphone, screen, or control prompt. Stagger requests so macOS can
-        // finish presenting one TCC sheet before the next begins.
+        // microphone, screen, or control prompt. Serialize requests so macOS
+        // finishes one TCC sheet before the next one is presented.
         let requestedPermissionProbes = VoiceComputerPermissionAccess
             .requestedCapabilities(arguments: CommandLine.arguments)
-        for (index, capability) in requestedPermissionProbes.enumerated() {
-            DispatchQueue.main.asyncAfter(deadline: .now() + Double(index) * 0.75) {
-                _ = VoiceComputerPermissionAccess.live.request(capability)
+        if !requestedPermissionProbes.isEmpty {
+            Task { @MainActor in
+                for capability in requestedPermissionProbes {
+                    _ = await VoiceComputerPermissionAccess.live.request(capability)
+                }
             }
         }
 
@@ -601,8 +603,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     @MainActor @objc func showScreenRecordingPermission(_ sender: Any?) {
-        if !ScreenRecordingPermissionAssistant.shared.requestAccess() {
-            ScreenRecordingPermissionAssistant.shared.show()
+        Task { @MainActor in
+            let granted = await ScreenRecordingPermissionAssistant.shared.requestAccess()
+            if !granted {
+                ScreenRecordingPermissionAssistant.shared.show()
+            }
         }
     }
 

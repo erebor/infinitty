@@ -27,7 +27,7 @@ final class VoicePermissionAndCursorTests: XCTestCase {
             teamIdentifier: nil).isStableSignedApp)
     }
 
-    func testPermissionStatusIsReadOnlyAndExplicitRequestRefreshesState() {
+    func testPermissionStatusIsReadOnlyAndExplicitRequestRefreshesState() async {
         var screenGranted = false
         var requests = 0
         var prompts: [Bool] = []
@@ -45,17 +45,18 @@ final class VoicePermissionAndCursorTests: XCTestCase {
 
         XCTAssertFalse(access.status(.screenRecording).granted)
         XCTAssertEqual(requests, 0)
-        XCTAssertTrue(access.request(.screenRecording).granted)
+        let screenRequest = await access.request(.screenRecording)
+        XCTAssertTrue(screenRequest.granted)
         XCTAssertEqual(requests, 1)
         XCTAssertFalse(access.status(.accessibility).granted)
         XCTAssertEqual(prompts, [false])
-        _ = access.request(.accessibility)
+        _ = await access.request(.accessibility)
         XCTAssertEqual(prompts, [false, false, true, false])
         XCTAssertTrue(access.openSettings(.accessibility))
         XCTAssertEqual(opened, [VoicePermissionCapability.accessibility.settingsURL])
     }
 
-    func testCameraAndMicrophoneAreFirstClassExplicitPermissionRequests() {
+    func testCameraAndMicrophoneAreFirstClassExplicitPermissionRequests() async {
         var camera = false
         var microphone = false
         var cameraRequests = 0
@@ -79,13 +80,33 @@ final class VoicePermissionAndCursorTests: XCTestCase {
 
         XCTAssertFalse(access.status(.camera).granted)
         XCTAssertFalse(access.status(.microphone).granted)
-        XCTAssertTrue(access.request(.camera).granted)
-        XCTAssertTrue(access.request(.microphone).granted)
+        let cameraRequest = await access.request(.camera)
+        let microphoneRequest = await access.request(.microphone)
+        XCTAssertTrue(cameraRequest.granted)
+        XCTAssertTrue(microphoneRequest.granted)
         XCTAssertEqual(cameraRequests, 1)
         XCTAssertEqual(microphoneRequests, 1)
         XCTAssertEqual(
             VoicePermissionCapability.camera.settingsURL.absoluteString,
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")
+    }
+
+    func testCameraRequestWaitsForAuthorizationCompletion() async {
+        var camera = false
+        let access = VoiceComputerPermissionAccess(
+            screenGranted: { true }, requestScreen: { true },
+            accessibilityTrusted: { _ in true },
+            cameraGranted: { camera },
+            requestCamera: {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+                camera = true
+                return true
+            },
+            appIdentity: { self.stableIdentity })
+
+        let result = await access.request(.camera)
+        XCTAssertTrue(result.granted)
+        XCTAssertTrue(camera)
     }
 
     func testDevPermissionProbeArgumentsAreExplicitAndDeduplicated() {
@@ -228,6 +249,30 @@ final class VoicePermissionAndCursorTests: XCTestCase {
             (json["permissions"] as? [[String: Any]])?.count,
             VoicePermissionCapability.allCases.count)
         XCTAssertEqual(prompts, [false])
+    }
+
+    @MainActor
+    func testCanonicalPermissionOpenAcceptsPermissionAndRequestRequiresOne() async throws {
+        var opened: [URL] = []
+        let access = VoiceComputerPermissionAccess(
+            screenGranted: { true }, requestScreen: { true },
+            accessibilityTrusted: { _ in true },
+            appIdentity: { self.stableIdentity },
+            openSettingsURL: { opened.append($0); return true })
+        let handler = FloatingCursorToolHandler(
+            computerUse: VoiceComputerUseController(permissionAccess: access))
+
+        _ = try await handler.performSemanticPermissionOperation(
+            "system.permission_open",
+            arguments: ["permission": "accessibility"])
+        XCTAssertEqual(opened, [VoicePermissionCapability.accessibility.settingsURL])
+        do {
+            _ = try await handler.performSemanticPermissionOperation(
+                "system.permission_request", arguments: [:])
+            XCTFail("A mutating permission request must name its capability")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("requires a capability"))
+        }
     }
 
     @MainActor

@@ -23,8 +23,9 @@ final class ScreenRecordingPermissionAssistant: PermissionAssistant {
 
     @MainActor
     @discardableResult
-    func requestAccess() -> Bool {
-        VoiceComputerPermissionAccess.live.request(.screenRecording).granted
+    func requestAccess() async -> Bool {
+        let status = await VoiceComputerPermissionAccess.live.request(.screenRecording)
+        return status.granted
     }
 
     static func launchAction(environment: [String: String]) -> LaunchAction {

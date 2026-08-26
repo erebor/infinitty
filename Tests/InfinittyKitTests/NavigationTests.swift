@@ -724,6 +724,31 @@ final class NavigationTests: XCTestCase {
         XCTAssertTrue(chat.clipsToBounds)
     }
 
+    func testPaneSplitUsesProportionalMinimumsWhenWindowIsTooNarrow() {
+        let split = PaneSplitView(frame: NSRect(x: 0, y: 0, width: 500, height: 500))
+        split.isVertical = true
+        split.dividerStyle = .thin
+        let terminal = TerminalView(frame: .zero)
+        let files = UtilityPaneView(
+            kind: .files, contentView: NSView(), background: .black)
+        let chat = UtilityPaneView(
+            kind: .chat, contentView: NSView(), background: .black)
+        split.addArrangedSubview(terminal)
+        split.addArrangedSubview(files)
+        split.addArrangedSubview(chat)
+        split.adjustSubviews()
+
+        let minimums = PaneLayoutSizing.constrainedMinimumExtents(in: split)
+        split.setPosition(1, ofDividerAt: 0)
+        split.setPosition(499, ofDividerAt: 1)
+
+        XCTAssertEqual(terminal.frame.width, minimums[0], accuracy: 1)
+        XCTAssertGreaterThanOrEqual(files.frame.width, minimums[1] - 1)
+        XCTAssertGreaterThanOrEqual(chat.frame.width, minimums[2] - 1)
+        XCTAssertGreaterThan(terminal.frame.width, 100)
+        XCTAssertGreaterThan(chat.frame.width, terminal.frame.width)
+    }
+
     func testTerminalFilesChatSequenceCreatesFlatUsableRow() throws {
         _ = NSApplication.shared
         ShadcnChatFeature.overrideForTesting = true
