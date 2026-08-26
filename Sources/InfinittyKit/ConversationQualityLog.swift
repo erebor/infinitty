@@ -100,6 +100,7 @@ final class ConversationQualityLog: @unchecked Sendable {
     private let maximumMetadataBytes: Int
     private let maximumArgumentKeys: Int
     private let readData: (URL) throws -> Data
+    private let removeData: (URL) throws -> Void
     private var previousAssistantText: [String: String] = [:]
     private var conversationRecency: [String: UInt64] = [:]
     private var conversationClock: UInt64 = 0
@@ -119,7 +120,8 @@ final class ConversationQualityLog: @unchecked Sendable {
         fileManager: FileManager = .default,
         maximumFileBytes: Int = 5 * 1_024 * 1_024,
         maximumTotalBytes: Int = 128 * 1_024 * 1_024,
-        readData: @escaping (URL) throws -> Data = { try Data(contentsOf: $0) }
+        readData: @escaping (URL) throws -> Data = { try Data(contentsOf: $0) },
+        removeData: ((URL) throws -> Void)? = nil
     ) {
         self.fileManager = fileManager
         self.maximumFileBytes = max(1_024, maximumFileBytes)
@@ -134,6 +136,7 @@ final class ConversationQualityLog: @unchecked Sendable {
         self.maximumArgumentKeys = max(
             1, min(16, self.maximumFileBytes / 256))
         self.readData = readData
+        self.removeData = removeData ?? { try fileManager.removeItem(at: $0) }
         self.ioQueue = DispatchQueue(
             label: "com.jasonkneen.infinitty.conversation-quality",
             qos: .utility)
@@ -311,6 +314,7 @@ final class ConversationQualityLog: @unchecked Sendable {
             processedBytes = currentLogFileSizes()
             replayLegacyModifiedSegments(after: summaryModificationDate)
         }
+        reconcileDiscardMarkers()
         replayUncheckpointedEvents()
         enforceRetention()
         persistCheckpoint()
@@ -498,6 +502,59 @@ final class ConversationQualityLog: @unchecked Sendable {
         }
     }
 
+    private var discardMarkerDirectoryURL: URL {
+        directoryURL.appendingPathComponent(
+            "LegacyDiscardMarkers", isDirectory: true)
+    }
+
+    private func createDiscardMarker(for url: URL) throws -> URL {
+        try fileManager.createDirectory(
+            at: discardMarkerDirectoryURL, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        let marker = discardMarkerDirectoryURL.appendingPathComponent(
+            UUID().uuidString.lowercased() + ".marker")
+        try Data(url.lastPathComponent.utf8).write(to: marker, options: .atomic)
+        try fileManager.setAttributes(
+            [.posixPermissions: 0o600], ofItemAtPath: marker.path)
+        return marker
+    }
+
+    private func discardLegacyEvidence(at url: URL) -> Bool {
+        guard let marker = try? createDiscardMarker(for: url) else { return false }
+        do {
+            try removeData(url)
+            return true
+        } catch {
+            try? fileManager.removeItem(at: marker)
+            return false
+        }
+    }
+
+    private func reconcileDiscardMarkers() {
+        let markers = (try? fileManager.contentsOfDirectory(
+            at: discardMarkerDirectoryURL,
+            includingPropertiesForKeys: nil)) ?? []
+        var completed = 0
+        for marker in markers where marker.pathExtension == "marker" {
+            guard let data = try? Data(contentsOf: marker),
+                  let name = String(data: data, encoding: .utf8),
+                  !name.isEmpty else { continue }
+            let evidence = directoryURL.appendingPathComponent(name)
+            if fileManager.fileExists(atPath: evidence.path) {
+                do {
+                    try removeData(evidence)
+                    processedBytes.removeValue(forKey: name)
+                    legacyUnresolvedSegments.remove(name)
+                } catch {
+                    continue
+                }
+            }
+            completed += 1
+        }
+        legacyDiscardedSegmentCount = max(
+            legacyDiscardedSegmentCount, completed)
+    }
+
     private func enforceRetention() {
         var files = sortedLogFiles((try? fileManager.contentsOfDirectory(
             at: directoryURL,
@@ -515,23 +572,29 @@ final class ConversationQualityLog: @unchecked Sendable {
               let expiredIndex = files.firstIndex(where: {
                 legacyUnresolvedSegments.contains($0.lastPathComponent)
               }) {
+            let expired = files[expiredIndex]
+            guard discardLegacyEvidence(at: expired) else { break }
             let expiredSize = sizes.remove(at: expiredIndex)
-            let expired = files.remove(at: expiredIndex)
+            files.remove(at: expiredIndex)
             total -= expiredSize
             unresolvedTotal -= expiredSize
             processedBytes.removeValue(forKey: expired.lastPathComponent)
             legacyUnresolvedSegments.remove(expired.lastPathComponent)
             legacyDiscardedSegmentCount += 1
-            try? fileManager.removeItem(at: expired)
         }
         while files.count > 1, total > maximumTotalBytes {
             guard let expiredIndex = files.firstIndex(where: {
                 !legacyUnresolvedSegments.contains($0.lastPathComponent)
             }) else { break }
+            let expired = files[expiredIndex]
+            do {
+                try removeData(expired)
+            } catch {
+                break
+            }
             total -= sizes.remove(at: expiredIndex)
-            let expired = files.remove(at: expiredIndex)
+            files.remove(at: expiredIndex)
             processedBytes.removeValue(forKey: expired.lastPathComponent)
-            try? fileManager.removeItem(at: expired)
         }
     }
 

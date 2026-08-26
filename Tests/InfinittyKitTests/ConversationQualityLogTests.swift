@@ -545,6 +545,77 @@ final class ConversationQualityLogTests: XCTestCase {
             4)
     }
 
+    func testQuarantineDeletionFailureKeepsEvidenceUnresolved() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        let summaryURL = directory.appendingPathComponent("quality-summary.json")
+        try JSONEncoder().encode(ConversationQualitySummary(
+            eventCount: 1, messageCount: 1, toolCallCount: 0,
+            failedToolCallCount: 0, signalCounts: [:], toolFailureCounts: [:]))
+            .write(to: summaryURL)
+        let checkpointDate = try XCTUnwrap(summaryURL.resourceValues(
+            forKeys: [.contentModificationDateKey]).contentModificationDate)
+        var evidenceURLs: [URL] = []
+        for index in 0..<4 {
+            let url = directory.appendingPathComponent("2026-08-1\(index).jsonl")
+            evidenceURLs.append(url)
+            try Data(String(repeating: "invalid", count: 60).utf8).write(to: url)
+            try FileManager.default.setAttributes(
+                [.creationDate: checkpointDate.addingTimeInterval(1),
+                 .modificationDate: checkpointDate.addingTimeInterval(1)],
+                ofItemAtPath: url.path)
+        }
+        let log = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 1_024,
+            removeData: { _ in throw CocoaError(.fileWriteNoPermission) })
+        _ = log.summary()
+
+        XCTAssertEqual(log.legacyUnresolvedSegmentCount(), 4)
+        XCTAssertEqual(log.legacyDiscardedSegmentCountValue(), 0)
+        XCTAssertTrue(evidenceURLs.allSatisfy {
+            FileManager.default.fileExists(atPath: $0.path)
+        })
+    }
+
+    func testDiscardMarkerSurvivesMissingCheckpoint() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        let summaryURL = directory.appendingPathComponent("quality-summary.json")
+        try JSONEncoder().encode(ConversationQualitySummary(
+            eventCount: 1, messageCount: 1, toolCallCount: 0,
+            failedToolCallCount: 0, signalCounts: [:], toolFailureCounts: [:]))
+            .write(to: summaryURL)
+        let checkpointDate = try XCTUnwrap(summaryURL.resourceValues(
+            forKeys: [.contentModificationDateKey]).contentModificationDate)
+        for index in 0..<4 {
+            let url = directory.appendingPathComponent("2026-07-1\(index).jsonl")
+            try Data(String(repeating: "invalid", count: 60).utf8).write(to: url)
+            try FileManager.default.setAttributes(
+                [.creationDate: checkpointDate.addingTimeInterval(1),
+                 .modificationDate: checkpointDate.addingTimeInterval(1)],
+                ofItemAtPath: url.path)
+        }
+        let migrated = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 1_024)
+        _ = migrated.summary()
+        let discarded = migrated.legacyDiscardedSegmentCountValue()
+        XCTAssertGreaterThan(discarded, 0)
+        try FileManager.default.removeItem(at: summaryURL)
+
+        let restarted = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 1_024)
+        XCTAssertEqual(restarted.legacyDiscardedSegmentCountValue(), discarded)
+    }
+
     func testOversizedToolMetadataIsBoundedWithinFileAndRetentionCaps() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
