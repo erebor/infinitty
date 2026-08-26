@@ -46,7 +46,12 @@ let package = Package(
         ),
         .testTarget(
             name: "InfinittyKitTests",
-            dependencies: ["InfinittyKit"]
+            dependencies: [
+                "InfinittyKit",
+                // Named directly so avatar tests can generate a character and
+                // assert on it, rather than only on the seed string.
+                .product(name: "BlobatarSwiftUI", package: "blobatarKit"),
+            ]
         ),
     ]
 )

@@ -1,0 +1,92 @@
+import BlobatarSwiftUI
+import XCTest
+
+@testable import InfinittyKit
+
+final class TitermAgentAvatarTests: XCTestCase {
+    private func character(for name: String) -> BlobatarModel {
+        BlobatarGenerator.generate(
+            .init(seed: TitermAgentAvatar.seed(for: name), size: 24, backdrop: .circle))
+    }
+
+    // MARK: Seed
+
+    func testSeedIgnoresCaseAndSurroundingWhitespace() {
+        let expected = TitermAgentAvatar.seed(for: "Claude")
+        for spelling in ["claude", "CLAUDE", " Claude ", "\tclaude\n"] {
+            XCTAssertEqual(
+                TitermAgentAvatar.seed(for: spelling), expected,
+                "\(spelling.debugDescription) should keep Claude's face")
+        }
+    }
+
+    func testBlankNameFallsBackToOneStableSeed() {
+        XCTAssertEqual(TitermAgentAvatar.seed(for: ""), "agent")
+        XCTAssertEqual(TitermAgentAvatar.seed(for: "   "), "agent")
+    }
+
+    func testSeedKeepsTheNameItselfDistinct() {
+        XCTAssertNotEqual(
+            TitermAgentAvatar.seed(for: "amber-lisbon"),
+            TitermAgentAvatar.seed(for: "amber-cairo"))
+    }
+
+    // MARK: Characters
+
+    /// The claim the avatar makes to the user: two agents on one roster are
+    /// told apart by their faces. `FunAgentNames` is the worst realistic case,
+    /// since every auto-named agent shares the colour-city shape.
+    func testAutoNamedAgentsGetDistinctCharacters() {
+        let names = (0..<24).map(FunAgentNames.name(at:))
+        XCTAssertEqual(
+            Set(names).count, names.count,
+            "precondition: the sampled auto-names are themselves distinct")
+
+        let layouts = Set(names.map { character(for: $0).layout })
+        XCTAssertEqual(
+            layouts.count, names.count,
+            "every auto-named agent should draw a different character")
+    }
+
+    func testNamedProvidersGetDistinctCharacters() {
+        let names = ["Claude", "Codex", "Gemini", "Amp", "Auto", "Chat 1", "Files"]
+        let layouts = Set(names.map { character(for: $0).layout })
+        XCTAssertEqual(layouts.count, names.count)
+    }
+
+    func testTheSameAgentDrawsTheSameCharacterEverySurface() {
+        // The roster chip, a transcript byline and a read receipt all build
+        // their own view; only the shared seed keeps them the same agent.
+        XCTAssertEqual(character(for: "amber-lisbon"), character(for: "Amber-Lisbon"))
+    }
+
+    // MARK: Activity
+
+    /// BlobatarKit keeps a `TimelineView` running for any held pose carrying a
+    /// `rock` or `shake` amplitude, even under `.hover`. Only a live turn is
+    /// allowed to cost that; a dozing receipt or a switched-off roster chip
+    /// must settle to a static frame.
+    func testOnlyAWorkingAgentHoldsAnAnimatedPose() {
+        for activity in [
+            TitermAgentAvatar.Activity.idle, .waiting, .resting,
+        ] {
+            let pose = (activity.expression ?? .idle).pose
+            XCTAssertEqual(pose.rock, 0, "\(activity) should not rock forever")
+            XCTAssertEqual(pose.shake, 0, "\(activity) should not shake forever")
+        }
+
+        let working = (TitermAgentAvatar.Activity.working.expression ?? .idle).pose
+        XCTAssertNotEqual(
+            working.rock, 0,
+            "a live turn should visibly move, which is what earns its timeline")
+    }
+
+    func testActivityPicksItsMotionBudget() {
+        XCTAssertEqual(TitermAgentAvatar.Activity.working.animation, .always)
+        XCTAssertEqual(TitermAgentAvatar.Activity.idle.animation, .hover)
+        XCTAssertEqual(TitermAgentAvatar.Activity.waiting.animation, .hover)
+        XCTAssertEqual(
+            TitermAgentAvatar.Activity.resting.animation, BlobatarAnimation.none,
+            "a switched-off agent should not even wake on hover")
+    }
+}

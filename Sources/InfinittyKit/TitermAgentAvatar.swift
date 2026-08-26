@@ -10,11 +10,11 @@ import SwiftUI
 /// makes the avatar itself the identity cue, which matters most in the
 /// receipt stack, where the avatar is all there is to go on.
 ///
-/// This replaced a two-letter `ShadcnAvatar`. Initials were a weak cue with
-/// auto-named agents, where several roster members routinely share a first
-/// letter and the tint only cycled five chart colours; Blobatar's hue comes
-/// off the same seed as the character, so a sixth agent doesn't wrap around
-/// onto the first one's colour.
+/// This replaced a two-letter `ShadcnAvatar` tinted by roster position. That
+/// tint cycled five chart colours, so a sixth agent wore the first one's
+/// colour and reordering the roster restyled every chip after the moved one.
+/// Blobatar takes both the character and its hue off the seed, so colour is a
+/// property of the agent rather than of its current row.
 struct TitermAgentAvatar: View {
     /// What this agent is doing right now.
     ///
