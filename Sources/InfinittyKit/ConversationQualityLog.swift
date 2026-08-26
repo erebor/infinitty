@@ -34,6 +34,7 @@ private struct ConversationQualityCheckpoint: Codable {
 
 private struct ConversationQualityDiscardMarker: Codable {
     let originalName: String
+    let phase: String?
 }
 
 enum ConversationQualityAnalyzer {
@@ -108,6 +109,7 @@ final class ConversationQualityLog: @unchecked Sendable {
     private let removeData: (URL) throws -> Void
     private let moveData: (URL, URL) throws -> Void
     private let persistData: (Data, URL) throws -> Void
+    private let removeMarkerData: (URL) throws -> Void
     private var previousAssistantText: [String: String] = [:]
     private var conversationRecency: [String: UInt64] = [:]
     private var conversationClock: UInt64 = 0
@@ -132,7 +134,8 @@ final class ConversationQualityLog: @unchecked Sendable {
         readData: @escaping (URL) throws -> Data = { try Data(contentsOf: $0) },
         removeData: ((URL) throws -> Void)? = nil,
         moveData: ((URL, URL) throws -> Void)? = nil,
-        persistData: ((Data, URL) throws -> Void)? = nil
+        persistData: ((Data, URL) throws -> Void)? = nil,
+        removeMarkerData: ((URL) throws -> Void)? = nil
     ) {
         self.fileManager = fileManager
         self.maximumFileBytes = max(1_024, maximumFileBytes)
@@ -152,6 +155,8 @@ final class ConversationQualityLog: @unchecked Sendable {
         self.persistData = persistData ?? { data, url in
             try data.write(to: url, options: .atomic)
         }
+        self.removeMarkerData = removeMarkerData
+            ?? { try fileManager.removeItem(at: $0) }
         self.ioQueue = DispatchQueue(
             label: "com.jasonkneen.infinitty.conversation-quality",
             qos: .utility)
@@ -556,7 +561,8 @@ final class ConversationQualityLog: @unchecked Sendable {
         let evidence = discardMarkerDirectoryURL
             .appendingPathComponent(id + ".evidence")
         let markerData = try JSONEncoder().encode(
-            ConversationQualityDiscardMarker(originalName: url.lastPathComponent))
+            ConversationQualityDiscardMarker(
+                originalName: url.lastPathComponent, phase: "prepared"))
         try markerData.write(to: marker, options: .atomic)
         try fileManager.setAttributes(
             [.posixPermissions: 0o600], ofItemAtPath: marker.path)
@@ -568,10 +574,17 @@ final class ConversationQualityLog: @unchecked Sendable {
         do {
             try moveData(url, discard.evidence)
         } catch {
-            try? fileManager.removeItem(at: discard.marker)
+            try? removeMarkerData(discard.marker)
             return nil
         }
         do {
+            let markerData = try JSONEncoder().encode(
+                ConversationQualityDiscardMarker(
+                    originalName: url.lastPathComponent,
+                    phase: "quarantined"))
+            try markerData.write(to: discard.marker, options: .atomic)
+            try fileManager.setAttributes(
+                [.posixPermissions: 0o600], ofItemAtPath: discard.marker.path)
             try removeData(discard.evidence)
             return discard.id
         } catch {
@@ -596,19 +609,31 @@ final class ConversationQualityLog: @unchecked Sendable {
             guard let name = decoded?.originalName ?? legacyName,
                   !name.isEmpty else { continue }
 
-            if decoded != nil {
+            if let decoded {
                 let evidence = discardMarkerDirectoryURL
                     .appendingPathComponent(id + ".evidence")
-                if fileManager.fileExists(atPath: evidence.path) {
+                let original = directoryURL.appendingPathComponent(name)
+                let evidenceExists = fileManager.fileExists(atPath: evidence.path)
+                let originalExists = fileManager.fileExists(atPath: original.path)
+                let preparedWithoutMove = decoded.phase != "quarantined"
+                    && !evidenceExists && originalExists
+                if preparedWithoutMove {
+                    try? removeMarkerData(marker)
+                    continue
+                }
+                if evidenceExists {
                     do {
                         try removeData(evidence)
                     } catch {
                         continue
                     }
                 }
+                let alreadyCheckpointed = legacyDiscardedSegmentIDs.contains(id)
                 legacyDiscardedSegmentIDs.insert(id)
+                guard !alreadyCheckpointed else { continue }
             } else {
                 completedLegacyMarkers.append((id, name))
+                continue
             }
 
             legacyUnresolvedSegments.remove(name)
@@ -620,18 +645,22 @@ final class ConversationQualityLog: @unchecked Sendable {
             }
         }
 
-        let alreadyIdentified = completedLegacyMarkers.reduce(0) {
-            $0 + (legacyDiscardedSegmentIDs.contains($1.id) ? 1 : 0)
-        }
-        let missingLegacyReceipts = max(
-            0,
-            completedLegacyMarkers.count
-                - legacyDiscardedBaselineCount
-                - alreadyIdentified)
-        for entry in completedLegacyMarkers.filter({
+        let unidentifiedLegacyMarkers = completedLegacyMarkers.filter({
             !legacyDiscardedSegmentIDs.contains($0.id)
-        }).prefix(missingLegacyReceipts) {
+        })
+        let baselineCoverage = min(
+            legacyDiscardedBaselineCount, unidentifiedLegacyMarkers.count)
+        for entry in unidentifiedLegacyMarkers.dropFirst(baselineCoverage) {
+            let original = directoryURL.appendingPathComponent(entry.name)
+            guard !fileManager.fileExists(atPath: original.path) else {
+                try? removeMarkerData(
+                    discardMarkerDirectoryURL
+                        .appendingPathComponent(entry.id + ".marker"))
+                continue
+            }
             legacyDiscardedSegmentIDs.insert(entry.id)
+            legacyUnresolvedSegments.remove(entry.name)
+            processedBytes.removeValue(forKey: entry.name)
         }
     }
 
@@ -664,7 +693,7 @@ final class ConversationQualityLog: @unchecked Sendable {
                 continue
             }
             do {
-                try fileManager.removeItem(at: marker)
+                try removeMarkerData(marker)
             } catch {
                 remaining.insert(id)
             }

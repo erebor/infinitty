@@ -588,6 +588,102 @@ final class ConversationQualityLogTests: XCTestCase {
         XCTAssertEqual(retainedOriginals.count + quarantinedEvidence.count, 4)
     }
 
+    func testPreparedDiscardMarkerNeverCountsOrReplaysAnUnmovedSegment() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        let summaryURL = directory.appendingPathComponent("quality-summary.json")
+        try JSONEncoder().encode(ConversationQualitySummary(
+            eventCount: 1, messageCount: 1, toolCallCount: 0,
+            failedToolCallCount: 0, signalCounts: [:], toolFailureCounts: [:]))
+            .write(to: summaryURL)
+        let checkpointDate = try XCTUnwrap(summaryURL.resourceValues(
+            forKeys: [.contentModificationDateKey]).contentModificationDate)
+        for index in 0..<4 {
+            let url = directory.appendingPathComponent("2026-06-0\(index).jsonl")
+            try Data(String(repeating: "invalid", count: 60).utf8).write(to: url)
+            try FileManager.default.setAttributes(
+                [.creationDate: checkpointDate.addingTimeInterval(1),
+                 .modificationDate: checkpointDate.addingTimeInterval(1)],
+                ofItemAtPath: url.path)
+        }
+        let interrupted = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 1_024,
+            moveData: { _, _ in throw CocoaError(.fileWriteNoPermission) },
+            removeMarkerData: { _ in throw CocoaError(.fileWriteNoPermission) })
+        XCTAssertEqual(interrupted.summary().eventCount, 1)
+        XCTAssertEqual(interrupted.legacyUnresolvedSegmentCount(), 4)
+        XCTAssertEqual(interrupted.legacyDiscardedSegmentCountValue(), 0)
+
+        let restarted = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 16_384)
+        XCTAssertEqual(restarted.summary().eventCount, 1)
+        XCTAssertEqual(restarted.legacyUnresolvedSegmentCount(), 4)
+        XCTAssertEqual(restarted.legacyDiscardedSegmentCountValue(), 0)
+    }
+
+    func testCheckpointedReceiptNeverRecountsAReusedNameAcrossRestarts() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        let summaryURL = directory.appendingPathComponent("quality-summary.json")
+        try JSONEncoder().encode(ConversationQualitySummary(
+            eventCount: 1, messageCount: 1, toolCallCount: 0,
+            failedToolCallCount: 0, signalCounts: [:], toolFailureCounts: [:]))
+            .write(to: summaryURL)
+        let checkpointDate = try XCTUnwrap(summaryURL.resourceValues(
+            forKeys: [.contentModificationDateKey]).contentModificationDate)
+        for index in 0..<4 {
+            let url = directory.appendingPathComponent("2026-05-0\(index).jsonl")
+            try Data(String(repeating: "invalid", count: 60).utf8).write(to: url)
+            try FileManager.default.setAttributes(
+                [.creationDate: checkpointDate.addingTimeInterval(1),
+                 .modificationDate: checkpointDate.addingTimeInterval(1)],
+                ofItemAtPath: url.path)
+        }
+        let markerRemovalFailure: (URL) throws -> Void = { _ in
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        let migrated = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 1_024,
+            removeMarkerData: markerRemovalFailure)
+        let discarded = migrated.legacyDiscardedSegmentCountValue()
+        XCTAssertGreaterThan(discarded, 0)
+
+        let reusedURL = directory.appendingPathComponent("2026-05-00.jsonl")
+        let reusedEvent = ConversationQualityEvent(
+            timestamp: Date(), conversationID: "reused", surface: "chat",
+            kind: "message", role: "You", text: "new conversation", tool: nil,
+            toolPhase: nil, toolSucceeded: nil, toolErrorCode: nil,
+            argumentKeys: nil, signals: [])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var reusedData = try encoder.encode(reusedEvent)
+        reusedData.append(0x0A)
+        try reusedData.write(to: reusedURL)
+
+        let firstRestart = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 1_024,
+            removeMarkerData: markerRemovalFailure)
+        XCTAssertEqual(firstRestart.summary().eventCount, 2)
+        XCTAssertEqual(firstRestart.legacyDiscardedSegmentCountValue(), discarded)
+        let secondRestart = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 1_024,
+            removeMarkerData: markerRemovalFailure)
+        XCTAssertEqual(secondRestart.summary().eventCount, 2)
+        XCTAssertEqual(secondRestart.legacyDiscardedSegmentCountValue(), discarded)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: reusedURL.path))
+    }
+
     func testDiscardMarkerSurvivesMissingCheckpoint() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
