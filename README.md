@@ -375,6 +375,20 @@ swift build -c release
 .build/out/Products/Release/infinitty
 ```
 
+The raw SwiftPM executable is useful for terminal-only development, but macOS
+assigns it an ad-hoc identity that does not share the app's Screen Recording or
+Accessibility grants. For voice screen inspection, the floating cursor,
+captions, drawing, clicking, and typing, build and launch the stable signed app:
+
+```bash
+scripts/run-dev-app.sh
+```
+
+This produces `.build/dev-app/Infinitty.app`, signs it as
+`com.jasonkneen.infinitty`, verifies the signature, and launches that exact app.
+The first run can show the normal macOS permission prompt. Later development
+builds retain the grant because their bundle and signing identity stay stable.
+
 ### Releasing
 
 Signed + notarized releases are cut locally with one command; the full

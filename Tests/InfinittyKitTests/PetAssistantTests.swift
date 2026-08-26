@@ -3,6 +3,133 @@ import AppKit
 @testable import InfinittyKit
 
 final class PetAssistantTests: XCTestCase {
+    func testVoiceCanSeatAgentImportSharedConversationAndTargetOnlyThatAgent() throws {
+        let completed = expectation(description: "targeted voice work completed")
+        let codex = PetAssistant.AgentChoice(
+            kind: .codex, modelID: "gpt-voice-test",
+            displayName: "Codex Voice Test", symbolName: "o.circle")
+        var requests: [String] = []
+        let assistant = PetAssistant(
+            config: AppConfig(), availableChoices: [.auto, codex],
+            requestRunner: { request, _, _, done in
+                requests.append(request)
+                done("done", [], nil)
+                completed.fulfill()
+            })
+        let turns = [
+            VoiceTranscriptTurn(
+                id: "voice-user-1", role: "user", text: "We are fixing launch behavior",
+                timestamp: Date(timeIntervalSince1970: 10)),
+            VoiceTranscriptTurn(
+                id: "voice-assistant-1", role: "assistant", text: "I will open a workroom",
+                timestamp: Date(timeIntervalSince1970: 11)),
+        ]
+
+        assistant.mergeVoiceConversation(turns)
+        assistant.mergeVoiceConversation(turns)
+        let agent = try assistant.addAgentFromControl(
+            query: "codex", alias: "builder", effort: "High")
+        let threadID = assistant.controlState().activeThreadID
+        try assistant.submitToAgentFromControl(
+            agentID: agent.id, threadID: threadID, text: "Implement it")
+
+        wait(for: [completed], timeout: 2)
+        XCTAssertEqual(assistant.configuredAgentsForTesting.map(\.alias), ["builder"])
+        let state = assistant.controlState()
+        let texts = try XCTUnwrap(state.threads.first).messages.map(\.text)
+        XCTAssertEqual(texts.filter { $0 == "We are fixing launch behavior" }.count, 1)
+        XCTAssertEqual(texts.filter { $0 == "I will open a workroom" }.count, 1)
+        XCTAssertTrue(texts.contains("@builder Implement it"))
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(assistant.voiceAgentActivity(
+            agentID: agent.id, threadID: threadID).status, .done)
+    }
+
+    func testVoiceCanSeatSameProviderTwiceAndPinsImportedTurnsToWorkroomThread() throws {
+        let codex = PetAssistant.AgentChoice(
+            kind: .codex, modelID: "gpt-voice-test",
+            displayName: "Codex Voice Test", symbolName: "o.circle")
+        let assistant = PetAssistant(
+            config: AppConfig(), availableChoices: [.auto, codex])
+        let workroomThreadID = assistant.controlState().activeThreadID
+
+        let first = try assistant.addAgentFromControl(query: "codex")
+        let second = try assistant.addAgentFromControl(query: "codex")
+        XCTAssertNotEqual(first.alias, second.alias)
+        XCTAssertEqual(assistant.configuredAgentsForTesting.count, 2)
+
+        assistant.startNewChat()
+        let selectedThreadID = assistant.controlState().activeThreadID
+        assistant.mergeVoiceConversation([
+            VoiceTranscriptTurn(
+                id: "later-voice-turn", role: "user", text: "Keep this in the workroom",
+                timestamp: Date()),
+        ], threadID: workroomThreadID)
+
+        let state = assistant.controlState()
+        XCTAssertEqual(state.activeThreadID, selectedThreadID)
+        XCTAssertTrue(state.threads.first(where: {
+            $0.id == workroomThreadID
+        })?.messages.contains(where: { $0.text == "Keep this in the workroom" }) == true)
+        XCTAssertFalse(state.threads.first(where: {
+            $0.id == selectedThreadID
+        })?.messages.contains(where: { $0.text == "Keep this in the workroom" }) == true)
+    }
+
+    func testVoiceAgentControlsRemainScopedAfterUserSwitchesThreads() throws {
+        let codex = PetAssistant.AgentChoice(
+            kind: .codex, modelID: "gpt-voice-test",
+            displayName: "Codex Voice Test", symbolName: "o.circle")
+        var completions: [PetAssistant.AskCompletion] = []
+        let assistant = PetAssistant(
+            config: AppConfig(), availableChoices: [.auto, codex],
+            requestRunner: { _, _, _, done in completions.append(done) })
+        let agent = try assistant.addAgentFromControl(query: "codex")
+        let workroomThreadID = assistant.controlState().activeThreadID
+        assistant.startNewChat()
+        let visibleThreadID = assistant.controlState().activeThreadID
+        XCTAssertTrue(assistant.selectThreadFromControl(workroomThreadID))
+        try assistant.submitToAgentFromControl(
+            agentID: agent.id, threadID: workroomThreadID, text: "First task")
+        XCTAssertEqual(completions.count, 1)
+        XCTAssertTrue(assistant.selectThreadFromControl(visibleThreadID))
+        XCTAssertEqual(assistant.voiceAgentActivity(
+            agentID: agent.id, threadID: workroomThreadID).status, .running)
+        try assistant.submitToAgentFromControl(
+            agentID: agent.id, threadID: workroomThreadID, text: "Follow-up")
+        XCTAssertTrue(assistant.controlState().queuedRequests.contains(where: {
+            $0.contains("Follow-up")
+        }))
+        XCTAssertEqual(assistant.controlState().activeThreadID, visibleThreadID)
+
+        assistant.cancelAgentWorkFromControl(
+            agentID: agent.id, threadID: workroomThreadID)
+        XCTAssertFalse(assistant.controlState().requestInFlight)
+        XCTAssertTrue(assistant.controlState().queuedRequests.isEmpty)
+        XCTAssertEqual(assistant.voiceAgentActivity(
+            agentID: agent.id, threadID: workroomThreadID).status, .done)
+        completions[0]("late answer", [], nil)
+        XCTAssertEqual(assistant.controlState().activeThreadID, visibleThreadID)
+    }
+
+    func testVoiceSubmissionRejectsInvalidatedAndDisabledAgents() throws {
+        let codex = PetAssistant.AgentChoice(
+            kind: .codex, modelID: "gpt-voice-test",
+            displayName: "Codex Voice Test", symbolName: "o.circle")
+        let assistant = PetAssistant(
+            config: AppConfig(), availableChoices: [.auto, codex])
+        let first = try assistant.addAgentFromControl(query: "codex")
+        _ = try assistant.addAgentFromControl(query: "codex")
+        let threadID = assistant.controlState().activeThreadID
+        assistant.toggleAgentForTesting(first.id)
+        XCTAssertThrowsError(try assistant.submitToAgentFromControl(
+            agentID: first.id, threadID: threadID, text: "Rejected while disabled"))
+
+        assistant.invalidate()
+        XCTAssertThrowsError(try assistant.submitToAgentFromControl(
+            agentID: first.id, threadID: threadID, text: "Rejected after close"))
+    }
+
     func testAppControlStateCanSubmitSelectAndCancelRealChatWork() throws {
         let completed = expectation(description: "control turn completed")
         let assistant = PetAssistant(

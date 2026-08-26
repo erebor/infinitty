@@ -61,9 +61,11 @@ enum VoiceComputerUseError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .accessibilityPermission:
-            return "Accessibility permission is required for computer control. Enable Infinitty in System Settings, Privacy & Security, Accessibility."
+            return VoiceComputerPermissionAccess.permissionMessage(
+                capability: "Accessibility", purpose: "control the pointer and keyboard")
         case .screenRecordingPermission:
-            return "Screen Recording permission is required to inspect the screen. Enable Infinitty in System Settings, Privacy & Security, Screen Recording."
+            return VoiceComputerPermissionAccess.permissionMessage(
+                capability: "Screen Recording", purpose: "inspect the screen")
         case .noTargetWindow:
             return "No frontmost non-Infinitty window is available."
         case .captureUnavailable:
@@ -83,6 +85,47 @@ enum VoiceComputerUseError: LocalizedError {
         case .vision(let message):
             return "Screen vision failed: \(message)"
         }
+    }
+}
+
+/// Injectable TCC boundary used by voice computer control. Production calls
+/// Apple's request APIs; tests prove we do not repeatedly nag an already
+/// authorized app.
+struct VoiceComputerPermissionAccess {
+    var screenGranted: () -> Bool
+    var requestScreen: () -> Bool
+    var accessibilityTrusted: (_ prompt: Bool) -> Bool
+
+    static let live = VoiceComputerPermissionAccess(
+        screenGranted: { CGPreflightScreenCaptureAccess() },
+        requestScreen: { CGRequestScreenCaptureAccess() },
+        accessibilityTrusted: { prompt in
+            let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            return AXIsProcessTrustedWithOptions([key: prompt] as CFDictionary)
+        })
+
+    func ensureScreenRecording() -> Bool {
+        screenGranted() || requestScreen()
+    }
+
+    func ensureAccessibility(prompt: Bool) -> Bool {
+        accessibilityTrusted(prompt)
+    }
+
+    static func isRawDevelopmentExecutable(
+        bundleURL: URL = Bundle.main.bundleURL,
+        executableURL: URL? = Bundle.main.executableURL
+    ) -> Bool {
+        guard bundleURL.pathExtension.lowercased() != "app" else { return false }
+        return executableURL?.path.contains("/.build/") == true
+    }
+
+    static func permissionMessage(capability: String, purpose: String) -> String {
+        let base = "\(capability) permission is required to \(purpose). "
+            + "Enable Infinitty in System Settings, Privacy & Security, \(capability)."
+        guard isRawDevelopmentExecutable() else { return base }
+        return base + " This raw development executable has an unstable macOS identity; "
+            + "run scripts/run-dev-app.sh so it uses the signed com.jasonkneen.infinitty app identity."
     }
 }
 
@@ -161,7 +204,8 @@ enum VoiceComputerUseWindowEnumerator {
 enum VoiceScreenCaptureService {
     @MainActor
     static func captureFrontmostWindow() async throws -> VoiceScreenCapture {
-        guard CGPreflightScreenCaptureAccess() else {
+        guard VoiceComputerPermissionAccess.live.ensureScreenRecording() else {
+            ScreenRecordingPermissionAssistant.shared.show()
             throw VoiceComputerUseError.screenRecordingPermission
         }
         let content = try await SCShareableContent.excludingDesktopWindows(
@@ -230,7 +274,9 @@ struct VoiceAccessibilityCandidate {
 enum VoiceAccessibilityScanner {
     @MainActor
     static func candidates(limit: Int = 500) throws -> [VoiceAccessibilityCandidate] {
-        guard AXIsProcessTrusted() else { throw VoiceComputerUseError.accessibilityPermission }
+        guard VoiceComputerPermissionAccess.live.ensureAccessibility(prompt: true) else {
+            throw VoiceComputerUseError.accessibilityPermission
+        }
         guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return [] }
         let app = AXUIElementCreateApplication(pid)
         var roots: [AXUIElement] = []
@@ -499,12 +545,16 @@ final class VoiceComputerUseController {
     }
 
     func click(_ target: VoiceScreenTarget) throws {
-        guard AXIsProcessTrusted() else { throw VoiceComputerUseError.accessibilityPermission }
+        guard VoiceComputerPermissionAccess.live.ensureAccessibility(prompt: true) else {
+            throw VoiceComputerUseError.accessibilityPermission
+        }
         try VoiceComputerInput.click(quartzPoint: target.quartzPoint)
     }
 
     func click(appKitPoint: CGPoint) throws {
-        guard AXIsProcessTrusted() else { throw VoiceComputerUseError.accessibilityPermission }
+        guard VoiceComputerPermissionAccess.live.ensureAccessibility(prompt: true) else {
+            throw VoiceComputerUseError.accessibilityPermission
+        }
         guard let quartz = quartzPoint(fromAppKit: appKitPoint) else {
             throw VoiceComputerUseError.eventCreation("coordinate is outside every display")
         }
@@ -512,18 +562,24 @@ final class VoiceComputerUseController {
     }
 
     func typeText(_ text: String, submit: Bool) throws {
-        guard AXIsProcessTrusted() else { throw VoiceComputerUseError.accessibilityPermission }
+        guard VoiceComputerPermissionAccess.live.ensureAccessibility(prompt: true) else {
+            throw VoiceComputerUseError.accessibilityPermission
+        }
         try VoiceComputerInput.typeText(text)
         if submit { try VoiceComputerInput.pressKey("return", modifiers: []) }
     }
 
     func pressKey(_ key: String, modifiers: [String]) throws {
-        guard AXIsProcessTrusted() else { throw VoiceComputerUseError.accessibilityPermission }
+        guard VoiceComputerPermissionAccess.live.ensureAccessibility(prompt: true) else {
+            throw VoiceComputerUseError.accessibilityPermission
+        }
         try VoiceComputerInput.pressKey(key, modifiers: modifiers)
     }
 
     func scroll(direction: String, amount: Int) throws {
-        guard AXIsProcessTrusted() else { throw VoiceComputerUseError.accessibilityPermission }
+        guard VoiceComputerPermissionAccess.live.ensureAccessibility(prompt: true) else {
+            throw VoiceComputerUseError.accessibilityPermission
+        }
         try VoiceComputerInput.scroll(direction: direction, amount: amount)
     }
 

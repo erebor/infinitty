@@ -63,6 +63,36 @@ final class VoiceExperienceTests: XCTestCase {
             "'/opt/bin/agent' run --interactive 'Fix today'\\''s build'")
     }
 
+    func testVoiceAgentRequestDefaultsToSharedChatAndSupportsExplicitDestinations() throws {
+        let shared = try VoiceAgentStartRequest(arguments: [
+            "agent": "codex", "work": "Fix the build",
+        ])
+        XCTAssertEqual(shared.destination, .sharedChat)
+        XCTAssertNil(shared.chatID)
+
+        let separate = try VoiceAgentStartRequest(arguments: [
+            "agent": "claude", "work": "Review it", "destination": "new_chat",
+            "name": "reviewer", "effort": "High",
+        ])
+        XCTAssertEqual(separate.destination, .newChat)
+        XCTAssertEqual(separate.name, "reviewer")
+        XCTAssertEqual(separate.effort, "High")
+
+        let targeted = try VoiceAgentStartRequest(arguments: [
+            "agent": "codex", "work": "Continue", "chat_id": "chat-4",
+        ])
+        XCTAssertEqual(targeted.destination, .chat)
+        XCTAssertEqual(targeted.chatID, "chat-4")
+
+        let terminal = try VoiceAgentStartRequest(arguments: [
+            "agent": "opencode", "work": "Inspect logs", "destination": "terminal",
+        ])
+        XCTAssertEqual(terminal.destination, .terminal)
+        XCTAssertThrowsError(try VoiceAgentStartRequest(arguments: [
+            "agent": "codex", "work": "No", "destination": "somewhere",
+        ]))
+    }
+
     @MainActor
     func testParkedAgentLifecycleAndLookup() throws {
         let store = VoiceAgentDockStore()
@@ -97,6 +127,93 @@ final class VoiceExperienceTests: XCTestCase {
 
         store.dismiss(second)
         XCTAssertEqual(store.items.map(\.id), [first])
+    }
+
+    @MainActor
+    func testCompletedChatAgentCanReceiveAnotherVoiceFollowUp() throws {
+        let store = VoiceAgentDockStore()
+        var sent = ""
+        let id = store.park(
+            agentName: "Reviewer", task: "Review the diff",
+            binding: .init(
+                message: { sent = $0 },
+                acceptsFollowUpsWhenDone: true))
+        store.update(id, status: .done, detail: "Review complete")
+
+        XCTAssertTrue(store.canSend(to: id))
+        try store.send("Now review the tests", to: id)
+
+        XCTAssertEqual(sent, "Now review the tests")
+        XCTAssertEqual(store.item(matching: id.uuidString)?.status, .running)
+    }
+
+    @MainActor
+    func testSynchronousChatFollowUpCompletionIsNotOverwrittenAsRunning() throws {
+        let store = VoiceAgentDockStore()
+        var id: UUID!
+        id = store.park(
+            agentName: "Builder", task: "Build",
+            binding: .init(
+                message: { _ in
+                    store.update(id, status: .done, detail: "Finished immediately")
+                },
+                acceptsFollowUpsWhenDone: true))
+        store.update(id, status: .done)
+
+        try store.send("One more thing", to: id)
+
+        XCTAssertEqual(store.item(matching: id.uuidString)?.status, .done)
+        XCTAssertEqual(
+            store.item(matching: id.uuidString)?.detail, "Finished immediately")
+    }
+
+    @MainActor
+    func testClosedChatFollowUpThrowsAndRestoresCompletedStatus() throws {
+        let store = VoiceAgentDockStore()
+        let id = store.park(
+            agentName: "Builder", task: "Build",
+            binding: .init(
+                message: { _ in
+                    throw VoiceAgentDockError.actionUnavailable(
+                        "accept messages because its Chat was closed")
+                },
+                acceptsFollowUpsWhenDone: true))
+        store.update(id, status: .done, detail: "Previously completed")
+
+        XCTAssertThrowsError(try store.send("More work", to: id))
+        XCTAssertEqual(store.item(matching: id.uuidString)?.status, .done)
+        XCTAssertEqual(
+            store.item(matching: id.uuidString)?.detail, "Previously completed")
+    }
+
+    @MainActor
+    func testRunningChatAgentFailsWhenOwningAssistantCloses() throws {
+        let store = VoiceAgentDockStore()
+        let codex = PetAssistant.AgentChoice(
+            kind: .codex, modelID: "gpt-voice-test",
+            displayName: "Codex Voice Test", symbolName: "o.circle")
+        var assistant: PetAssistant? = PetAssistant(
+            config: AppConfig(), availableChoices: [.auto, codex],
+            requestRunner: { _, _, _, _ in })
+        let agent = try XCTUnwrap(assistant).addAgentFromControl(query: "codex")
+        let threadID = try XCTUnwrap(assistant).controlState().activeThreadID
+        try XCTUnwrap(assistant).submitToAgentFromControl(
+            agentID: agent.id, threadID: threadID, text: "Keep running")
+        let itemID = store.park(agentName: agent.displayName, task: "Keep running")
+        store.update(itemID, status: .running)
+        let monitor = VoiceChatAgentMonitor(
+            assistant: try XCTUnwrap(assistant), agentID: agent.id,
+            threadID: threadID, itemID: itemID, store: store)
+        monitor.startMonitoring()
+
+        assistant = nil
+        RunLoop.main.run(until: Date().addingTimeInterval(0.9))
+
+        XCTAssertEqual(store.item(matching: itemID.uuidString)?.status, .failed)
+        XCTAssertEqual(
+            store.item(matching: itemID.uuidString)?.detail,
+            "The owning Chat was closed")
+        _ = monitor
     }
 
     func testComputerControlRejectsAmbiguousKeysAndUnknownModifiers() {

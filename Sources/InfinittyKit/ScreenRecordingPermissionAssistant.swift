@@ -21,6 +21,12 @@ final class ScreenRecordingPermissionAssistant: PermissionAssistant {
 
     override var isGranted: Bool { CGPreflightScreenCaptureAccess() }
 
+    @MainActor
+    @discardableResult
+    func requestAccess() -> Bool {
+        VoiceComputerPermissionAccess.live.ensureScreenRecording()
+    }
+
     static func launchAction(environment: [String: String]) -> LaunchAction {
         if environment["INFINITTY_SHOW_SCREEN_RECORDING_PERMISSION"] != nil {
             return .showExplicitly

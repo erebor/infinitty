@@ -30,7 +30,7 @@ enum VoiceToolCatalog {
     - execute_command is only for a command the user explicitly asked to run in the active terminal.
 
     agents:
-    - start_agent starts real background work and parks a live agent indicator at the screen edge.
+    - start_agent adds an agent to the shared Infinitty Chat workroom and parks a live indicator at the screen edge. the first voice-created agent creates that workroom; later agents join it and share this voice conversation. use destination only when the user explicitly asks for another Chat or a terminal.
     - list_agents and agent_status report actual parked-agent state.
     - message_agent sends follow-up work or chat to a parked agent. stop_agent stops it.
     - use agents for code changes, debugging, research, builds, installs, refactors, or multi-step work. do not claim an agent started unless start_agent succeeded.
@@ -104,10 +104,14 @@ enum VoiceToolCatalog {
         ], required: ["path", "content"]),
         tool("list_panes", "List Infinitty panes and the current focus"),
         tool("get_context", "Get active pane, selected text, recent terminal output, and folder"),
-        tool("start_agent", "Start an installed coding agent and park its live status at the screen edge", properties: [
-            "agent": string("codex, claude, or opencode"),
+        tool("start_agent", "Add an agent to the shared Infinitty Chat workroom and park its live status at the screen edge", properties: [
+            "agent": string("Provider or model, such as codex, claude, or opencode"),
             "work": string("Complete work instruction"),
             "folder": string("Optional working folder"),
+            "destination": enumString(["shared_chat", "new_chat", "terminal"]),
+            "chat_id": string("Existing Chat pane id when the user names a specific Chat"),
+            "name": string("Optional short agent name for @mention routing"),
+            "effort": string("Optional reasoning effort supported by the selected agent"),
         ], required: ["agent", "work"]),
         tool("list_agents", "List parked agents and their actual status"),
         tool("agent_status", "Get the progress and recent output of one parked agent", properties: [

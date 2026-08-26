@@ -4,6 +4,37 @@ import XCTest
 @testable import InfinittyKit
 
 final class ScreenRecordingPermissionAssistantTests: XCTestCase {
+    func testPermissionAccessRequestsOnlyMissingCapabilities() {
+        var screenRequests = 0
+        var accessibilityPrompts: [Bool] = []
+        let granted = VoiceComputerPermissionAccess(
+            screenGranted: { true },
+            requestScreen: { screenRequests += 1; return true },
+            accessibilityTrusted: { accessibilityPrompts.append($0); return true })
+        XCTAssertTrue(granted.ensureScreenRecording())
+        XCTAssertTrue(granted.ensureAccessibility(prompt: true))
+        XCTAssertEqual(screenRequests, 0)
+        XCTAssertEqual(accessibilityPrompts, [true])
+
+        let missing = VoiceComputerPermissionAccess(
+            screenGranted: { false },
+            requestScreen: { screenRequests += 1; return false },
+            accessibilityTrusted: { accessibilityPrompts.append($0); return false })
+        XCTAssertFalse(missing.ensureScreenRecording())
+        XCTAssertFalse(missing.ensureAccessibility(prompt: true))
+        XCTAssertEqual(screenRequests, 1)
+        XCTAssertEqual(accessibilityPrompts, [true, true])
+    }
+
+    func testRawDevelopmentExecutableGetsActionablePermissionGuidance() {
+        XCTAssertTrue(VoiceComputerPermissionAccess.isRawDevelopmentExecutable(
+            bundleURL: URL(fileURLWithPath: "/tmp/titerm/.build/out/Products/Debug"),
+            executableURL: URL(fileURLWithPath: "/tmp/titerm/.build/out/Products/Debug/infinitty")))
+        XCTAssertFalse(VoiceComputerPermissionAccess.isRawDevelopmentExecutable(
+            bundleURL: URL(fileURLWithPath: "/tmp/Infinitty.app"),
+            executableURL: URL(fileURLWithPath: "/tmp/Infinitty.app/Contents/MacOS/infinitty")))
+    }
+
     func testOnlyExistingAppBundlesAreDraggable() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

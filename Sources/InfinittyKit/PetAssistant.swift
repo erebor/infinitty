@@ -15,6 +15,12 @@ struct AssistantQueuedPrompt: Equatable {
     let isRunning: Bool
 }
 
+struct VoiceChatAgentActivity: Equatable {
+    let status: VoiceAgentDockStatus
+    let detail: String
+    let recentOutput: String?
+}
+
 enum PetLog {
     private static let url = URL(fileURLWithPath: "/tmp/infinitty-pet.log")
     private static let queue = DispatchQueue(label: "infinitty.petlog")
@@ -2544,6 +2550,9 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
     /// Recovery belongs to the thread it was imported into. A new thread must
     /// never inherit a previous session's transcript.
     private var recoveryContexts: [UUID: String] = [:]
+    /// Voice turns are copied into the workroom transcript once. The realtime
+    /// session can resend its full transcript whenever another agent is seated.
+    private var importedVoiceTurnIDs: [UUID: Set<String>] = [:]
     private var invalidated = false
     private weak var sidebarPanel: PetAssistantPanelView?
     /// Extra embedded sidebar surfaces when more than one Chat pane hosts this
@@ -2840,6 +2849,139 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         effort: String = "Auto"
     ) {
         submitFromPanel(request, model: model, effort: effort)
+    }
+
+    /// Seat a voice-launched agent in this Chat's native multi-agent roster.
+    /// This is the same roster and routing used by `/add-agent` in the composer.
+    @discardableResult
+    func addAgentFromControl(
+        query: String, alias: String? = nil, effort: String = "Auto"
+    ) throws -> ConfiguredChatAgent {
+        let agent: ConfiguredChatAgent
+        do {
+            agent = try seatAgent(query: query, alias: alias, effort: effort)
+        } catch ChatEnsembleError.duplicateAgent where alias == nil {
+            guard let candidate = ChatEnsemble.resolve(
+                query, choices: availableChoices, effort: effort),
+                  let thread = activeThread else {
+                throw ChatEnsembleError.unknownAgent(query)
+            }
+            let taken = Set(thread.ensembleAgents.map(\.alias))
+            let base = candidate.alias
+            var suffix = 2
+            while taken.contains("\(base)-\(suffix)") { suffix += 1 }
+            agent = try seatAgent(
+                query: query, alias: "\(base)-\(suffix)", effort: effort)
+        }
+        updatePanels()
+        return agent
+    }
+
+    /// Copy the common spoken thread into the Chat workroom without duplicating
+    /// turns when later agents join the same pane.
+    func mergeVoiceConversation(
+        _ turns: [VoiceTranscriptTurn], threadID rawThreadID: String? = nil
+    ) {
+        guard !invalidated else { return }
+        let targetThreadID = rawThreadID.flatMap(UUID.init(uuidString:)) ?? activeThreadId
+        guard threads.contains(where: { $0.id == targetThreadID }) else { return }
+        for turn in turns where importedVoiceTurnIDs[
+            targetThreadID, default: []
+        ].insert(turn.id).inserted {
+            let role = turn.isUser ? "You" : "Voice"
+            appendMessage(
+                AssistantChatMessage(
+                    role: role, text: turn.text, createdAt: turn.timestamp),
+                to: targetThreadID, titleFromUser: turn.isUser)
+        }
+        if targetThreadID == activeThreadId { updatePanels() }
+    }
+
+    func submitToAgentFromControl(
+        agentID: String, threadID rawThreadID: String, text: String
+    ) throws {
+        guard !invalidated else {
+            throw VoiceAgentDockError.actionUnavailable(
+                "accept messages because its Chat was closed")
+        }
+        guard let threadID = UUID(uuidString: rawThreadID),
+              let index = threadIndex(threadID) else {
+            throw VoiceAgentDockError.actionUnavailable(
+                "accept messages because its Chat thread is unavailable")
+        }
+        guard let agent = threads[index].ensembleAgents.first(where: {
+            $0.id == agentID
+        }) else {
+            throw VoiceAgentDockError.actionUnavailable(
+                "accept messages because the agent left its Chat")
+        }
+        guard agent.isEnabled else {
+            throw VoiceAgentDockError.actionUnavailable(
+                "accept messages while @\(agent.alias) is disabled")
+        }
+        let request = Self.bounded(
+            text.trimmingCharacters(in: .whitespacesAndNewlines),
+            to: Self.maxComposerBytes)
+        guard !request.isEmpty else {
+            throw VoiceAgentDockError.actionUnavailable("accept an empty message")
+        }
+        threads[index].lastSelectedEffort = agent.effort
+        enqueueTurnGroup(
+            "@\(agent.alias) \(request)", model: agent.modelTitle,
+            effort: agent.effort, threadID: threadID)
+        if threadID == activeThreadId { updatePanels() }
+        processNextRequest()
+    }
+
+    func voiceAgentActivity(
+        agentID: String, threadID rawThreadID: String
+    ) -> VoiceChatAgentActivity {
+        guard let threadID = UUID(uuidString: rawThreadID),
+              let thread = threads.first(where: { $0.id == threadID }),
+              let agent = thread.ensembleAgents.first(where: { $0.id == agentID })
+        else {
+            return VoiceChatAgentActivity(
+                status: .failed, detail: "Agent is no longer in this Chat",
+                recentOutput: nil)
+        }
+        if activeRun(forAgentID: agentID, threadID: threadID) != nil {
+            return VoiceChatAgentActivity(
+                status: .running, detail: "@\(agent.alias) is working",
+                recentOutput: nil)
+        }
+        if pendingRequests.contains(where: {
+            $0.threadId == threadID && $0.agent?.id == agentID
+        }) {
+            return VoiceChatAgentActivity(
+                status: .starting, detail: "@\(agent.alias) is queued",
+                recentOutput: nil)
+        }
+        let recent = thread.messages.last(where: {
+            $0.author == agent.displayName || $0.author == agent.alias
+        })?.text
+        return VoiceChatAgentActivity(
+            status: .done, detail: "@\(agent.alias) is ready",
+            recentOutput: recent)
+    }
+
+    /// Stop one agent lane without interrupting the other agents sharing Chat.
+    func cancelAgentWorkFromControl(agentID: String, threadID rawThreadID: String) {
+        guard let threadID = UUID(uuidString: rawThreadID) else { return }
+        pendingRequests.removeAll {
+            $0.threadId == threadID && $0.agent?.id == agentID
+        }
+        if let run = activeRun(forAgentID: agentID, threadID: threadID) {
+            finishRunTelemetry(for: run.request)
+            forgetRun(run.request.id)
+            releaseRegisteredBackendConversation(run.conversationID)
+            if let index = threadIndex(run.request.threadId) {
+                threads[index].agentBackendStates[agentID]?.epoch &+= 1
+                threads[index].agentBackendStates[agentID]?.needsBootstrap = true
+            }
+        }
+        refreshActivityChrome()
+        updatePanels()
+        processNextRequest()
     }
 
     @discardableResult
@@ -3535,16 +3677,15 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         }
     }
 
-    private func addAgent(query: String, alias: String? = nil, effort: String) {
-        guard let index = threadIndex(activeThreadId) else { return }
+    private func seatAgent(
+        query: String, alias: String? = nil, effort: String
+    ) throws -> ConfiguredChatAgent {
+        guard let index = threadIndex(activeThreadId) else {
+            throw ChatEnsembleError.missingAgent
+        }
         guard var agent = ChatEnsemble.resolve(
             query, choices: availableChoices, effort: effort)
-        else {
-            appendMessage(AssistantChatMessage(
-                role: "System", text: ChatEnsembleError.unknownAgent(query).description),
-                to: activeThreadId)
-            return
-        }
+        else { throw ChatEnsembleError.unknownAgent(query) }
         // A user-supplied name replaces the derived one before any identity or
         // collision check, so both are decided on the name actually being used.
         if let alias, !alias.isEmpty, alias != agent.alias {
@@ -3561,21 +3702,14 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             threads[index].agentBackendStates.removeValue(forKey: implicitID)
         }
         guard !threads[index].ensembleAgents.contains(where: { $0.id == agent.id }) else {
-            appendMessage(AssistantChatMessage(
-                role: "System", text: ChatEnsembleError.duplicateAgent(agent.displayName).description),
-                to: activeThreadId)
-            return
+            throw ChatEnsembleError.duplicateAgent(agent.displayName)
         }
         if threads[index].ensembleAgents.contains(where: { $0.alias == agent.alias }) {
             // An explicitly requested name is a instruction, not a preference:
             // quietly seating the user as @architect-2 would make every later
             // @architect mention route to the wrong agent.
             if let alias, !alias.isEmpty {
-                appendMessage(AssistantChatMessage(
-                    role: "System",
-                    text: ChatEnsembleError.duplicateAgent("@\(alias)").description),
-                    to: activeThreadId)
-                return
+                throw ChatEnsembleError.duplicateAgent("@\(alias)")
             }
             let base = agent.alias
             var suffix = 2
@@ -3593,6 +3727,19 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             role: "System",
             text: "Added @\(agent.alias) — \(agent.modelTitle) — to this Chat."),
             to: activeThreadId)
+        return agent
+    }
+
+    private func addAgent(query: String, alias: String? = nil, effort: String) {
+        do {
+            _ = try seatAgent(query: query, alias: alias, effort: effort)
+        } catch let error as ChatEnsembleError {
+            appendMessage(AssistantChatMessage(
+                role: "System", text: error.description), to: activeThreadId)
+        } catch {
+            appendMessage(AssistantChatMessage(
+                role: "System", text: error.localizedDescription), to: activeThreadId)
+        }
     }
 
     private func addSelectedAgent(model: String, effort: String, alias: String? = nil) {
@@ -3634,8 +3781,11 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         updatePanels()
     }
 
-    private func enqueueTurnGroup(_ text: String, model: String, effort: String) {
-        guard let thread = activeThread else { return }
+    private func enqueueTurnGroup(
+        _ text: String, model: String, effort: String, threadID: UUID? = nil
+    ) {
+        let targetThreadID = threadID ?? activeThreadId
+        guard let thread = threads.first(where: { $0.id == targetThreadID }) else { return }
         let generation = thread.generation
         let groupID = UUID()
         if thread.ensembleAgents.isEmpty {
@@ -3680,8 +3830,11 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         activeRuns.values.contains { $0.request.threadId == threadID }
     }
 
-    private func activeRun(forAgentID id: String) -> ActiveRun? {
-        activeRuns.values.first { $0.request.agent?.id == id }
+    private func activeRun(forAgentID id: String, threadID: UUID? = nil) -> ActiveRun? {
+        activeRuns.values.first {
+            $0.request.agent?.id == id
+                && (threadID == nil || $0.request.threadId == threadID)
+        }
     }
 
     /// The run that owns the single visible streaming tail: the most recently

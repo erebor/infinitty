@@ -553,8 +553,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         updater.check(userInitiated: true)
     }
 
-    @objc func showScreenRecordingPermission(_ sender: Any?) {
-        ScreenRecordingPermissionAssistant.shared.show()
+    @MainActor @objc func showScreenRecordingPermission(_ sender: Any?) {
+        if !ScreenRecordingPermissionAssistant.shared.requestAccess() {
+            ScreenRecordingPermissionAssistant.shared.show()
+        }
     }
 
     @objc func showFullDiskAccessPermission(_ sender: Any?) {
@@ -8198,6 +8200,10 @@ final class VoiceHub: ObservableObject {
     let agentStore = VoiceAgentDockStore()
     private var elementDetector: ElementDetector?
     private var agentMonitors: [UUID: VoiceAgentSessionMonitor] = [:]
+    private var chatAgentMonitors: [UUID: VoiceChatAgentMonitor] = [:]
+    private(set) var voiceWorkroomChatID: String?
+    private(set) var voiceWorkroomThreadID: String?
+    private var voiceChatThreads: [String: Set<String>] = [:]
     private var wired = false
 
     private init() {}
@@ -8253,11 +8259,11 @@ final class VoiceHub: ObservableObject {
         toolHandler.onGetContext = { [weak delegate] in
             delegate?.voiceContextSnapshot()
         }
-        toolHandler.onStartAgent = { [weak delegate] agent, work, folder in
+        toolHandler.onStartAgent = { [weak delegate] request in
             guard let delegate else {
                 throw VoiceAgentDockError.actionUnavailable("start")
             }
-            return try delegate.voiceStartAgent(agent: agent, work: work, folder: folder)
+            return try delegate.voiceStartAgent(request)
         }
         toolHandler.onOpenURL = { [weak delegate] url in
             guard let delegate else { return "Infinitty is unavailable" }
@@ -8278,8 +8284,9 @@ final class VoiceHub: ObservableObject {
             FloatingCursorManager.shared.updateVoiceState(
                 state, activity: self?.controller.activity)
         }
-        controller.onTranscript = { turn in
+        controller.onTranscript = { [weak delegate] turn in
             print("[Voice] \(turn.role): \(turn.text)")
+            delegate?.voiceMergeTranscriptTurnIntoAgentChats(turn)
         }
     }
 
@@ -8297,6 +8304,39 @@ final class VoiceHub: ObservableObject {
             self?.agentMonitors.removeValue(forKey: itemID)
         }
         agentMonitors[itemID] = monitor
+        monitor.startMonitoring()
+    }
+
+    func setVoiceWorkroom(chatID: String?, threadID: String?) {
+        voiceWorkroomChatID = chatID
+        voiceWorkroomThreadID = threadID
+    }
+
+    func registerVoiceChat(chatID: String, threadID: String) {
+        voiceChatThreads[chatID, default: []].insert(threadID)
+    }
+
+    func registeredVoiceChatThreads() -> [(chatID: String, threadID: String)] {
+        voiceChatThreads.flatMap { chatID, threadIDs in
+            threadIDs.map { (chatID: chatID, threadID: $0) }
+        }
+    }
+
+    func unregisterVoiceChat(_ chatID: String) {
+        voiceChatThreads.removeValue(forKey: chatID)
+    }
+
+    func monitor(
+        assistant: PetAssistant, agentID: String, threadID: String, itemID: UUID
+    ) {
+        let monitor = VoiceChatAgentMonitor(
+            assistant: assistant, agentID: agentID, threadID: threadID,
+            itemID: itemID,
+            store: agentStore)
+        monitor.onFinished = { [weak self] in
+            self?.chatAgentMonitors.removeValue(forKey: itemID)
+        }
+        chatAgentMonitors[itemID] = monitor
         monitor.startMonitoring()
     }
 
@@ -8351,16 +8391,167 @@ extension AppDelegate {
     @MainActor
     func voiceScheduleWork(agent: String, work: String) {
         do {
-            _ = try voiceStartAgent(agent: agent, work: work, folder: nil)
+            _ = try voiceStartAgent(VoiceAgentStartRequest(arguments: [
+                "agent": agent, "work": work,
+            ]))
         } catch {
             VoiceHub.shared.lastError = error.localizedDescription
         }
     }
 
-    /// Start a validated, installed agent CLI and retain a live parked status
-    /// object that can be opened, messaged, stopped, and queried by voice.
+    /// Keep the common spoken thread live inside every Chat that voice has
+    /// launched into. PetAssistant de-duplicates turns by thread and id.
     @MainActor
-    func voiceStartAgent(agent: String, work: String, folder: String?) throws -> UUID {
+    func voiceMergeTranscriptTurnIntoAgentChats(_ turn: VoiceTranscriptTurn) {
+        let hub = VoiceHub.shared
+        var staleChatIDs = Set<String>()
+        for destination in hub.registeredVoiceChatThreads() {
+            guard let assistant = chatRecord(withID: destination.chatID)?.assistant else {
+                staleChatIDs.insert(destination.chatID)
+                continue
+            }
+            assistant.mergeVoiceConversation(
+                [turn], threadID: destination.threadID)
+        }
+        for chatID in staleChatIDs { hub.unregisterVoiceChat(chatID) }
+    }
+
+    /// Voice-created agents default to one shared Chat workroom. A terminal is
+    /// retained as an explicit destination for users who ask for a shell.
+    @MainActor
+    func voiceStartAgent(_ request: VoiceAgentStartRequest) throws -> UUID {
+        if request.destination == .terminal {
+            return try voiceStartTerminalAgent(
+                agent: request.agent, work: request.work, folder: request.folder)
+        }
+
+        let currentDirectory = focusedSession()?.currentDirectory()
+        let cwd: String?
+        if let folder = request.folder {
+            let base = currentDirectory.map(URL.init(fileURLWithPath:))
+            cwd = try VoiceFileOperations.existingDirectory(
+                path: folder, baseDirectory: base).path
+        } else {
+            cwd = currentDirectory
+        }
+
+        let hub = VoiceHub.shared
+        let window: NSWindow
+        if let existing = standardKeyWindow()
+            ?? NSApp.windows.first(where: { $0.tabbingIdentifier == "infinitty" }) {
+            window = existing
+        } else {
+            let created = makeTerminalWindow()
+            window = created.0
+            window.makeKeyAndOrderFront(nil)
+            created.1.launch()
+        }
+
+        let record: UtilityPanelRecord
+        switch request.destination {
+        case .chat:
+            guard let chatID = request.chatID,
+                  let existing = chatRecord(withID: chatID) else {
+                throw VoiceAgentDockError.actionUnavailable(
+                    "start because the requested Chat pane was not found")
+            }
+            record = existing
+        case .newChat:
+            guard let created = openUtilityPanel(
+                .chat, in: window, forceNewInstance: true,
+                chatWorkspaceDirectory: cwd, chatTitle: "Voice Agents") else {
+                throw VoiceAgentDockError.actionUnavailable("create a Chat pane")
+            }
+            record = created
+        case .sharedChat:
+            if let id = hub.voiceWorkroomChatID,
+               let existing = chatRecord(withID: id) {
+                record = existing
+            } else {
+                guard let created = openUtilityPanel(
+                    .chat, in: window, forceNewInstance: true,
+                    chatWorkspaceDirectory: cwd, chatTitle: "Voice Workroom") else {
+                    throw VoiceAgentDockError.actionUnavailable(
+                        "create the voice Chat workroom")
+                }
+                record = created
+                guard let assistant = created.assistant else {
+                    throw VoiceAgentDockError.actionUnavailable(
+                        "reach the voice Chat workroom")
+                }
+                hub.setVoiceWorkroom(
+                    chatID: created.ledgerID,
+                    threadID: assistant.controlState().activeThreadID)
+            }
+        case .terminal:
+            fatalError("terminal destination handled above")
+        }
+
+        guard let assistant = record.assistant else {
+            throw VoiceAgentDockError.actionUnavailable("reach the Chat agent roster")
+        }
+        if request.destination == .sharedChat,
+           let threadID = hub.voiceWorkroomThreadID {
+            _ = assistant.selectThreadFromControl(threadID)
+        }
+        if let cwd { assistant.setWorkspaceDirectory(cwd) }
+        assistant.mergeVoiceConversation(hub.controller.transcript)
+        let agentThreadID = assistant.controlState().activeThreadID
+        let configured = try assistant.addAgentFromControl(
+            query: request.agent, alias: request.name, effort: request.effort)
+        hub.registerVoiceChat(chatID: record.ledgerID, threadID: agentThreadID)
+
+        let store = hub.agentStore
+        let itemID = store.park(
+            agentName: configured.displayName, task: request.work)
+        store.bind(itemID, binding: .init(
+            open: { [weak self, weak record] in
+                guard let self, let record, let window = record.ownerWindow else { return }
+                NSApp.activate(ignoringOtherApps: true)
+                window.makeKeyAndOrderFront(nil)
+                self.restorePaneZoom(revealing: record.pane)
+                _ = record.assistant?.selectThreadFromControl(agentThreadID)
+                record.controller?.focusChatInput()
+            },
+            message: { [weak assistant, weak hub] message in
+                guard let assistant, let hub else {
+                    throw VoiceAgentDockError.actionUnavailable(
+                        "accept messages because its Chat was closed")
+                }
+                try assistant.submitToAgentFromControl(
+                    agentID: configured.id, threadID: agentThreadID,
+                    text: message)
+                hub.monitor(
+                    assistant: assistant, agentID: configured.id,
+                    threadID: agentThreadID, itemID: itemID)
+            },
+            stop: { [weak assistant] in
+                assistant?.cancelAgentWorkFromControl(
+                    agentID: configured.id, threadID: agentThreadID)
+            },
+            acceptsFollowUpsWhenDone: true))
+        store.update(itemID, status: .running, detail: "@\(configured.alias) in \(record.ledgerID)")
+        try assistant.submitToAgentFromControl(
+            agentID: configured.id, threadID: agentThreadID, text: request.work)
+        hub.monitor(
+            assistant: assistant, agentID: configured.id,
+            threadID: agentThreadID, itemID: itemID)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+            guard let center = VoiceAgentDockWindowManager.shared.iconCenter(for: itemID) else {
+                return
+            }
+            FloatingCursorIntegration.point(
+                atAppKitScreenPoint: center,
+                caption: "\(configured.displayName) is working in Chat")
+        }
+        return itemID
+    }
+
+    @MainActor
+    private func voiceStartTerminalAgent(
+        agent: String, work: String, folder: String?
+    ) throws -> UUID {
         let launch = try VoiceAgentLaunchResolver.resolve(agent)
         let currentDirectory = focusedSession()?.currentDirectory()
         let cwd: String?

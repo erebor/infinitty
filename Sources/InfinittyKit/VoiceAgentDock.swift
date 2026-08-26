@@ -45,12 +45,71 @@ enum VoiceAgentDockError: LocalizedError {
     }
 }
 
+enum VoiceAgentDestination: String, Equatable {
+    case sharedChat = "shared_chat"
+    case newChat = "new_chat"
+    case chat
+    case terminal
+}
+
+struct VoiceAgentStartRequest: Equatable {
+    let agent: String
+    let work: String
+    let folder: String?
+    let destination: VoiceAgentDestination
+    let chatID: String?
+    let name: String?
+    let effort: String
+
+    init(arguments: [String: Any]) throws {
+        let agent = (arguments["agent"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let work = (arguments["work"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !agent.isEmpty, !work.isEmpty else {
+            throw VoiceAgentDockError.actionUnavailable(
+                "start without an agent and work description")
+        }
+        let chatID = (arguments["chat_id"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let rawDestination = (arguments["destination"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let destination: VoiceAgentDestination
+        if chatID != nil {
+            destination = .chat
+        } else if let rawDestination, !rawDestination.isEmpty {
+            guard let parsed = VoiceAgentDestination(rawValue: rawDestination) else {
+                throw VoiceAgentDockError.actionUnavailable(
+                    "start in unknown destination \(rawDestination)")
+            }
+            destination = parsed
+        } else {
+            destination = .sharedChat
+        }
+        self.agent = agent
+        self.work = work
+        self.folder = (arguments["folder"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        self.destination = destination
+        self.chatID = chatID
+        self.name = (arguments["name"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        self.effort = (arguments["effort"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "Auto"
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
 @MainActor
 final class VoiceAgentDockStore: ObservableObject {
     struct Binding {
         var open: (() -> Void)? = nil
-        var message: ((String) -> Void)? = nil
+        var message: ((String) throws -> Void)? = nil
         var stop: (() -> Void)? = nil
+        var acceptsFollowUpsWhenDone = false
     }
 
     @Published private(set) var items: [VoiceAgentDockItem] = []
@@ -139,15 +198,33 @@ final class VoiceAgentDockStore: ObservableObject {
     }
 
     func send(_ message: String, to id: UUID) throws {
-        guard let item = items.first(where: { $0.id == id }),
-              item.status == .starting || item.status == .running else {
+        guard canSend(to: id) else {
             throw VoiceAgentDockError.actionUnavailable("accept messages after it finished")
         }
         guard let action = bindings[id]?.message else {
             throw VoiceAgentDockError.actionUnavailable("accept messages")
         }
-        action(message)
+        guard let index = items.firstIndex(where: { $0.id == id }) else {
+            throw VoiceAgentDockError.notFound(id.uuidString)
+        }
+        let original = items[index]
         update(id, status: .running, detail: "Follow-up sent")
+        do {
+            try action(message)
+        } catch {
+            if let restoreIndex = items.firstIndex(where: { $0.id == id }) {
+                items[restoreIndex] = original
+                changed()
+            }
+            throw error
+        }
+    }
+
+    func canSend(to id: UUID) -> Bool {
+        guard let item = items.first(where: { $0.id == id }) else { return false }
+        return item.status == .starting || item.status == .running
+            || (item.status == .done
+                && bindings[id]?.acceptsFollowUpsWhenDone == true)
     }
 
     func stop(_ id: UUID) throws {
@@ -327,12 +404,74 @@ final class VoiceAgentSessionMonitor {
     }
 }
 
+@MainActor
+final class VoiceChatAgentMonitor {
+    private weak var assistant: PetAssistant?
+    private let agentID: String
+    private let threadID: String
+    private let itemID: UUID
+    private weak var store: VoiceAgentDockStore?
+    private var timer: Timer?
+    var onFinished: (() -> Void)?
+
+    init(
+        assistant: PetAssistant, agentID: String, threadID: String, itemID: UUID,
+        store: VoiceAgentDockStore
+    ) {
+        self.assistant = assistant
+        self.agentID = agentID
+        self.threadID = threadID
+        self.itemID = itemID
+        self.store = store
+    }
+
+    func startMonitoring() {
+        timer?.invalidate()
+        let timer = Timer(timeInterval: 0.8, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+        refresh()
+    }
+
+    private func refresh() {
+        guard let store else { stop(); return }
+        guard let assistant else {
+            store.update(
+                itemID, status: .failed,
+                detail: "The owning Chat was closed")
+            stop()
+            return
+        }
+        if store.item(matching: itemID.uuidString)?.status == .stopped {
+            stop()
+            return
+        }
+        let activity = assistant.voiceAgentActivity(
+            agentID: agentID, threadID: threadID)
+        store.update(
+            itemID, status: activity.status, detail: activity.detail,
+            recentOutput: activity.recentOutput)
+        if activity.status == .done || activity.status == .failed { stop() }
+    }
+
+    private func stop() {
+        timer?.invalidate()
+        timer = nil
+        onFinished?()
+    }
+
+    deinit { timer?.invalidate() }
+}
+
 private struct VoiceAgentDockRootView: View {
     @ObservedObject var store: VoiceAgentDockStore
     let onExpansionChanged: (UUID?) -> Void
     @State private var expandedID: UUID?
     @State private var pinnedID: UUID?
     @State private var drafts: [UUID: String] = [:]
+    @State private var sendErrors: [UUID: String] = [:]
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 10) {
@@ -420,7 +559,7 @@ private struct VoiceAgentDockRootView: View {
                 .padding(8)
                 .background(.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 7))
             }
-            if item.status == .starting || item.status == .running {
+            if store.canSend(to: item.id) {
                 HStack(spacing: 8) {
                     TextField("Message agent", text: draftBinding(for: item.id))
                         .textFieldStyle(.roundedBorder)
@@ -428,6 +567,11 @@ private struct VoiceAgentDockRootView: View {
                     Button("Send") { send(item) }
                         .buttonStyle(.borderedProminent)
                         .tint(Color(red: 0.49, green: 0.23, blue: 0.93))
+                }
+                if let error = sendErrors[item.id] {
+                    Text(error)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.red)
                 }
             }
             HStack {
@@ -452,8 +596,13 @@ private struct VoiceAgentDockRootView: View {
         let message = (drafts[item.id] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty else { return }
-        try? store.send(message, to: item.id)
-        drafts[item.id] = ""
+        do {
+            try store.send(message, to: item.id)
+            drafts[item.id] = ""
+            sendErrors.removeValue(forKey: item.id)
+        } catch {
+            sendErrors[item.id] = error.localizedDescription
+        }
     }
 
     private func draftBinding(for id: UUID) -> Binding<String> {

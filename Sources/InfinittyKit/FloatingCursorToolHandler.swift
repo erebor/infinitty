@@ -14,7 +14,7 @@ final class FloatingCursorToolHandler: NSObject {
   var onScheduleWork: ((String, String) -> Void)?
   var onExecuteCommand: ((String) -> Void)?
   var onGetContext: (() -> VoiceContextSnapshot?)?
-  var onStartAgent: ((String, String, String?) throws -> UUID)?
+  var onStartAgent: ((VoiceAgentStartRequest) throws -> UUID)?
   var onOpenURL: ((String) async throws -> String)?
   var onBrowserAction: (([String: Any]) async throws -> String)?
   var onOpenFolder: ((URL, String) throws -> String)?
@@ -232,15 +232,11 @@ final class FloatingCursorToolHandler: NSObject {
   }
 
   func start_agent(_ args: [String: Any]) async throws -> String {
-    let agent = args["agent"] as? String ?? ""
-    let work = args["work"] as? String ?? ""
-    let folder = args["folder"] as? String
-    guard !agent.isEmpty, !work.isEmpty else {
-      return "Error: Agent and work description are required"
-    }
+    let request = try VoiceAgentStartRequest(arguments: args)
     guard let onStartAgent else { return "Error: Agent launching is unavailable" }
-    let id = try onStartAgent(agent, work, folder)
-    return "Started and parked \(agent) agent \(id.uuidString.prefix(8)) for: \(work)"
+    let id = try onStartAgent(request)
+    let location = request.destination == .terminal ? "a terminal" : "Infinitty Chat"
+    return "Started and parked \(request.agent) agent \(id.uuidString.prefix(8)) in \(location) for: \(request.work)"
   }
 
   func list_agents(_ args: [String: Any]) async throws -> String {
