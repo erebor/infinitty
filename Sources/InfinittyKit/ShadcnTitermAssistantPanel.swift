@@ -89,8 +89,10 @@ struct TitermAssistantPanel: View {
                 imageChips
             }
 
-            ChatTodoDrawer(runState: runState, agents: rosterAliases)
-                .layoutPriority(0.5)
+            if !runState.todos.isEmpty {
+                ChatTodoDrawer(runState: runState, agents: rosterAliases)
+                    .layoutPriority(0.5)
+            }
 
             composer
                 .padding(

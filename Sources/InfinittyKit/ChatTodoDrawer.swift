@@ -138,22 +138,25 @@ struct ChatTodoDrawer: View {
     }
 
     var body: some View {
-        // Always render the bar. If the plan is empty, the bar shows "0/0" and is
-        // a placeholder. Without it, users can't discover the drawer exists.
-        VStack(alignment: .leading, spacing: 0) {
-            summaryBar
-            if runState.todosExpanded && !runState.todos.isEmpty {
-                ShadcnSeparator()
-                list
+        // Only render when there are todos. Discovery happens naturally when
+        // users add their first task with the composer's TASK icon or queued
+        // message menu.
+        if !runState.todos.isEmpty {
+            VStack(alignment: .leading, spacing: 0) {
+                summaryBar
+                if runState.todosExpanded {
+                    ShadcnSeparator()
+                    list
+                }
             }
+            .background(
+                RoundedRectangle(cornerRadius: theme.radius.md, style: .continuous)
+                    .fill(palette.card)
+            )
+            .shadcnBorder(palette.border, cornerRadius: theme.radius.md)
+            .padding(.horizontal, Space.x4)
+            .padding(.bottom, Space.x1)
         }
-        .background(
-            RoundedRectangle(cornerRadius: theme.radius.md, style: .continuous)
-                .fill(palette.card)
-        )
-        .shadcnBorder(palette.border, cornerRadius: theme.radius.md)
-        .padding(.horizontal, Space.x4)
-        .padding(.bottom, Space.x1)
     }
 
     private var summaryBar: some View {
