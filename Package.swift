@@ -23,10 +23,12 @@ let package = Package(
     ],
     targets: [
         .target(name: "CPty"),
+        .target(name: "InfinittyCommandCore"),
         .target(
             name: "InfinittyKit",
             dependencies: [
                 "CPty",
+                "InfinittyCommandCore",
                 .product(name: "ShadcnUI", package: "ShadKit"),
                 .product(name: "AIElementsUI", package: "ShadKit"),
                 .product(name: "AIElementsGallery", package: "ShadKit"),
@@ -39,15 +41,21 @@ let package = Package(
             dependencies: ["InfinittyKit"]
         ),
         .executableTarget(
-            name: "infinitty-mcp"
+            name: "infinitty-mcp",
+            dependencies: ["InfinittyCommandCore"]
         ),
         .executableTarget(
             name: "infinitty-agent"
         ),
         .testTarget(
+            name: "InfinittyCommandCoreTests",
+            dependencies: ["InfinittyCommandCore"]
+        ),
+        .testTarget(
             name: "InfinittyKitTests",
             dependencies: [
                 "InfinittyKit",
+                "InfinittyCommandCore",
                 // Named directly so avatar tests can generate a character and
                 // assert on it, rather than only on the seed string.
                 .product(name: "BlobatarSwiftUI", package: "blobatarKit"),

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import InfinittyCommandCore
 
 // infinitty-mcp: a dependency-free MCP stdio server that bridges tool calls to
 // the infinitty app control socket. Register it with any MCP client:
@@ -789,7 +790,25 @@ struct Tool {
     let name: String
     let description: String
     let schema: [String: Any]
+    let outputSchema: [String: Any]?
+    let annotations: [String: Any]?
     let invoke: ([String: Any]) -> String
+
+    init(
+        name: String,
+        description: String,
+        schema: [String: Any],
+        outputSchema: [String: Any]? = nil,
+        annotations: [String: Any]? = nil,
+        invoke: @escaping ([String: Any]) -> String
+    ) {
+        self.name = name
+        self.description = description
+        self.schema = schema
+        self.outputSchema = outputSchema
+        self.annotations = annotations
+        self.invoke = invoke
+    }
 }
 
 func paneArg(_ args: [String: Any]) -> String {
@@ -1992,6 +2011,235 @@ let tools: [Tool] = [
     ),
 ]
 
+let canonicalCommandOutputSchema: [String: Any] = [
+    "type": "object",
+    "properties": [
+        "v": ["type": "integer", "const": 1],
+        "ok": ["type": "boolean"],
+        "requestId": ["type": "string"],
+        "revision": ["type": "integer", "minimum": 0],
+        "replayed": ["type": "boolean"],
+        "partial": ["type": "boolean"],
+        "results": [
+            "type": "array",
+            "items": [
+                "type": "object",
+                "properties": [
+                    "id": ["type": "string"],
+                    "status": [
+                        "type": "string",
+                        "enum": ["succeeded", "failed", "skipped", "cancelled"],
+                    ],
+                    "resource": ["type": "object"],
+                    "data": [:] as [String: Any],
+                    "error": ["type": "object"],
+                ],
+                "required": ["id", "status"],
+            ] as [String: Any],
+        ],
+        "warnings": ["type": "array", "items": ["type": "object"]],
+        "error": ["type": "object"],
+    ],
+    "required": ["v", "ok", "requestId", "replayed", "partial", "results", "warnings"],
+]
+
+private func commandJSON<T: Decodable>(_ type: T.Type, from value: Any) throws -> T {
+    let data = try JSONSerialization.data(withJSONObject: value)
+    return try JSONDecoder().decode(type, from: data)
+}
+
+private func canonicalLocalFailure(
+    requestID: String, code: String, message: String
+) -> String {
+    let response = InfinittyCommandResponse.failure(
+        requestId: requestID,
+        error: InfinittyCommandError(
+            code: code,
+            category: .validation,
+            message: message,
+            remediation: "Call the tool again with arguments matching its schema."))
+    guard let data = try? InfinittyCommandCodec.encodeResponse(response) else {
+        return #"{"v":1,"ok":false,"requestId":"invalid","replayed":false,"partial":false,"results":[],"warnings":[],"error":{"code":"INVALID_REQUEST","category":"validation","message":"Invalid command request.","retryable":false}}"#
+    }
+    return String(decoding: data, as: UTF8.self)
+}
+
+private func canonicalCommandCall(
+    domain: InfinittyCommandDomain,
+    arguments raw: [String: Any]
+) -> String {
+    let requestedID = raw["requestId"] as? String
+    let requestID = requestedID?.isEmpty == false
+        ? requestedID!
+        : UUID().uuidString.lowercased()
+    do {
+        let actions: [InfinittyCommandAction]
+        if domain == .batch {
+            guard let objects = raw["actions"] as? [[String: Any]], !objects.isEmpty else {
+                return canonicalLocalFailure(
+                    requestID: requestID,
+                    code: "MISSING_ACTIONS",
+                    message: "infinitty_batch requires a non-empty actions array.")
+            }
+            actions = try commandJSON([InfinittyCommandAction].self, from: objects)
+        } else {
+            guard let operation = raw["operation"] as? String, !operation.isEmpty else {
+                return canonicalLocalFailure(
+                    requestID: requestID,
+                    code: "MISSING_OPERATION",
+                    message: "operation is required.")
+            }
+            let actionArguments = raw["arguments"] as? [String: Any] ?? [:]
+            actions = [
+                InfinittyCommandAction(
+                    id: raw["actionId"] as? String ?? "action-1",
+                    op: operation,
+                    arguments: try commandJSON(
+                        [String: InfinittyJSONValue].self,
+                        from: actionArguments)),
+            ]
+        }
+        let preconditions = try raw["preconditions"].map {
+            try commandJSON(InfinittyCommandPreconditions.self, from: $0)
+        }
+        let execution = try raw["execution"].map {
+            try commandJSON(InfinittyCommandExecution.self, from: $0)
+        }
+        var request = InfinittyCommandRequest(
+            domain: domain,
+            requestId: requestID,
+            idempotencyKey: raw["idempotencyKey"] as? String,
+            preconditions: preconditions,
+            execution: execution,
+            actions: actions)
+        if InfinittyCommandOperationCatalog.effects(for: request)?.readOnly == false,
+           request.execution?.dryRun != true,
+           request.idempotencyKey == nil {
+            // The generated request id makes a single MCP invocation safe to
+            // retry at the transport layer. Callers may provide a stable key
+            // when they want replay across separate invocations.
+            request.idempotencyKey = requestID
+        }
+        let encoded = try InfinittyCommandCodec.encodeRequestBase64URL(request)
+        return infinittyRequest("app \(encoded)")
+    } catch {
+        return canonicalLocalFailure(
+            requestID: requestID,
+            code: "INVALID_REQUEST",
+            message: error.localizedDescription)
+    }
+}
+
+private func canonicalToolAnnotations(
+    _ domain: InfinittyCommandDomain
+) -> [String: Any] {
+    let annotations = InfinittyCommandOperationCatalog.effects(for: domain).mcpAnnotations
+    return [
+        "readOnlyHint": annotations.readOnlyHint,
+        "destructiveHint": annotations.destructiveHint,
+        "idempotentHint": annotations.idempotentHint,
+        "openWorldHint": annotations.openWorldHint,
+    ]
+}
+
+private func canonicalToolSchema(
+    _ domain: InfinittyCommandDomain
+) -> [String: Any] {
+    let common: [String: Any] = [
+        "requestId": [
+            "type": "string",
+            "description": "Optional caller request id. Generated when omitted.",
+        ],
+        "idempotencyKey": [
+            "type": "string",
+            "description": "Stable retry key for state-changing work. Defaults to requestId.",
+        ],
+        "preconditions": [
+            "type": "object",
+            "properties": [
+                "instanceId": ["type": "string"],
+                "stateRevision": ["type": "integer", "minimum": 0],
+                "focusedPaneId": ["type": "string"],
+                "currentURL": ["type": "string"],
+                "resourceRevisions": [
+                    "type": "object",
+                    "additionalProperties": ["type": "integer", "minimum": 0],
+                ],
+            ],
+            "additionalProperties": false,
+        ],
+        "execution": [
+            "type": "object",
+            "properties": [
+                "failureMode": ["type": "string", "enum": ["stop", "continue"]],
+                "dryRun": ["type": "boolean"],
+                "timeoutMilliseconds": ["type": "integer", "minimum": 1, "maximum": 120_000],
+            ],
+            "additionalProperties": false,
+        ],
+    ]
+    if domain == .batch {
+        var properties = common
+        properties["actions"] = [
+            "type": "array",
+            "minItems": 1,
+            "maxItems": InfinittyCommandLimits.maximumActions,
+            "items": [
+                "type": "object",
+                "properties": [
+                    "id": ["type": "string"],
+                    "op": [
+                        "type": "string",
+                        "enum": InfinittyCommandOperationCatalog.all.map(\.name),
+                    ],
+                    "arguments": ["type": "object", "additionalProperties": true],
+                ],
+                "required": ["id", "op"],
+                "additionalProperties": false,
+            ] as [String: Any],
+        ]
+        return [
+            "type": "object", "properties": properties,
+            "required": ["actions"], "additionalProperties": false,
+        ]
+    }
+    var properties = common
+    properties["operation"] = [
+        "type": "string",
+        "enum": InfinittyCommandOperationCatalog.operations(in: domain).map(\.name),
+    ]
+    properties["actionId"] = ["type": "string"]
+    properties["arguments"] = ["type": "object", "additionalProperties": true]
+    return [
+        "type": "object", "properties": properties,
+        "required": ["operation"], "additionalProperties": false,
+    ]
+}
+
+let canonicalToolDescriptions: [InfinittyCommandDomain: String] = [
+    .inspect: "Inspect live Infinitty capabilities and app, pane, terminal, browser, Chat, Channel, workspace, surface, or event state.",
+    .layout: "Create, focus, move, resize, zoom, select, rename, pin, minimize, or close Infinitty windows, tabs, panes, and Quick Terminal.",
+    .terminal: "Send, run, cancel, or reset work in an Infinitty terminal pane.",
+    .browser: "Open and control Infinitty browser panes, viewport, site access, and annotations.",
+    .chat: "Create and control shared Infinitty Chat workrooms, agents, threads, models, and submissions.",
+    .channel: "Read and mutate Infinitty collaboration Channels, roles, proposals, posts, and audit data.",
+    .workspace: "Control Files and Changes panes, project folders, Git state, files, diffs, and todos.",
+    .surface: "Present, update, list, and close agent-owned Infinitty display surfaces.",
+    .presence: "Move or remove the floating cursor, show captions/activity, and draw or clear annotations.",
+    .system: "Open Infinitty settings and permission recovery, reload config, control voice, check updates, or quit.",
+    .batch: "Execute up to 32 ordered Infinitty actions across domains with shared preconditions and stop-or-continue failure policy.",
+]
+
+let canonicalTools: [Tool] = InfinittyCommandDomain.allCases.map { domain in
+    Tool(
+        name: "infinitty_\(domain.rawValue)",
+        description: canonicalToolDescriptions[domain]!,
+        schema: canonicalToolSchema(domain),
+        outputSchema: canonicalCommandOutputSchema,
+        annotations: canonicalToolAnnotations(domain),
+        invoke: { canonicalCommandCall(domain: domain, arguments: $0) })
+}
+
 /// Ephemeral Chat bridges set this at process launch. The profile describes
 /// how provider-native execution is configured; it must not silently remove
 /// Infinitty controls. Auto Chat is the app's default agent surface and needs
@@ -2005,7 +2253,7 @@ func toolIsAvailableForProfile(_ tool: Tool) -> Bool {
     }
     return true
 }
-let availableTools = tools.filter(toolIsAvailableForProfile)
+let availableTools = (canonicalTools + tools).filter(toolIsAvailableForProfile)
 
 // MARK: - JSON-RPC over stdio (newline-delimited)
 
@@ -2083,8 +2331,19 @@ while let line = readLine(strippingNewline: true) {
     case "tools/list":
         guard let id else { break }
         reply(id: id, result: [
-            "tools": availableTools.map {
-                ["name": $0.name, "description": $0.description, "inputSchema": $0.schema]
+            "tools": availableTools.map { tool -> [String: Any] in
+                var object: [String: Any] = [
+                    "name": tool.name,
+                    "description": tool.description,
+                    "inputSchema": tool.schema,
+                ]
+                if let outputSchema = tool.outputSchema {
+                    object["outputSchema"] = outputSchema
+                }
+                if let annotations = tool.annotations {
+                    object["annotations"] = annotations
+                }
+                return object
             },
         ])
     case "tools/call":
@@ -2092,15 +2351,21 @@ while let line = readLine(strippingNewline: true) {
         let params = msg["params"] as? [String: Any] ?? [:]
         let name = params["name"] as? String ?? ""
         let args = params["arguments"] as? [String: Any] ?? [:]
-        guard let tool = tools.first(where: { $0.name == name }) else {
+        guard let tool = availableTools.first(where: { $0.name == name }) else {
             replyError(id: id, code: -32602, message: "unknown tool \(name)")
             continue
         }
         let text = tool.invoke(args)
-        reply(id: id, result: [
+        var result: [String: Any] = [
             "content": [["type": "text", "text": text]],
             "isError": isToolError(text),
-        ])
+        ]
+        if tool.outputSchema != nil,
+           let data = text.data(using: .utf8),
+           let structured = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            result["structuredContent"] = structured
+        }
+        reply(id: id, result: result)
     default:
         if let id { replyError(id: id, code: -32601, message: "method not found: \(method)") }
     }

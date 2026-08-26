@@ -1,4 +1,5 @@
 import AppKit
+import InfinittyCommandCore
 
 private enum TerminalWindowRole {
     case standard
@@ -331,6 +332,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private let notch = NotchActivityController()
     private let collaborationInstanceID = UUID().uuidString.lowercased()
     private let appControl = AppControlServer()
+    /// Canonical command state is transport-neutral: MCP, voice, and in-app
+    /// agents all replay through the same request ids and revision counter.
+    /// Socket requests arrive on multiple worker threads, so this bookkeeping
+    /// is protected independently from AppKit mutations (which use `onMain`).
+    private let appCommandStateLock = NSLock()
+    private var appCommandRevision: UInt64 = 0
+    private var appCommandReplays:
+        [String: (fingerprint: String, response: String)] = [:]
+    private var appCommandReplayOrder: [String] = []
+    private static let maximumAppCommandReplays = 256
     private lazy var appInstanceRegistry = AppInstanceRegistry(
         instanceID: collaborationInstanceID,
         socketPath: appControl.path)
@@ -7303,6 +7314,644 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
     }
 
+    /// Execute the versioned semantic command contract used by grouped MCP
+    /// tools and voice. The line protocol carries base64url JSON so arbitrary
+    /// text never leaks into command tokenization.
+    private func handleCanonicalAppCommand(_ encoded: String) -> String {
+        let typedRequest: InfinittyCommandRequest
+        do {
+            typedRequest = try InfinittyCommandCodec.decodeRequestBase64URL(encoded)
+        } catch {
+            return canonicalCommandResponse(
+                requestID: "invalid", revision: currentAppCommandRevision(),
+                results: [], partial: false,
+                error: canonicalError(
+                    code: "INVALID_REQUEST", category: "validation",
+                    message: error.localizedDescription,
+                    remediation: "Send a valid base64url-encoded v1 command request."))
+        }
+        let request: [String: Any]
+        do {
+            let data = try InfinittyCommandCodec.encodeRequest(typedRequest)
+            guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { throw InfinittyCommandCodecError.invalidJSON("Expected a JSON object.") }
+            request = object
+        } catch {
+            return canonicalCommandResponse(
+                requestID: typedRequest.requestId,
+                revision: currentAppCommandRevision(),
+                results: [], partial: false,
+                error: canonicalError(
+                    code: "INVALID_REQUEST", category: "validation",
+                    message: error.localizedDescription,
+                    remediation: "Send a base64url-encoded v1 command request."))
+        }
+
+        let requestID = (request["requestId"] as? String).flatMap {
+            $0.isEmpty ? nil : String($0.prefix(128))
+        } ?? UUID().uuidString.lowercased()
+        guard request["v"] as? Int == 1 else {
+            return canonicalCommandResponse(
+                requestID: requestID, revision: currentAppCommandRevision(),
+                results: [], partial: false,
+                error: canonicalError(
+                    code: "UNSUPPORTED_VERSION", category: "validation",
+                    message: "Infinitty app commands require v=1.",
+                    remediation: "Set v to 1 and retry."))
+        }
+        guard let actions = request["actions"] as? [[String: Any]],
+              !actions.isEmpty, actions.count <= 32 else {
+            return canonicalCommandResponse(
+                requestID: requestID, revision: currentAppCommandRevision(),
+                results: [], partial: false,
+                error: canonicalError(
+                    code: "INVALID_ACTIONS", category: "validation",
+                    message: "actions must contain between 1 and 32 command steps.",
+                    remediation: "Provide at least one action and split larger batches."))
+        }
+
+        let fingerprint = canonicalFingerprint(request)
+        if let idempotencyKey = request["idempotencyKey"] as? String,
+           !idempotencyKey.isEmpty {
+            appCommandStateLock.lock()
+            let cached = appCommandReplays[idempotencyKey]
+            appCommandStateLock.unlock()
+            if let cached {
+                guard cached.fingerprint == fingerprint else {
+                    return canonicalCommandResponse(
+                        requestID: requestID,
+                        revision: currentAppCommandRevision(),
+                        results: [], partial: false,
+                        error: canonicalError(
+                            code: "IDEMPOTENCY_CONFLICT", category: "conflict",
+                            message: "That idempotency key was already used for different input.",
+                            remediation: "Reuse the original payload or choose a new idempotency key."))
+                }
+                return canonicalResponseMarkingReplay(cached.response)
+            }
+        }
+
+        if let preconditions = request["preconditions"] as? [String: Any] {
+            if let expectedInstance = preconditions["instanceId"] as? String,
+               expectedInstance != collaborationInstanceID {
+                return canonicalCommandResponse(
+                    requestID: requestID, revision: currentAppCommandRevision(),
+                    results: [], partial: false,
+                    error: canonicalError(
+                        code: "INSTANCE_MISMATCH", category: "precondition",
+                        message: "The command targets another Infinitty instance.",
+                        remediation: "Refresh infinitty_inspect and use this instance id."))
+            }
+            if let number = preconditions["stateRevision"] as? NSNumber,
+               number.uint64Value != currentAppCommandRevision() {
+                return canonicalCommandResponse(
+                    requestID: requestID, revision: currentAppCommandRevision(),
+                    results: [], partial: false,
+                    error: canonicalError(
+                        code: "STALE_STATE", category: "precondition",
+                        message: "Infinitty state changed after the caller inspected it.",
+                        remediation: "Inspect current state and retry with the new revision."))
+            }
+        }
+
+        let continueOnError = typedRequest.execution?.failureMode == .continue
+        let dryRun = typedRequest.execution?.dryRun == true
+        var results: [[String: Any]] = []
+        var topError: [String: Any]?
+        var changed = false
+        for (index, action) in actions.enumerated() {
+            let stepID = (action["id"] as? String).flatMap {
+                $0.isEmpty ? nil : String($0.prefix(128))
+            } ?? "step-\(index + 1)"
+            let operation = (action["op"] as? String ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            var arguments = action["arguments"] as? [String: Any] ?? [:]
+            for (key, value) in action
+            where !["id", "op", "arguments"].contains(key) {
+                arguments[key] = value
+            }
+            let execution: CanonicalActionExecution
+            if dryRun {
+                execution = (["dryRun": true, "operation": operation], nil, false)
+            } else {
+                execution = executeCanonicalAction(
+                    operation: operation, arguments: arguments)
+            }
+            changed = changed || execution.changed
+            if let error = execution.error {
+                results.append([
+                    "id": stepID, "status": "failed",
+                    "error": error,
+                ])
+                topError = error
+                if !continueOnError { break }
+            } else {
+                results.append([
+                    "id": stepID, "status": "succeeded",
+                    "data": execution.value ?? NSNull(),
+                ])
+            }
+        }
+
+        let revision = changed ? advanceAppCommandRevision() : currentAppCommandRevision()
+        let partial = results.count < actions.count || (
+            topError != nil && results.contains { $0["status"] as? String == "succeeded" })
+        let response = canonicalCommandResponse(
+            requestID: requestID, revision: revision, results: results,
+            partial: partial, error: topError)
+        if let idempotencyKey = request["idempotencyKey"] as? String,
+           !idempotencyKey.isEmpty {
+            cacheCanonicalResponse(
+                response, fingerprint: fingerprint, key: idempotencyKey)
+        }
+        return response
+    }
+
+    private typealias CanonicalActionExecution = (
+        value: Any?, error: [String: Any]?, changed: Bool)
+
+    private func executeCanonicalAction(
+        operation: String, arguments: [String: Any]
+    ) -> CanonicalActionExecution {
+        func requiredHandle(_ keys: [String]) -> String? {
+            for key in keys {
+                if let value = arguments[key] as? String, !value.isEmpty { return value }
+                if let value = arguments[key] as? Int { return String(value) }
+            }
+            return nil
+        }
+        func legacy(_ command: String, changed: Bool) -> CanonicalActionExecution {
+            canonicalLegacyExecution(handleAppRequest(command), changed: changed)
+        }
+        func missing(_ field: String) -> CanonicalActionExecution {
+            (nil, canonicalError(
+                code: "MISSING_FIELD", category: "validation",
+                message: "\(field) is required for \(operation).", field: field,
+                remediation: "Inspect current state and pass its stable identifier."), false)
+        }
+
+        switch operation {
+        case "app.capabilities", "capabilities.list":
+            return (canonicalCapabilitySnapshot(), nil, false)
+        case "app.snapshot", "pane.list":
+            return legacy("list", changed: false)
+        case "window.list":
+            return (onMain { self.canonicalWindowSnapshot() } ?? [], nil, false)
+        case "tab.list":
+            return (onMain { self.canonicalTabSnapshot() } ?? [], nil, false)
+        case "pane.focus":
+            guard let pane = requiredHandle(["paneId", "pane"]) else {
+                return missing("paneId")
+            }
+            return legacy("focus \(pane)", changed: true)
+        case "pane.close":
+            guard let pane = requiredHandle(["paneId", "pane"]) else {
+                return missing("paneId")
+            }
+            return legacy("close \(pane)", changed: true)
+        case "pane.split":
+            guard let pane = requiredHandle(["paneId", "pane"]) else {
+                return missing("paneId")
+            }
+            let direction = arguments["direction"] as? String ?? "right"
+            guard ["right", "left", "down", "up"].contains(direction) else {
+                return (nil, canonicalError(
+                    code: "INVALID_DIRECTION", category: "validation",
+                    message: "direction must be right, left, down, or up.",
+                    field: "direction"), false)
+            }
+            return legacy("split \(pane) \(direction)", changed: true)
+        case "pane.open", "pane.create":
+            return canonicalOpenPane(arguments)
+        case "pane.zoom", "pane.zoom_set":
+            guard let paneID = requiredHandle(["paneId", "pane"]) else {
+                return missing("paneId")
+            }
+            let outcome = onMain { () -> CanonicalActionExecution in
+                guard let pane = self.controlPane(withHandle: paneID),
+                      let window = pane.window,
+                      let root = self.terminalRoot(of: window, containing: pane)
+                else {
+                    return (nil, self.canonicalError(
+                        code: "PANE_NOT_FOUND", category: "not_found",
+                        message: "No pane has id \(paneID).",
+                        remediation: "Call pane.list and retry with a live id."), false)
+                }
+                let isZoomed = self.paneZoomStates[ObjectIdentifier(root)] != nil
+                let requested = arguments["zoomed"] as? Bool ?? !isZoomed
+                if requested != isZoomed { self.togglePaneZoom(for: pane) }
+                return (["paneId": paneID, "zoomed": requested], nil,
+                        requested != isZoomed)
+            }
+            return outcome ?? (nil, canonicalTimeoutError(), false)
+        case "pane.move":
+            guard let paneID = requiredHandle(["paneId", "pane"]) else {
+                return missing("paneId")
+            }
+            guard let targetID = requiredHandle(["relativeTo", "targetPaneId"]) else {
+                return missing("relativeTo")
+            }
+            let zoneName = (arguments["zone"] as? String ?? "right").lowercased()
+            let zone: PaneDropZone?
+            switch zoneName {
+            case "left": zone = .left
+            case "right": zone = .right
+            case "top", "up": zone = .top
+            case "bottom", "down": zone = .bottom
+            case "center", "swap": zone = .center
+            default: zone = nil
+            }
+            guard let zone else {
+                return (nil, canonicalError(
+                    code: "INVALID_ZONE", category: "validation",
+                    message: "zone must be left, right, top, bottom, or center.",
+                    field: "zone"), false)
+            }
+            let moved = onMain { () -> Bool in
+                guard let source = self.controlPane(withHandle: paneID),
+                      let target = self.controlPane(withHandle: targetID),
+                      source.window === target.window else { return false }
+                self.movePaneView(source, relativeTo: target, zone: zone)
+                return true
+            }
+            return moved == true
+                ? (["paneId": paneID, "relativeTo": targetID, "zone": zoneName], nil, true)
+                : (nil, canonicalError(
+                    code: "MOVE_FAILED", category: "state",
+                    message: "Both panes must exist in the same layout.",
+                    remediation: "Inspect pane ids and choose panes in the same tab."), false)
+        case "pane.resize":
+            guard let paneID = requiredHandle(["paneId", "pane"]) else {
+                return missing("paneId")
+            }
+            guard let ratio = (arguments["ratio"] as? NSNumber)?.doubleValue,
+                  ratio >= 0.1, ratio <= 0.9 else {
+                return (nil, canonicalError(
+                    code: "INVALID_RATIO", category: "validation",
+                    message: "ratio must be between 0.1 and 0.9.", field: "ratio"), false)
+            }
+            let resized = onMain { () -> Bool in
+                guard let pane = self.controlPane(withHandle: paneID),
+                      let split = pane.superview as? NSSplitView,
+                      let index = split.arrangedSubviews.firstIndex(where: { $0 === pane }),
+                      split.arrangedSubviews.count == 2 else { return false }
+                split.layoutSubtreeIfNeeded()
+                let length = split.isVertical ? split.bounds.width : split.bounds.height
+                guard length > 0 else { return false }
+                split.setPosition(
+                    index == 0 ? length * ratio : length * (1 - ratio),
+                    ofDividerAt: 0)
+                return true
+            }
+            return resized == true
+                ? (["paneId": paneID, "ratio": ratio], nil, true)
+                : (nil, canonicalError(
+                    code: "RESIZE_FAILED", category: "state",
+                    message: "The pane is not in a resizable two-pane split."), false)
+        case "window.open", "window.create":
+            let cwd = arguments["cwd"] as? String ?? ""
+            return legacy(cwd.isEmpty ? "new-window" : "new-window \(cwd)", changed: true)
+        case "tab.open", "tab.create":
+            let cwd = arguments["cwd"] as? String ?? ""
+            return legacy(cwd.isEmpty ? "new-tab" : "new-tab \(cwd)", changed: true)
+        case "terminal.run":
+            guard let pane = requiredHandle(["paneId", "pane"]) else {
+                return missing("paneId")
+            }
+            guard let command = arguments["command"] as? String, !command.isEmpty else {
+                return missing("command")
+            }
+            return legacy("run \(pane) \(command)", changed: true)
+        case "terminal.send":
+            guard let pane = requiredHandle(["paneId", "pane"]) else {
+                return missing("paneId")
+            }
+            guard let text = arguments["text"] as? String else { return missing("text") }
+            let submit = arguments["submit"] as? Bool ?? true
+            return legacy("\(submit ? "send-line" : "send") \(pane) \(text)", changed: true)
+        case "terminal.screen", "terminal.capture":
+            guard let pane = requiredHandle(["paneId", "pane"]) else {
+                return missing("paneId")
+            }
+            return legacy("screen \(pane)", changed: false)
+        case "terminal.history":
+            guard let pane = requiredHandle(["paneId", "pane"]) else {
+                return missing("paneId")
+            }
+            return legacy("history \(pane) \(arguments["lines"] as? Int ?? 100)", changed: false)
+        case "terminal.last_output":
+            guard let pane = requiredHandle(["paneId", "pane"]) else {
+                return missing("paneId")
+            }
+            return legacy("last-output \(pane)", changed: false)
+        case "terminal.last_command":
+            guard let pane = requiredHandle(["paneId", "pane"]) else {
+                return missing("paneId")
+            }
+            return legacy("last-command \(pane)", changed: false)
+        case "terminal.exit_code":
+            guard let pane = requiredHandle(["paneId", "pane"]) else {
+                return missing("paneId")
+            }
+            return legacy("exit-code \(pane)", changed: false)
+        case "presence.activity", "presence.activity_show":
+            guard let text = arguments["text"] as? String else { return missing("text") }
+            return legacy("activity \(text)", changed: true)
+        case "presence.cursor", "presence.cursor_set":
+            guard let data = try? JSONSerialization.data(withJSONObject: arguments),
+                  let json = String(data: data, encoding: .utf8) else {
+                return (nil, canonicalError(
+                    code: "INVALID_CURSOR", category: "validation",
+                    message: "Cursor arguments could not be encoded."), false)
+            }
+            return legacy("cursor \(json)", changed: true)
+        case "system.quick_terminal", "quick_terminal.visibility_set":
+            let visibility = (arguments["visibility"] as? String ?? "toggle").lowercased()
+            let updated = onMain { () -> Bool in
+                let visible = self.quickTerminal.window?.isVisible == true
+                switch visibility {
+                case "shown", "show": if !visible { self.quickTerminal.show() }
+                case "hidden", "hide": if visible { self.quickTerminal.hide() }
+                case "toggle": self.quickTerminal.toggle()
+                default: return false
+                }
+                return true
+            } ?? false
+            return updated
+                ? (["visibility": visibility], nil, true)
+                : (nil, canonicalError(
+                    code: "INVALID_VISIBILITY", category: "validation",
+                    message: "visibility must be shown, hidden, or toggle.",
+                    field: "visibility"), false)
+        case "system.settings.open", "system.settings_open":
+            _ = onMain { self.openSettings(nil) }
+            return (["opened": true], nil, true)
+        case "system.config.reload", "system.config_reload":
+            _ = onMain { self.reloadConfig() }
+            return (["reloaded": true], nil, true)
+        case "system.voice", "system.voice_set":
+            _ = onMain {
+                MainActor.assumeIsolated { self.toggleVoice(nil) }
+            }
+            return (["toggled": true], nil, true)
+        default:
+            return (nil, canonicalError(
+                code: "UNKNOWN_OPERATION", category: "validation",
+                message: "Unknown Infinitty operation '\(operation)'.",
+                field: "op",
+                remediation: "Call app.capabilities and use one of its operation names."), false)
+        }
+    }
+
+    private func canonicalOpenPane(
+        _ arguments: [String: Any]
+    ) -> CanonicalActionExecution {
+        let kind = (arguments["kind"] as? String ?? "terminal").lowercased()
+        let anchor = (arguments["relativeTo"] as? String)
+            ?? (arguments["paneId"] as? String)
+        let direction = (arguments["direction"] as? String ?? "right").lowercased()
+        if kind == "terminal" {
+            if let anchor {
+                return canonicalLegacyExecution(
+                    handleAppRequest("split \(anchor) \(direction)"), changed: true)
+            }
+            let cwd = arguments["cwd"] as? String ?? ""
+            return canonicalLegacyExecution(
+                handleAppRequest(cwd.isEmpty ? "new-tab" : "new-tab \(cwd)"),
+                changed: true)
+        }
+        if kind == "chat" {
+            var payload = arguments
+            payload["v"] = 1
+            payload["op"] = "create"
+            payload.removeValue(forKey: "kind")
+            payload.removeValue(forKey: "relativeTo")
+            payload.removeValue(forKey: "paneId")
+            payload.removeValue(forKey: "direction")
+            guard let encoded = BrowserControlCodec.encode(payload) else {
+                return (nil, canonicalError(
+                    code: "INVALID_CHAT", category: "validation",
+                    message: "Chat arguments could not be encoded."), false)
+            }
+            return canonicalLegacyExecution(
+                handleAppRequest("chat \(encoded)"), changed: true)
+        }
+        if kind == "browser" {
+            var payload: [String: Any] = ["v": 1, "op": "open"]
+            if let url = arguments["url"] { payload["url"] = url }
+            if let newPane = arguments["new"] { payload["newPane"] = newPane }
+            guard let encoded = BrowserControlCodec.encode(payload) else {
+                return (nil, canonicalError(
+                    code: "INVALID_BROWSER", category: "validation",
+                    message: "Browser arguments could not be encoded."), false)
+            }
+            return canonicalLegacyExecution(
+                handleAppRequest("browser \(encoded)"), changed: true)
+        }
+        guard ["files", "changes"].contains(kind) else {
+            return (nil, canonicalError(
+                code: "INVALID_PANE_KIND", category: "validation",
+                message: "kind must be terminal, chat, files, changes, or browser.",
+                field: "kind"), false)
+        }
+        let result = onMain { () -> [String: Any]? in
+            guard let window = anchor.flatMap({ self.controlPane(withHandle: $0)?.window })
+                    ?? self.standardKeyWindow()
+                    ?? NSApp.windows.first(where: { $0.tabbingIdentifier == "infinitty" })
+            else { return nil }
+            let source = anchor.flatMap(self.controlPane(withHandle:))
+            guard let record = self.openUtilityPanel(
+                .files, in: window, relativeTo: source,
+                vertical: direction == "left" || direction == "right")
+            else { return nil }
+            if kind == "changes" { _ = record.controller?.selectPage(named: "changes") }
+            return ["paneId": record.ledgerID, "kind": kind]
+        }
+        return result != nil
+            ? (result!, nil, true)
+            : (nil, canonicalError(
+                code: "OPEN_FAILED", category: "state",
+                message: "Infinitty could not open the requested pane."), false)
+    }
+
+    private func canonicalLegacyExecution(
+        _ text: String, changed: Bool
+    ) -> CanonicalActionExecution {
+        if text.hasPrefix("error:") {
+            return (nil, canonicalError(
+                code: "COMMAND_FAILED", category: "state",
+                message: String(text.dropFirst("error:".count))
+                    .trimmingCharacters(in: .whitespaces),
+                remediation: "Inspect current state and retry with live identifiers."), false)
+        }
+        if let data = text.data(using: .utf8),
+           let value = try? JSONSerialization.jsonObject(with: data) {
+            if let object = value as? [String: Any], object["ok"] as? Bool == false,
+               let error = object["error"] as? [String: Any] {
+                var normalized = error
+                normalized["category"] = normalized["category"] ?? "state"
+                normalized["retryable"] = normalized["retryable"] ?? false
+                return (nil, normalized, false)
+            }
+            return (value, nil, changed)
+        }
+        return (text, nil, changed)
+    }
+
+    private func canonicalCapabilitySnapshot() -> [String: Any] {
+        [
+            "v": 1,
+            "instanceId": collaborationInstanceID,
+            "domains": InfinittyCommandDomain.allCases.map(\.rawValue),
+            "operations": InfinittyCommandOperationCatalog.all.map(\.name),
+            "limits": ["maximumActions": 32, "maximumReplayEntries": 256],
+        ]
+    }
+
+    private func canonicalWindowSnapshot() -> [[String: Any]] {
+        let standard = NSApp.windows.filter {
+            $0.tabbingIdentifier == "infinitty" && $0 !== quickTerminal.window
+        }
+        var seen = Set<ObjectIdentifier>()
+        return standard.compactMap { window in
+            let group = window.tabGroup
+            let key = group.map(ObjectIdentifier.init) ?? ObjectIdentifier(window)
+            guard seen.insert(key).inserted else { return nil }
+            let tabs = tabWindows(for: window)
+            let selected = selectedTabWindow(for: window)
+            return [
+                "windowId": canonicalWindowID(selected),
+                "title": selected.title,
+                "key": selected === NSApp.keyWindow,
+                "visible": selected.isVisible,
+                "minimized": selected.isMiniaturized,
+                "frame": canonicalFrame(selected.frame),
+                "tabs": tabs.map { canonicalTabDescriptor($0, selected: $0 === selected) },
+            ]
+        }
+    }
+
+    private func canonicalTabSnapshot() -> [[String: Any]] {
+        NSApp.windows.filter { $0.tabbingIdentifier == "infinitty" }
+            .map { canonicalTabDescriptor($0, selected: selectedTabWindow(for: $0) === $0) }
+    }
+
+    private func canonicalTabDescriptor(
+        _ window: NSWindow, selected: Bool
+    ) -> [String: Any] {
+        [
+            "tabId": paneLedgerTabIDs[ObjectIdentifier(window)]
+                ?? canonicalWindowID(window),
+            "windowId": canonicalWindowID(window),
+            "title": tabTitle(for: window),
+            "selected": selected,
+            "pinned": tabPins[ObjectIdentifier(window)] != nil,
+            "paneIds": paneLeafViews(in: window).map { paneLedgerPaneID(for: $0) },
+        ]
+    }
+
+    private func canonicalWindowID(_ window: NSWindow) -> String {
+        if let tabID = paneLedgerTabIDs[ObjectIdentifier(window)] { return "window-\(tabID)" }
+        return "window-\(window.windowNumber)"
+    }
+
+    private func canonicalFrame(_ rect: NSRect) -> [String: Any] {
+        [
+            "x": Int(rect.minX.rounded()), "y": Int(rect.minY.rounded()),
+            "width": Int(rect.width.rounded()), "height": Int(rect.height.rounded()),
+        ]
+    }
+
+    private func canonicalError(
+        code: String, category: String, message: String,
+        field: String? = nil, remediation: String? = nil
+    ) -> [String: Any] {
+        let normalizedCategory: String
+        switch category {
+        case "state", "precondition": normalizedCategory = "conflict"
+        default: normalizedCategory = category
+        }
+        var error: [String: Any] = [
+            "code": code, "category": normalizedCategory, "message": message,
+            "retryable": normalizedCategory == "conflict" || normalizedCategory == "timeout",
+        ]
+        if let field { error["field"] = field }
+        if let remediation { error["remediation"] = remediation }
+        return error
+    }
+
+    private func canonicalTimeoutError() -> [String: Any] {
+        canonicalError(
+            code: "MAIN_ACTOR_TIMEOUT", category: "state",
+            message: "Infinitty did not complete the UI command before its deadline.",
+            remediation: "Retry after the current modal UI operation finishes.")
+    }
+
+    private func canonicalCommandResponse(
+        requestID: String, revision: UInt64, results: [[String: Any]],
+        partial: Bool, error: [String: Any]?
+    ) -> String {
+        var object: [String: Any] = [
+            "v": 1, "ok": error == nil, "requestId": requestID,
+            "replayed": false, "partial": partial,
+            "revision": NSNumber(value: revision), "results": results,
+            "warnings": [] as [Any],
+        ]
+        if let error { object["error"] = error }
+        let data = (try? JSONSerialization.data(
+            withJSONObject: object,
+            options: [.sortedKeys, .withoutEscapingSlashes]))
+            ?? Data(#"{"v":1,"ok":false}"#.utf8)
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func canonicalResponseMarkingReplay(_ response: String) -> String {
+        guard let data = response.data(using: .utf8),
+              var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return response }
+        object["replayed"] = true
+        let encoded = (try? JSONSerialization.data(
+            withJSONObject: object,
+            options: [.sortedKeys, .withoutEscapingSlashes])) ?? data
+        return String(decoding: encoded, as: UTF8.self)
+    }
+
+    private func canonicalFingerprint(_ request: [String: Any]) -> String {
+        var value = request
+        value.removeValue(forKey: "requestId")
+        let data = (try? JSONSerialization.data(
+            withJSONObject: value,
+            options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data()
+        return data.base64EncodedString()
+    }
+
+    private func currentAppCommandRevision() -> UInt64 {
+        appCommandStateLock.lock()
+        defer { appCommandStateLock.unlock() }
+        return appCommandRevision
+    }
+
+    private func advanceAppCommandRevision() -> UInt64 {
+        appCommandStateLock.lock()
+        defer { appCommandStateLock.unlock() }
+        appCommandRevision &+= 1
+        return appCommandRevision
+    }
+
+    private func cacheCanonicalResponse(
+        _ response: String, fingerprint: String, key: String
+    ) {
+        appCommandStateLock.lock()
+        defer { appCommandStateLock.unlock() }
+        appCommandReplays[key] = (fingerprint, response)
+        appCommandReplayOrder.removeAll { $0 == key }
+        appCommandReplayOrder.append(key)
+        while appCommandReplayOrder.count > Self.maximumAppCommandReplays {
+            appCommandReplays.removeValue(forKey: appCommandReplayOrder.removeFirst())
+        }
+    }
+
     private func handleAppRequest(_ request: String) -> String {
         let parts = request.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
         let cmd = parts.first.map(String.init) ?? ""
@@ -7341,6 +7990,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             let data = (try? JSONSerialization.data(withJSONObject: descriptor))
                 ?? Data("{}".utf8)
             return String(decoding: data, as: UTF8.self)
+        case "app":
+            return handleCanonicalAppCommand(arg)
         case "browser":
             return handleBrowserControl(arg)
         case "chat":

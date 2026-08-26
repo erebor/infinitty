@@ -4477,14 +4477,14 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
     - Use native workspace Read, Write, Edit, Glob, Grep, and workspace-scoped
       shell/test tools when useful. This is a capable coding mode, not a
       read-only Q&A mode.
-    - No visible terminal is authorized. Do not call terminal-pane operations
-      such as infinitty_run, infinitty_send, infinitty_screen,
-      infinitty_history, infinitty_last_output, infinitty_exit_code,
-      infinitty_new_tab, infinitty_new_window, infinitty_split,
-      infinitty_focus, or infinitty_close.
-    - Do not open or manufacture a terminal. Answer and report coding results
-      in Chat. A legacy SEARCH: directive is allowed only for transports that
-      lack native file tools.
+    - No visible terminal is authorized merely by opening Chat; none is
+      implicitly attached or selected. Infinitty app-control tools remain
+      available for explicit pane, window, cursor, Chat, Browser, Channel,
+      surface, and terminal requests; address their live targets using the
+      bundled Infinitty skill.
+    - Do not manufacture a visible terminal for ordinary workspace file or test
+      work. Answer and report coding results in Chat. A legacy SEARCH: directive
+      is allowed only for transports that lack native file tools.
     """
 
     private static let visibleTerminalRules = """
@@ -4501,7 +4501,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
     """
 
     private static func systemPrompt(for profile: AgentExecutionProfile) -> String {
-        commonCodingPrompt + "\n\n" + (
+        commonCodingPrompt + "\n\n" + InfinittyAgentSkill.promptBlock + "\n\n" + (
             profile == .visibleTerminal
                 ? visibleTerminalRules
                 : workspaceChatRules)
@@ -4653,9 +4653,9 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
                 workspace cwd: \(runCwd)
                 --- workspace Chat mode ---
                 No visible terminal access is authorized. Use the provider's \
-                native workspace file/edit/test tools. Do not call terminal-pane \
-                MCP operations or claim terminal state. Browser, surface, todo, \
-                and Channel collaboration tools remain available.
+                native workspace file/edit/test tools for ordinary coding work. \
+                Infinitty app-control tools remain available for explicit requests, \
+                but no terminal pane is implicitly attached or selected.
                 """
             }
             let requestItem = requestWithHistory

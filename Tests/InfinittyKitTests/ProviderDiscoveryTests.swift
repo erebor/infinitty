@@ -1,4 +1,5 @@
 import XCTest
+import InfinittyCommandCore
 
 @testable import InfinittyKit
 
@@ -42,8 +43,102 @@ final class ProviderDiscoveryTests: XCTestCase {
         XCTAssertTrue(names.contains("infinitty_cursor"))
         XCTAssertTrue(names.contains("infinitty_chat"))
         XCTAssertTrue(names.contains("infinitty_browser_list"))
+        for grouped in [
+            "infinitty_inspect", "infinitty_layout", "infinitty_terminal",
+            "infinitty_browser", "infinitty_chat", "infinitty_channel",
+            "infinitty_workspace", "infinitty_surface", "infinitty_presence",
+            "infinitty_system", "infinitty_batch",
+        ] {
+            XCTAssertTrue(names.contains(grouped), "missing grouped tool \(grouped)")
+        }
+        let inspect = try XCTUnwrap(tools.first {
+            $0["name"] as? String == "infinitty_inspect"
+        })
+        XCTAssertNotNil(inspect["outputSchema"] as? [String: Any])
+        XCTAssertEqual(
+            (inspect["annotations"] as? [String: Any])?["readOnlyHint"] as? Bool,
+            true)
+        let layout = try XCTUnwrap(tools.first {
+            $0["name"] as? String == "infinitty_layout"
+        })
+        let properties = try XCTUnwrap(
+            (layout["inputSchema"] as? [String: Any])?["properties"] as? [String: Any])
+        let operation = try XCTUnwrap(properties["operation"] as? [String: Any])
+        XCTAssertTrue((operation["enum"] as? [String])?.contains("pane.split") == true)
+        XCTAssertTrue((operation["enum"] as? [String])?.contains("pane.resize") == true)
         XCTAssertFalse(names.contains("infinitty_permission_prompt"),
                        "the internal callback must not appear without a Chat scope")
+    }
+
+    func testGroupedInspectToolRoundTripsStructuredCommandEnvelope() throws {
+        let executable = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent(".build/debug/infinitty-mcp").path
+        guard FileManager.default.isExecutableFile(atPath: executable) else {
+            throw XCTSkip("infinitty-mcp executable is not built")
+        }
+        let socketPath = "/tmp/ic-\(getpid())-\(UUID().uuidString.prefix(8)).sock"
+        let server = AppControlServer(path: socketPath, publishesCurrentLink: false)
+        server.handler = { request in
+            let prefix = "app "
+            guard request.hasPrefix(prefix),
+                  let command = try? InfinittyCommandCodec.decodeRequestBase64URL(
+                    String(request.dropFirst(prefix.count))),
+                  command.domain == .inspect,
+                  command.actions.first?.op == "capabilities.list"
+            else { return "error: invalid canonical request" }
+            let response = InfinittyCommandResponse.success(
+                requestId: command.requestId,
+                revision: 9,
+                results: [
+                    InfinittyCommandActionResult(
+                        id: command.actions[0].id,
+                        status: .succeeded,
+                        data: .object(["instanceId": .string("instance-1")])),
+                ])
+            guard let data = try? InfinittyCommandCodec.encodeResponse(response) else {
+                return "error: could not encode canonical response"
+            }
+            return String(decoding: data, as: UTF8.self)
+        }
+        XCTAssertTrue(server.start())
+        defer { server.stop() }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        var environment = ProcessInfo.processInfo.environment
+        environment["INFINITTY_MCP_PROFILE"] = "workspace-chat"
+        environment["INFINITTY_APP_SOCKET"] = socketPath
+        process.environment = environment
+        let input = Pipe()
+        let output = Pipe()
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = Pipe()
+        try process.run()
+        let call: [String: Any] = [
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": [
+                "name": "infinitty_inspect",
+                "arguments": [
+                    "requestId": "inspect-roundtrip-1",
+                    "operation": "capabilities.list",
+                ],
+            ],
+        ]
+        input.fileHandleForWriting.write(
+            try JSONSerialization.data(withJSONObject: call) + Data([0x0A]))
+        try input.fileHandleForWriting.close()
+        process.waitUntilExit()
+
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(
+                with: output.fileHandleForReading.readDataToEndOfFile()) as? [String: Any])
+        let result = try XCTUnwrap(object["result"] as? [String: Any])
+        let structured = try XCTUnwrap(result["structuredContent"] as? [String: Any])
+        XCTAssertEqual(process.terminationStatus, 0)
+        XCTAssertEqual(result["isError"] as? Bool, false)
+        XCTAssertEqual(structured["requestId"] as? String, "inspect-roundtrip-1")
+        XCTAssertEqual(structured["revision"] as? Int, 9)
     }
 
     func testScopedWorkspaceMCPExposesInternalPermissionCallback() throws {
