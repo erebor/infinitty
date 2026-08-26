@@ -72,6 +72,7 @@ struct VoiceAudioStreams {
 
 protocol VoiceSessionHandle {
   func stop()
+  func finishInput()
   func syncContext(_ context: VoiceContextSnapshot)
   func notify(_ text: String)
 }
@@ -166,7 +167,7 @@ final class VoiceController: NSObject, ObservableObject {
     }
   }
 
-  /// Stop voice session
+  /// Stop voice session immediately.
   func stopSession() {
     sessionHandle?.stop()
     sessionHandle = nil
@@ -176,6 +177,17 @@ final class VoiceController: NSObject, ObservableObject {
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
       self?.updateStatus(.idle)
     }
+  }
+
+  /// Finish a push-to-talk turn: stop recording, submit the buffered audio,
+  /// and let the realtime session close itself after the response completes.
+  func finishInput() {
+    guard let sessionHandle else { return }
+    isListening = false
+    audioLevel = 0
+    updateStatus(.processing)
+    updateActivity("Thinking…")
+    sessionHandle.finishInput()
   }
 
   /// Toggle voice on/off
@@ -275,7 +287,8 @@ final class VoiceController: NSObject, ObservableObject {
       voice: endpoint.voice,
       instructions: buildSystemInstructions(),
       tools: buildToolDefinitions(),
-      turnDetection: UserDefaults.standard.string(forKey: "VoiceTurnDetection") ?? "server_vad")
+      inputDeviceID: VoiceSettingsStore.shared.selectedInputDevice?.id,
+      turnDetection: UserDefaults.standard.string(forKey: "VoiceTurnDetection") ?? "manual")
 
     let session = RealtimeVoiceSession(config: config)
     session.onTranscript = { [weak self] turn in self?.handleTranscript(turn) }
@@ -288,6 +301,15 @@ final class VoiceController: NSObject, ObservableObject {
       self?.updateStatus(.listening)
       self?.updateActivity("Listening…")
       DispatchQueue.main.async { self?.isListening = true }
+    }
+    session.onStopped = { [weak self, weak session] in
+      DispatchQueue.main.async {
+        guard self?.sessionHandle as? RealtimeVoiceSession === session else { return }
+        self?.sessionHandle = nil
+        self?.isListening = false
+        self?.audioLevel = 0
+        self?.updateStatus(.idle)
+      }
     }
     session.onError = { [weak self] message in
       print("[Voice] \(message)")

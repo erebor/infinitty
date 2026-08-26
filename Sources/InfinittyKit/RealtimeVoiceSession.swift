@@ -1,4 +1,5 @@
 import AVFoundation
+import AudioToolbox
 import Foundation
 
 /// A live speech-to-speech session over the OpenAI Realtime wire protocol.
@@ -26,6 +27,7 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
     var voice: String
     var instructions: String
     var tools: [[String: Any]]
+    var inputDeviceID: AudioDeviceID?
     /// "server_vad" (endpoint on silence) or "semantic_vad" (model decides).
     var turnDetection: String = "server_vad"
   }
@@ -41,6 +43,7 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
   var onAudioLevel: ((Float) -> Void)?
   var onError: ((String) -> Void)?
   var onConnected: (() -> Void)?
+  var onStopped: (() -> Void)?
   /// Runs a tool and returns the string handed back to the model.
   var toolDispatch: ((String, [String: Any]) async -> String)?
 
@@ -51,6 +54,9 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
   private var socket: URLSessionWebSocketTask?
   private var urlSession: URLSession?
   private var isStopped = false
+  private var didNotifyStopped = false
+  private var isFinishingInput = false
+  private var shouldStopAfterResponse = false
   private var handledCallIds = Set<String>()
 
   // Audio
@@ -60,6 +66,10 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
   private var captureFormat: AVAudioFormat?
   private var playbackFormat: AVAudioFormat?
   private var micTapInstalled = false
+  private var micAppendCount = 0
+  private var micByteCount = 0
+  private var playbackDeltaCount = 0
+  private var playbackByteCount = 0
 
   // Partial assistant transcript, accumulated across deltas.
   private var assistantTranscript = ""
@@ -100,6 +110,21 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
       urlSession = nil
     }
     stopAudio()
+    onStopped?()
+  }
+
+  /// Push-to-talk release: stop capturing, commit the buffered audio, and ask
+  /// the server to respond before closing the websocket.
+  func finishInput() {
+    stopRecordingInput()
+    queue.async { [self] in
+      guard !isStopped, !isFinishingInput else { return }
+      isFinishingInput = true
+      shouldStopAfterResponse = true
+      print("[Voice] push-to-talk release commit micAppends=\(micAppendCount) micBytes=\(micByteCount)")
+      sendJSONLocked(["type": "input_audio_buffer.commit"])
+      sendJSONLocked(["type": "response.create"])
+    }
   }
 
   // MARK: - VoiceSessionHandle
@@ -137,12 +162,14 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
   // MARK: - Session configuration
 
   private func sendSessionUpdate() {
+    let manualTurnDetection = config.turnDetection == "manual" || config.turnDetection == "none"
+    let inputAudio: [String: Any] = [
+      "format": ["type": "audio/pcm", "rate": Int(Self.sampleRate)],
+      "turn_detection": manualTurnDetection ? NSNull() : ["type": config.turnDetection],
+      "transcription": ["model": "whisper-1"],
+    ]
     var audio: [String: Any] = [
-      "input": [
-        "format": ["type": "audio/pcm", "rate": Int(Self.sampleRate)],
-        "turn_detection": ["type": config.turnDetection],
-        "transcription": ["model": "whisper-1"],
-      ],
+      "input": inputAudio,
       "output": [
         "format": ["type": "audio/pcm", "rate": Int(Self.sampleRate)],
         "voice": config.voice,
@@ -164,7 +191,11 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
       // turn_detection at the top level, and documents no transcription model.
       session.removeValue(forKey: "type")
       session["voice"] = config.voice
-      session["turn_detection"] = ["type": config.turnDetection]
+      if manualTurnDetection {
+        session.removeValue(forKey: "turn_detection")
+      } else {
+        session["turn_detection"] = ["type": config.turnDetection]
+      }
       audio["input"] = [
         "format": ["type": "audio/pcm", "rate": Int(Self.sampleRate)]
       ]
@@ -174,18 +205,50 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
     sendJSON(["type": "session.update", "session": session])
   }
 
+  // MARK: - Diagnostics
+
+  private func logOutgoing(_ payload: [String: Any]) {
+    guard let type = payload["type"] as? String else { return }
+    if type == "input_audio_buffer.append" { return }
+    print("[Voice] -> \(type)")
+  }
+
+  private func logIncoming(type: String, text: String) {
+    switch type {
+    case "response.output_audio.delta", "response.audio.delta",
+         "response.output_audio_transcript.delta", "response.audio_transcript.delta":
+      return
+    case "session.created", "session.updated":
+      return
+    case "error", "conversation.item.input_audio_transcription.failed", "response.done":
+      print("[Voice] <- \(type) \(snippet(text))")
+    default:
+      print("[Voice] <- \(type)")
+    }
+  }
+
+  private func snippet(_ text: String, limit: Int = 700) -> String {
+    if text.count <= limit { return text }
+    return String(text.prefix(limit)) + "..."
+  }
+
   // MARK: - Socket I/O
 
   private func sendJSON(_ payload: [String: Any]) {
     queue.async { [self] in
-      guard let socket, !isStopped else { return }
-      guard let data = try? JSONSerialization.data(withJSONObject: payload),
-        let text = String(data: data, encoding: .utf8)
-      else { return }
-      socket.send(.string(text)) { [weak self] error in
-        if let error {
-          self?.onError?("send failed: \(error.localizedDescription)")
-        }
+      sendJSONLocked(payload)
+    }
+  }
+
+  private func sendJSONLocked(_ payload: [String: Any]) {
+    guard let socket, !isStopped else { return }
+    guard let data = try? JSONSerialization.data(withJSONObject: payload),
+      let text = String(data: data, encoding: .utf8)
+    else { return }
+    logOutgoing(payload)
+    socket.send(.string(text)) { [weak self] error in
+      if let error {
+        self?.onError?("send failed: \(error.localizedDescription)")
       }
     }
   }
@@ -232,6 +295,8 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
       let type = event["type"] as? String
     else { return }
 
+    logIncoming(type: type, text: text)
+
     switch type {
     case "session.created":
       print("[Voice] session.created (\(config.provider.rawValue))")
@@ -248,31 +313,52 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
 
     // The user started talking: cut off whatever the model is saying.
     case "input_audio_buffer.speech_started":
+      print("[Voice] VAD speech_started item=\(event["item_id"] as? String ?? "unknown")")
       flushPlayback()
       onActivity?("Listening…")
 
     case "input_audio_buffer.speech_stopped":
+      print("[Voice] VAD speech_stopped item=\(event["item_id"] as? String ?? "unknown")")
       onActivity?("Thinking…")
 
     // Assistant audio. GA calls it response.output_audio.delta; the beta
     // protocol (and some xAI builds) use response.audio.delta.
     case "response.output_audio.delta", "response.audio.delta":
       if let b64 = event["delta"] as? String, let pcm = Data(base64Encoded: b64) {
+        playbackDeltaCount += 1
+        playbackByteCount += pcm.count
+        if playbackDeltaCount == 1 || playbackDeltaCount % 20 == 0 {
+          print("[Voice] playback delta count=\(playbackDeltaCount) bytes=\(playbackByteCount)")
+        }
         schedulePlayback(pcm16: pcm)
+      } else {
+        print("[Voice] audio delta could not decode")
       }
 
     case "response.output_audio_transcript.delta", "response.audio_transcript.delta":
-      if let delta = event["delta"] as? String { assistantTranscript += delta }
+      if let delta = event["delta"] as? String {
+        assistantTranscript += delta
+        if assistantTranscript.count == delta.count || assistantTranscript.count % 80 < delta.count {
+          print("[Voice] assistant transcript partial=\(snippet(assistantTranscript, limit: 160))")
+        }
+      }
 
     case "response.output_audio_transcript.done", "response.audio_transcript.done":
       let final = (event["transcript"] as? String) ?? assistantTranscript
       assistantTranscript = ""
+      print("[Voice] assistant transcript done empty=\(final.isEmpty) text=\(snippet(final, limit: 240))")
       if !final.isEmpty { emitTranscript(role: "assistant", text: final) }
 
     case "conversation.item.input_audio_transcription.completed":
       if let transcript = event["transcript"] as? String, !transcript.isEmpty {
+        print("[Voice] user transcript=\(snippet(transcript, limit: 240))")
         emitTranscript(role: "user", text: transcript)
+      } else {
+        print("[Voice] user transcript completed empty")
       }
+
+    case "conversation.item.input_audio_transcription.failed":
+      print("[Voice] user transcription failed \(snippet(text))")
 
     case "response.function_call_arguments.done":
       let callId = event["call_id"] as? String ?? ""
@@ -280,18 +366,30 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
       let argsJSON = event["arguments"] as? String ?? "{}"
       runTool(callId: callId, name: name, argumentsJSON: argsJSON)
 
+    case "response.created":
+      playbackDeltaCount = 0
+      playbackByteCount = 0
+      onActivity?("Speaking…")
+
     case "response.done":
+      print("[Voice] response.done audioDeltas=\(playbackDeltaCount) audioBytes=\(playbackByteCount) transcriptChars=\(assistantTranscript.count)")
       onActivity?(nil)
+      var startedTool = false
       // Some builds only report the call in the finished response.
       if let response = event["response"] as? [String: Any],
         let output = response["output"] as? [[String: Any]]
       {
         for item in output where item["type"] as? String == "function_call" {
+          startedTool = true
           let callId = item["call_id"] as? String ?? ""
           let name = item["name"] as? String ?? ""
           let argsJSON = item["arguments"] as? String ?? "{}"
           runTool(callId: callId, name: name, argumentsJSON: argsJSON)
         }
+      }
+      if shouldStopAfterResponse, !startedTool {
+        print("[Voice] push-to-talk response complete; closing session")
+        stop()
       }
 
     default:
@@ -300,6 +398,7 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
   }
 
   private func emitTranscript(role: String, text: String) {
+    print("[Voice] emit transcript role=\(role) chars=\(text.count) text=\(snippet(text, limit: 240))")
     onTranscript?(
       VoiceTranscriptTurn(
         id: UUID().uuidString, role: role, text: text, timestamp: Date()))
@@ -353,9 +452,7 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
 
   private func startAudio() throws {
     guard
-      let capture = AVAudioFormat(
-        commonFormat: .pcmFormatInt16, sampleRate: Self.sampleRate, channels: 1,
-        interleaved: true),
+      let capture = AVAudioFormat(standardFormatWithSampleRate: Self.sampleRate, channels: 1),
       let playback = AVAudioFormat(standardFormatWithSampleRate: Self.sampleRate, channels: 1)
     else {
       throw NSError(
@@ -372,7 +469,15 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
     // Capture path: tap the input in its own format (asking for another
     // crashes on macOS), then convert to what the model expects.
     let input = engine.inputNode
+    if let inputDeviceID = config.inputDeviceID {
+      try input.auAudioUnit.setDeviceID(inputDeviceID)
+      print("[Voice] selected audio input deviceID=\(inputDeviceID)")
+    } else if let defaultDevice = AudioInputDeviceCatalog.defaultInputDevice() {
+      print("[Voice] using default audio input \(defaultDevice.name) deviceID=\(defaultDevice.id)")
+    }
     let inputFormat = input.outputFormat(forBus: 0)
+    print("[Voice] audio input format sampleRate=\(inputFormat.sampleRate) channels=\(inputFormat.channelCount) commonFormat=\(inputFormat.commonFormat.rawValue) interleaved=\(inputFormat.isInterleaved)")
+    print("[Voice] audio capture target sampleRate=\(capture.sampleRate) channels=\(capture.channelCount) commonFormat=\(capture.commonFormat.rawValue) interleaved=\(capture.isInterleaved)")
     guard inputFormat.sampleRate > 0 else {
       throw NSError(
         domain: "RealtimeVoiceSession", code: 11,
@@ -388,20 +493,35 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
     engine.prepare()
     try engine.start()
     player.play()
+    print("[Voice] audio engine started inputTap=\(micTapInstalled)")
   }
 
   private func stopAudio() {
-    if micTapInstalled {
-      engine.inputNode.removeTap(onBus: 0)
-      micTapInstalled = false
-    }
+    stopRecordingInput()
     player.stop()
     engine.stop()
   }
 
+  private func stopRecordingInput() {
+    guard micTapInstalled else { return }
+    engine.inputNode.removeTap(onBus: 0)
+    micTapInstalled = false
+    print("[Voice] mic input stopped; playback engineRunning=\(engine.isRunning)")
+  }
+
   private func handleMicBuffer(_ buffer: AVAudioPCMBuffer) {
     reportLevel(buffer)
-    guard let pcm = convertToPCM16(buffer), !pcm.isEmpty else { return }
+    guard let pcm = convertToPCM16(buffer), !pcm.isEmpty else {
+      if micAppendCount == 0 {
+        print("[Voice] mic buffer produced no PCM frames=\(buffer.frameLength) format=\(buffer.format)")
+      }
+      return
+    }
+    micAppendCount += 1
+    micByteCount += pcm.count
+    if micAppendCount == 1 || micAppendCount % 25 == 0 {
+      print("[Voice] mic append count=\(micAppendCount) bytes=\(micByteCount) lastFrames=\(buffer.frameLength)")
+    }
     sendJSON([
       "type": "input_audio_buffer.append",
       "audio": pcm.base64EncodedString(),
@@ -431,8 +551,17 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
       onError?("audio convert failed: \(conversionError.localizedDescription)")
       return nil
     }
-    guard out.frameLength > 0, let channel = out.int16ChannelData else { return nil }
-    return Data(bytes: channel[0], count: Int(out.frameLength) * MemoryLayout<Int16>.size)
+    guard out.frameLength > 0, let channel = out.floatChannelData?[0] else { return nil }
+
+    var pcm = Data(count: Int(out.frameLength) * MemoryLayout<Int16>.size)
+    pcm.withUnsafeMutableBytes { rawBuffer in
+      let samples = rawBuffer.bindMemory(to: Int16.self)
+      for frame in 0..<Int(out.frameLength) {
+        let clamped = max(-1, min(1, channel[frame]))
+        samples[frame] = Int16(clamped * Float(Int16.max)).littleEndian
+      }
+    }
+    return pcm
   }
 
   private func reportLevel(_ buffer: AVAudioPCMBuffer) {
@@ -462,6 +591,16 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
       guard let destination = buffer.floatChannelData?[0] else { return }
       for i in 0..<frames {
         destination[i] = Float(source[i]) / 32768.0
+      }
+    }
+
+    if !engine.isRunning {
+      do {
+        try engine.start()
+        print("[Voice] audio engine restarted for playback")
+      } catch {
+        onError?("audio playback start failed: \(error.localizedDescription)")
+        return
       }
     }
 

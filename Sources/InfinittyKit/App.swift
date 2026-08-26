@@ -1223,7 +1223,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private func focusPane(for session: TerminalSession) {
         restorePaneZoom(revealing: session.view)
         guard let win = session.view.window else { return }
-        win.tabGroup?.selectedWindow = win
+        selectTabWindow(win, from: win)
         win.makeFirstResponder(session.view)
         win.makeKeyAndOrderFront(nil)
     }
@@ -1478,6 +1478,30 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         scheduleTrafficLightCentering(in: window)
     }
 
+    private var canUseNativeWindowTabs: Bool {
+        Bundle.main.bundleIdentifier?.isEmpty == false
+    }
+
+    private func tabWindows(for window: NSWindow) -> [NSWindow] {
+        guard canUseNativeWindowTabs else { return [window] }
+        return window.tabbedWindows ?? [window]
+    }
+
+    private func selectedTabWindow(for window: NSWindow) -> NSWindow {
+        guard canUseNativeWindowTabs else { return window }
+        return window.tabGroup?.selectedWindow ?? window
+    }
+
+    private func selectTabWindow(_ target: NSWindow, from window: NSWindow) {
+        guard canUseNativeWindowTabs else { return }
+        window.tabGroup?.selectedWindow = target
+    }
+
+    private func tabGroupID(for window: NSWindow) -> ObjectIdentifier? {
+        guard canUseNativeWindowTabs else { return nil }
+        return window.tabGroup.map(ObjectIdentifier.init)
+    }
+
     /// Native tab windows remain alive when another tab is selected. Keep the
     /// selected tab's renderer active and park every hidden tab's display link;
     /// otherwise background PTY output still drives full snapshots and Metal
@@ -1485,8 +1509,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private func updateRendererVisibility(in window: NSWindow) {
         guard window.tabbingIdentifier == "infinitty",
               window !== quickTerminal.window else { return }
-        let tabs = window.tabbedWindows ?? [window]
-        let selected = window.tabGroup?.selectedWindow ?? window
+        let tabs = tabWindows(for: window)
+        let selected = selectedTabWindow(for: window)
         for tab in tabs {
             let enabled = tab === selected && !tab.isMiniaturized
             for session in sessions(in: tab, rootedAt: nil) {
@@ -1596,7 +1620,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     /// responder chain and can route straight back to this delegate selector,
     /// causing unbounded recursion.
     private func selectNativeTab(offset: Int, from current: NSWindow, sender: Any?) {
-        let tabs = current.tabbedWindows ?? [current]
+        let tabs = tabWindows(for: current)
         guard let currentIndex = tabs.firstIndex(where: { $0 === current }),
               let targetIndex = TabNavigation.cycledIndex(
                 from: currentIndex,
@@ -1605,7 +1629,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
               targetIndex != currentIndex
         else { return }
         let target = tabs[targetIndex]
-        current.tabGroup?.selectedWindow = target
+        selectTabWindow(target, from: current)
         target.makeKeyAndOrderFront(sender)
         refreshShortcutHints()
     }
@@ -1620,10 +1644,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         guard
               let current = NSApp.keyWindow,
               current.tabbingIdentifier == "infinitty" else { return }
-        let tabs = current.tabbedWindows ?? [current]
+        let tabs = tabWindows(for: current)
         guard let index = TabNavigation.index(for: item.tag, tabCount: tabs.count) else { return }
         let target = tabs[index]
-        current.tabGroup?.selectedWindow = target
+        selectTabWindow(target, from: current)
         target.makeKeyAndOrderFront(sender)
         refreshShortcutHints()
     }
@@ -1683,8 +1707,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             base = focused.title
         }
         let hintedBase: String
+        let tabs = tabWindows(for: win)
         if showTabShortcutHints,
-           let tabs = win.tabbedWindows,
            let index = tabs.firstIndex(where: { $0 === win }),
            let number = TabNavigation.shortcutNumber(
                 forTabIndex: index, tabCount: tabs.count) {
@@ -1696,7 +1720,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         win.subtitle = foregroundProcessInfo(for: win)?.displayName ?? ""
         // Keep the custom tab strip's labels/selection in sync.
         if let chrome = terminalChromes[ObjectIdentifier(win)], !chrome.strip.isRenaming {
-            let tabs = win.tabbedWindows ?? [win]
+            let tabs = tabWindows(for: win)
             if let index = tabs.firstIndex(where: { $0 === win }) {
                 let presentation = tabPresentation(for: tabs)
                 chrome.showsStrip = true
@@ -2279,7 +2303,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         cwd: String?, launchCommand: String? = nil
     ) -> TerminalSession {
         let key = NSApp.keyWindow.flatMap { $0.tabbingIdentifier == "infinitty" ? $0 : nil }
-        guard let host = key ?? NSApp.windows.first(where: { $0.tabbingIdentifier == "infinitty" })
+        guard canUseNativeWindowTabs,
+              let host = key ?? NSApp.windows.first(where: { $0.tabbingIdentifier == "infinitty" })
         else {
             return openWindow(cwd: cwd, launchCommand: launchCommand)
         }
@@ -2306,7 +2331,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             _ = quickTerminal.newTab()
             return
         }
-        guard let key = NSApp.keyWindow, key.tabbingIdentifier == "infinitty" else {
+        guard canUseNativeWindowTabs,
+              let key = NSApp.keyWindow,
+              key.tabbingIdentifier == "infinitty" else {
             newWindow(sender)
             return
         }
@@ -4978,12 +5005,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         // borderless panel. Querying AppKit titlebar accessories on that panel
         // raises an NSInternalInconsistencyException.
         guard win !== quickTerminal.window else { return }
-        let tabs = win.tabbedWindows ?? [win]
+        let tabs = tabWindows(for: win)
         let titles = tabs.map { self.tabTitle(for: $0) }
         let presentation = tabPresentation(for: tabs)
-        let selectedWindow = win.tabGroup?.selectedWindow ?? win
+        let selectedWindow = selectedTabWindow(for: win)
         let selectedIndex = tabs.firstIndex(where: { $0 === selectedWindow }) ?? 0
-        let groupID = win.tabGroup.map(ObjectIdentifier.init)
+        let groupID = tabGroupID(for: win)
         let previousIndex = groupID.flatMap { lastSelectedTabIndex[$0] }
         if let groupID { lastSelectedTabIndex[groupID] = selectedIndex }
         for (index, tabWin) in tabs.enumerated() {
@@ -5325,25 +5352,28 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     /// Wire a chrome's strip callbacks to native tab-group operations.
     private func wireStrip(_ chrome: TerminalChromeView, for win: NSWindow) {
         chrome.strip.onSelect = { [weak self, weak win] index in
-            guard let self, let win, let tabs = win.tabbedWindows,
-                  tabs.indices.contains(index) else { return }
+            guard let self, let win else { return }
+            let tabs = self.tabWindows(for: win)
+            guard tabs.indices.contains(index) else { return }
             let target = tabs[index]
-            win.tabGroup?.selectedWindow = target
+            self.selectTabWindow(target, from: win)
             target.makeKeyAndOrderFront(nil)
             self.updateRendererVisibility(in: win)
             self.refocusTerminal(in: target)
         }
         chrome.strip.onRename = { [weak self, weak win] index in
-            guard let self, let win, let tabs = win.tabbedWindows,
-                  tabs.indices.contains(index) else { return }
+            guard let self, let win else { return }
+            let tabs = self.tabWindows(for: win)
+            guard tabs.indices.contains(index) else { return }
             let target = tabs[index]
-            win.tabGroup?.selectedWindow = target
+            self.selectTabWindow(target, from: win)
             target.makeKeyAndOrderFront(nil)
             self.beginStripRename(for: target)
         }
-        chrome.strip.onClose = { [weak win] index in
-            guard let win, let tabs = win.tabbedWindows,
-                  tabs.indices.contains(index) else { return }
+        chrome.strip.onClose = { [weak self, weak win] index in
+            guard let self, let win else { return }
+            let tabs = self.tabWindows(for: win)
+            guard tabs.indices.contains(index) else { return }
             tabs[index].performClose(nil)
         }
         chrome.strip.onNewTab = { [weak self] in self?.newTab(nil) }
@@ -5360,8 +5390,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             self.refocusTerminal(in: win)
         }
         chrome.strip.onReorder = { [weak self, weak win] from, to in
-            guard let self, let win, let tabs = win.tabbedWindows,
-                  tabs.indices.contains(from), tabs.indices.contains(to),
+            guard let self, let win, self.canUseNativeWindowTabs else { return }
+            let tabs = self.tabWindows(for: win)
+            guard tabs.indices.contains(from), tabs.indices.contains(to),
                   from != to else { return }
             let moving = tabs[from]
             let anchor = tabs[to]
@@ -5369,12 +5400,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             // before/after the anchor depending on drag direction.
             moving.tabGroup?.removeWindow(moving)
             anchor.addTabbedWindow(moving, ordered: from < to ? .above : .below)
-            win.tabGroup?.selectedWindow = moving
+            self.selectTabWindow(moving, from: win)
             self.refreshTabStrips(in: win)
         }
         chrome.strip.onTearOut = { [weak self, weak win] index in
-            guard let self, let win, let tabs = win.tabbedWindows,
-                  tabs.count > 1, tabs.indices.contains(index) else { return }
+            guard let self, let win, self.canUseNativeWindowTabs else { return }
+            let tabs = self.tabWindows(for: win)
+            guard tabs.count > 1, tabs.indices.contains(index) else { return }
             let torn = tabs[index]
             torn.tabGroup?.removeWindow(torn)
             torn.makeKeyAndOrderFront(nil)
@@ -5387,8 +5419,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             self.refocusTerminal(in: torn)
         }
         chrome.strip.onContextMenu = { [weak self, weak win] index, button in
-            guard let self, let win, let tabs = win.tabbedWindows,
-                  tabs.indices.contains(index) else { return }
+            guard let self, let win else { return }
+            let tabs = self.tabWindows(for: win)
+            guard tabs.indices.contains(index) else { return }
             self.showTabPinMenu(for: tabs[index], anchor: button)
         }
     }
@@ -5481,8 +5514,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     /// Begin an inline rename in the window's own custom strip.
     private func beginStripRename(for win: NSWindow) {
+        let tabs = tabWindows(for: win)
         guard let chrome = terminalChromes[ObjectIdentifier(win)],
-              let tabs = win.tabbedWindows,
               let index = tabs.firstIndex(where: { $0 === win }) else { return }
         chrome.showsStrip = true
         let presentation = tabPresentation(for: tabs)
@@ -7355,7 +7388,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 let key = NSApp.keyWindow.flatMap {
                     $0.tabbingIdentifier == "infinitty" ? $0 : nil
                 }
-                guard let host = key ?? NSApp.windows.first(where: { $0.tabbingIdentifier == "infinitty" }) else {
+                guard self.canUseNativeWindowTabs,
+                      let host = key ?? NSApp.windows.first(where: { $0.tabbingIdentifier == "infinitty" }) else {
                     return nil
                 }
                 let t0 = CFAbsoluteTimeGetCurrent()
@@ -7860,8 +7894,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         // AppKit drops this window from the tab group); without this a closed
         // background tab lingers in every other tab's strip until the next
         // key-window change.
-        let siblings = (win.tabbedWindows ?? []).filter { $0 !== win }
-        if siblings.isEmpty, let groupID = win.tabGroup.map(ObjectIdentifier.init) {
+        let siblings = canUseNativeWindowTabs
+            ? tabWindows(for: win).filter { $0 !== win }
+            : []
+        if siblings.isEmpty, let groupID = tabGroupID(for: win) {
             lastSelectedTabIndex.removeValue(forKey: groupID)
         }
         if let survivor = siblings.first {
@@ -8094,9 +8130,9 @@ final class VoiceHub: ObservableObject {
         }
     }
 
-    /// Push-to-talk released.
+    /// Push-to-talk released: submit the recorded turn instead of killing it.
     func stopFromShortcut() {
-        controller.stopSession()
+        controller.finishInput()
     }
 
     /// Surfaced by the Voice settings panel so a failed start isn't silent.

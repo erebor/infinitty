@@ -17,7 +17,13 @@ struct ShadcnSettingsView: View {
     @State private var xaiModelDraft = VoiceSettingsStore.shared.xaiModel
     @State private var providerDraft = VoiceSettingsStore.shared.provider.rawValue
     @State private var activationDraft = VoiceSettingsStore.shared.activation.rawValue
+    @State private var inputDeviceDraft = VoiceSettingsStore.shared.inputDeviceUID ?? ""
+    @State private var inputDeviceOptions = AudioInputDeviceCatalog.selectOptions(includeDefault: true)
     @State private var cursorDraft = VoiceSettingsStore.shared.cursorEnabled
+    @State private var interfaceFontFamilyOptions: [(value: String, label: String)]
+    @State private var terminalFontFamilyOptions: [(value: String, label: String)]
+    @State private var interfaceFontStyleOptions: [(value: String, label: String)]
+    @State private var terminalFontStyleOptions: [(value: String, label: String)]
     // QA hook: lets a screenshot pass open straight onto a panel.
     @State private var panel: SettingsPanel = SettingsPanel(
         rawValue: ProcessInfo.processInfo.environment["INFINITTY_SETTINGS_PANEL"] ?? ""
@@ -29,6 +35,20 @@ struct ShadcnSettingsView: View {
 
     init(config: AppConfig, onSave: @escaping (AppConfig) -> Void) {
         self._config = State(initialValue: config)
+        self._interfaceFontFamilyOptions = State(initialValue: SystemFontCatalog.options(
+            defaultLabel: "System (default)",
+            configured: config.interfaceFontName,
+            monospacedOnly: false))
+        self._terminalFontFamilyOptions = State(initialValue: SystemFontCatalog.options(
+            defaultLabel: "SF Mono (default)",
+            configured: config.fontName,
+            monospacedOnly: true))
+        self._interfaceFontStyleOptions = State(initialValue: Self.styleOptions(
+            family: config.interfaceFontName,
+            configured: config.interfaceFontStyle))
+        self._terminalFontStyleOptions = State(initialValue: Self.styleOptions(
+            family: config.fontName,
+            configured: config.fontStyle))
         self.onSave = onSave
     }
 
@@ -46,32 +66,9 @@ struct ShadcnSettingsView: View {
         theme.palette(for: UISurfaceTheme.colorScheme(for: config)).mutedForeground
     }
 
-    private var interfaceFontFamilyOptions: [(value: String, label: String)] {
-        SystemFontCatalog.options(
-            defaultLabel: "System (default)",
-            configured: config.interfaceFontName,
-            monospacedOnly: false)
-    }
-
-    private var terminalFontFamilyOptions: [(value: String, label: String)] {
-        SystemFontCatalog.options(
-            defaultLabel: "SF Mono (default)",
-            configured: config.fontName,
-            monospacedOnly: true)
-    }
-
-    /// Faces the chosen interface family actually ships, same derivation as
-    /// the terminal's style list. A fixed weight list would offer weights the
-    /// family does not have and silently render Regular instead.
-    private var interfaceFontStyleOptions: [(value: String, label: String)] {
-        Self.styleOptions(
-            family: config.interfaceFontName, configured: config.interfaceFontStyle)
-    }
-
-    private var terminalFontStyleOptions: [(value: String, label: String)] {
-        Self.styleOptions(family: config.fontName, configured: config.fontStyle)
-    }
-
+    /// Faces the chosen font family actually ships. A fixed weight list would
+    /// offer weights the family does not have and silently render Regular
+    /// instead.
     private static func styleOptions(
         family: String?, configured: String?
     ) -> [(value: String, label: String)] {
@@ -103,9 +100,15 @@ struct ShadcnSettingsView: View {
             set: { value in
                 let family = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 config.fontName = family.isEmpty ? nil : family
+                terminalFontStyleOptions = Self.styleOptions(
+                    family: config.fontName,
+                    configured: config.fontStyle)
                 if let style = config.fontStyle,
                    !terminalFontStyleOptions.contains(where: { $0.value == style }) {
                     config.fontStyle = nil
+                    terminalFontStyleOptions = Self.styleOptions(
+                        family: config.fontName,
+                        configured: config.fontStyle)
                 }
             }
         )
@@ -117,12 +120,18 @@ struct ShadcnSettingsView: View {
             set: { value in
                 let family = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 config.interfaceFontName = family.isEmpty ? nil : family
+                interfaceFontStyleOptions = Self.styleOptions(
+                    family: config.interfaceFontName,
+                    configured: config.interfaceFontStyle)
                 // A weight from the previous family may not exist in the new
                 // one; keeping it would render Regular while the picker still
                 // claimed otherwise.
                 if let style = config.interfaceFontStyle,
                    !interfaceFontStyleOptions.contains(where: { $0.value == style }) {
                     config.interfaceFontStyle = nil
+                    interfaceFontStyleOptions = Self.styleOptions(
+                        family: config.interfaceFontName,
+                        configured: config.interfaceFontStyle)
                 }
             }
         )
@@ -164,7 +173,6 @@ struct ShadcnSettingsView: View {
     }
 
     var body: some View {
-        let _ = Self._printChanges()
         HStack(spacing: 0) {
             sidebar
             ShadcnSeparator(.vertical)
@@ -371,6 +379,18 @@ struct ShadcnSettingsView: View {
                         options: Self.activationOptions
                     )
                 }
+                SettingsRow("Microphone") {
+                    ShadcnSelect(
+                        "Microphone",
+                        selection: Binding(
+                            get: { Optional(inputDeviceDraft) },
+                            set: { inputDeviceDraft = $0 ?? "" }
+                        ),
+                        width: 280,
+                        maxVisibleRows: 8,
+                        options: inputDeviceOptions
+                    )
+                }
             }
 
             SettingsSection("API keys") {
@@ -411,7 +431,21 @@ struct ShadcnSettingsView: View {
             VoiceSettingsStore.shared.activation =
                 VoiceSettingsStore.Activation(rawValue: $1) ?? .controlOption
         }
+        .onChange(of: inputDeviceDraft) {
+            VoiceSettingsStore.shared.inputDeviceUID = $1
+            refreshInputDeviceOptions()
+        }
         .onChange(of: cursorDraft) { VoiceSettingsStore.shared.cursorEnabled = $1 }
+        .onAppear { refreshInputDeviceOptions() }
+    }
+
+    private func refreshInputDeviceOptions() {
+        var options = AudioInputDeviceCatalog.selectOptions(includeDefault: true)
+        if !inputDeviceDraft.isEmpty,
+           !options.contains(where: { $0.value == inputDeviceDraft }) {
+            options.append((inputDeviceDraft, "Unavailable microphone"))
+        }
+        inputDeviceOptions = options
     }
 
     private static let activationOptions: [(String, String)] =

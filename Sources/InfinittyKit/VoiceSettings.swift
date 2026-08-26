@@ -1,5 +1,104 @@
 import AppKit
 import Combine
+import CoreAudio
+
+struct AudioInputDevice: Identifiable, Equatable {
+  let id: AudioDeviceID
+  let uid: String
+  let name: String
+}
+
+enum AudioInputDeviceCatalog {
+  static func devices() -> [AudioInputDevice] {
+    var address = AudioObjectPropertyAddress(
+      mSelector: kAudioHardwarePropertyDevices,
+      mScope: kAudioObjectPropertyScopeGlobal,
+      mElement: kAudioObjectPropertyElementMain)
+    var dataSize: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(
+      AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &dataSize) == noErr else {
+      return []
+    }
+
+    let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+    guard count > 0 else { return [] }
+
+    var ids = Array(repeating: AudioDeviceID(), count: count)
+    let status = ids.withUnsafeMutableBufferPointer { buffer in
+      guard let baseAddress = buffer.baseAddress else { return OSStatus(kAudioHardwareBadObjectError) }
+      return AudioObjectGetPropertyData(
+        AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &dataSize, baseAddress)
+    }
+    guard status == noErr else { return [] }
+
+    return ids.compactMap(device).sorted { first, second in
+      first.name.localizedCaseInsensitiveCompare(second.name) == .orderedAscending
+    }
+  }
+
+  static func defaultInputDevice() -> AudioInputDevice? {
+    var deviceID = AudioDeviceID()
+    var dataSize = UInt32(MemoryLayout<AudioDeviceID>.size)
+    var address = AudioObjectPropertyAddress(
+      mSelector: kAudioHardwarePropertyDefaultInputDevice,
+      mScope: kAudioObjectPropertyScopeGlobal,
+      mElement: kAudioObjectPropertyElementMain)
+    guard AudioObjectGetPropertyData(
+      AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &dataSize, &deviceID) == noErr else {
+      return nil
+    }
+    return device(deviceID)
+  }
+
+  static func device(matchingUID uid: String?) -> AudioInputDevice? {
+    guard let uid, !uid.isEmpty else { return nil }
+    return devices().first { $0.uid == uid }
+  }
+
+  static func selectOptions(includeDefault: Bool) -> [(value: String, label: String)] {
+    var options: [(value: String, label: String)] = []
+    if includeDefault {
+      let defaultName = defaultInputDevice()?.name ?? "System default"
+      options.append(("", "System default (\(defaultName))"))
+    }
+    options.append(contentsOf: devices().map { ($0.uid, $0.name) })
+    return options
+  }
+
+  private static func device(_ id: AudioDeviceID) -> AudioInputDevice? {
+    guard hasInputStreams(id),
+          let uid = stringProperty(kAudioDevicePropertyDeviceUID, for: id),
+          let name = stringProperty(kAudioObjectPropertyName, for: id)
+    else { return nil }
+    return AudioInputDevice(id: id, uid: uid, name: name)
+  }
+
+  private static func hasInputStreams(_ id: AudioDeviceID) -> Bool {
+    var address = AudioObjectPropertyAddress(
+      mSelector: kAudioDevicePropertyStreams,
+      mScope: kAudioDevicePropertyScopeInput,
+      mElement: kAudioObjectPropertyElementMain)
+    var dataSize: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(id, &address, 0, nil, &dataSize) == noErr else {
+      return false
+    }
+    return dataSize > 0
+  }
+
+  private static func stringProperty(_ selector: AudioObjectPropertySelector, for id: AudioDeviceID) -> String? {
+    var value: Unmanaged<CFString>?
+    var dataSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+    var address = AudioObjectPropertyAddress(
+      mSelector: selector,
+      mScope: kAudioObjectPropertyScopeGlobal,
+      mElement: kAudioObjectPropertyElementMain)
+    guard AudioObjectGetPropertyData(id, &address, 0, nil, &dataSize, &value) == noErr,
+          let value
+    else { return nil }
+    let string = value.takeUnretainedValue() as String
+    return string.isEmpty ? nil : string
+  }
+}
 
 /// Everything the voice feature reads, in one place, backed by UserDefaults.
 ///
@@ -18,6 +117,7 @@ final class VoiceSettingsStore: ObservableObject {
     static let openAIModel = "VoiceModelOpenAI"
     static let xaiModel = "VoiceModelXai"
     static let activation = "VoiceActivationShortcut"
+    static let inputDeviceUID = "VoiceInputDeviceUID"
     static let cursorEnabled = FloatingCursorSettingKey.enabled.rawValue
   }
 
@@ -78,6 +178,18 @@ final class VoiceSettingsStore: ObservableObject {
     set { set(newValue.isEmpty ? Self.defaultXaiModel : newValue, forKey: Key.xaiModel) }
   }
 
+  var inputDeviceUID: String? {
+    get {
+      guard let uid = defaults.string(forKey: Key.inputDeviceUID), !uid.isEmpty else { return nil }
+      return uid
+    }
+    set { set(newValue ?? "", forKey: Key.inputDeviceUID) }
+  }
+
+  var selectedInputDevice: AudioInputDevice? {
+    AudioInputDeviceCatalog.device(matchingUID: inputDeviceUID)
+  }
+
   /// The floating cursor companion. Off by default — it's a screen-wide overlay.
   var cursorEnabled: Bool {
     get { defaults.bool(forKey: Key.cursorEnabled) }
@@ -85,7 +197,7 @@ final class VoiceSettingsStore: ObservableObject {
       defaults.set(newValue, forKey: Key.cursorEnabled)
       publishLater()
       if newValue {
-        if let window = NSApp.keyWindow ?? NSApp.windows.first {
+        if let window = NSApp.windows.first(where: { $0.tabbingIdentifier == "infinitty" }) {
           FloatingCursorIntegration.installIn(window)
         }
       } else {

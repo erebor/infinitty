@@ -128,7 +128,9 @@ final class TabRenameField: NSObject, NSPopoverDelegate {
               let contentView = win.contentView
         else { return }
 
-        let tabs = win.tabbedWindows ?? [win]
+        let tabs = Bundle.main.bundleIdentifier?.isEmpty == false
+            ? (win.tabbedWindows ?? [win])
+            : [win]
         let selectedIndex = tabs.firstIndex { $0 === win } ?? 0
         let anchorX = Self.nativeTabAnchorX(
             in: win,
