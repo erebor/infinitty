@@ -96,6 +96,17 @@ final class InfinittyCanonicalOperationTests: XCTestCase {
         XCTAssertEqual(result["changed"] as? Bool, false)
     }
 
+    func testAnnotationValidationRequiresSupportedNormalizedPanePoints() {
+        let result = AppDelegate().validateCanonicalActionForTesting(
+            operation: "presence.annotation_add",
+            arguments: [
+                "paneId": "missing",
+                "shape": "ellipse",
+                "points": [["x": 0.2, "y": 0.2], ["x": 1.2, "y": 0.8]],
+            ])
+        XCTAssertEqual(errorCode(result), "PANE_NOT_FOUND")
+    }
+
     func testCapabilitySnapshotDoesNotAdvertiseUnhandledCatalogOperations() {
         let result = AppDelegate().executeCanonicalActionForTesting(
             operation: "capabilities.list", arguments: [:])

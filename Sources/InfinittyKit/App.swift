@@ -8253,7 +8253,65 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 }
                 return (result, nil, true)
             } ?? (nil, canonicalTimeoutError(), false)
-        case "presence.annotation_add", "presence.annotation_clear":
+        case "presence.annotation_add":
+            return onMain { () -> CanonicalActionExecution in
+                guard let paneID = requiredHandle(["paneId", "pane"]),
+                      let pane = self.controlPane(withHandle: paneID),
+                      let window = pane.window else {
+                    return self.canonicalResourceNotFound(
+                        "pane", id: requiredHandle(["paneId", "pane"]) ?? "")
+                }
+                guard window.isVisible, !window.isMiniaturized,
+                      !pane.isHiddenOrHasHiddenAncestor else {
+                    return (nil, self.canonicalError(
+                        code: "PANE_NOT_VISIBLE", category: "state",
+                        message: "Annotations require a visible pane."), false)
+                }
+                guard let rawPoints = arguments["points"] as? [[String: Any]],
+                      rawPoints.count >= 2 else {
+                    return (nil, self.canonicalError(
+                        code: "INVALID_ANNOTATION_POINTS", category: "validation",
+                        message: "points must contain at least two normalized pane points.",
+                        field: "points"), false)
+                }
+                var screenPoints: [CGPoint] = []
+                for raw in rawPoints {
+                    guard let x = (raw["x"] as? NSNumber)?.doubleValue,
+                          let y = (raw["y"] as? NSNumber)?.doubleValue,
+                          x.isFinite, y.isFinite,
+                          (0...1).contains(x), (0...1).contains(y) else {
+                        return (nil, self.canonicalError(
+                            code: "INVALID_ANNOTATION_POINTS", category: "validation",
+                            message: "Every annotation point needs x and y from 0 through 1.",
+                            field: "points"), false)
+                    }
+                    let local = CGPoint(
+                        x: pane.bounds.minX + pane.bounds.width * x,
+                        y: pane.isFlipped
+                            ? pane.bounds.minY + pane.bounds.height * y
+                            : pane.bounds.maxY - pane.bounds.height * y)
+                    screenPoints.append(window.convertPoint(
+                        toScreen: pane.convert(local, to: nil)))
+                }
+                let shape = arguments["shape"] as? String ?? "rectangle"
+                do {
+                    try MainActor.assumeIsolated {
+                        FloatingCursorIntegration.installIn(window)
+                        try FloatingCursorIntegration.annotate(
+                            appKitScreenPoints: screenPoints, shape: shape,
+                            caption: arguments["label"] as? String)
+                    }
+                    return ([
+                        "paneId": paneID, "shape": shape,
+                        "pointCount": screenPoints.count,
+                    ], nil, true)
+                } catch {
+                    return (nil, self.canonicalError(
+                        code: "ANNOTATION_FAILED", category: "state",
+                        message: error.localizedDescription), false)
+                }
+            } ?? (nil, canonicalTimeoutError(), false)
+        case "presence.annotation_clear":
             return canonicalSemanticExecution(changed: true) {
                 try await VoiceHub.shared.toolHandler
                     .performSemanticPresenceOperation(operation, arguments: arguments)
@@ -8796,7 +8854,26 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                     || arguments["agentId"] as? String != nil else {
                 return missing("agent_id")
             }
-        case "presence.annotation_add", "presence.annotation_clear": break
+        case "presence.annotation_add":
+            if let failure = validTarget("pane", keys: ["paneId", "pane"],
+                resolver: { self.controlPane(withHandle: $0) != nil }) { return failure }
+            guard let shape = arguments["shape"] as? String,
+                  ["circle", "rectangle", "line", "scribble"].contains(shape),
+                  let points = arguments["points"] as? [[String: Any]],
+                  points.count >= 2,
+                  points.allSatisfy({ point in
+                      guard let x = (point["x"] as? NSNumber)?.doubleValue,
+                            let y = (point["y"] as? NSNumber)?.doubleValue else {
+                          return false
+                      }
+                      return x.isFinite && y.isFinite
+                          && (0...1).contains(x) && (0...1).contains(y)
+                  }) else {
+                return (nil, canonicalError(
+                    code: "INVALID_ANNOTATION", category: "validation",
+                    message: "shape and at least two normalized points are required."), false)
+            }
+        case "presence.annotation_clear": break
         case "system.settings_get":
             if let keys = arguments["keys"] as? [String] {
                 let known = Set(canonicalSettingsSnapshot().keys)

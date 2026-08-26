@@ -274,6 +274,65 @@ final class FloatingCursorIntegration: NSObject {
             shape: shape, caption: caption)
     }
 
+    /// Draw exact points expressed in AppKit global screen coordinates. This
+    /// is the canonical pane-annotation seam used by MCP and voice commands.
+    static func annotate(
+        appKitScreenPoints points: [CGPoint], shape: String, caption: String?
+    ) throws {
+        guard let integration = shared, points.count >= 2 else {
+            throw NSError(
+                domain: "FloatingCursorIntegration", code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "The floating cursor is disabled"])
+        }
+        let bounds = points.dropFirst().reduce(
+            CGRect(origin: points[0], size: .zero)
+        ) { $0.union(CGRect(origin: $1, size: .zero)) }
+        guard integration.prepareOverlay(for: CGPoint(
+            x: bounds.midX, y: bounds.midY)) else {
+            throw NSError(
+                domain: "FloatingCursorIntegration", code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Annotation coordinates are outside every display"])
+        }
+        let overlayPoints = points.map(CursorGeometry.overlayPoint(fromScreen:))
+        let overlayBounds = overlayPoints.dropFirst().reduce(
+            CGRect(origin: overlayPoints[0], size: .zero)
+        ) { $0.union(CGRect(origin: $1, size: .zero)) }.insetBy(dx: -8, dy: -8)
+        let color = NSColor(
+            calibratedRed: 0.49, green: 0.23, blue: 0.93, alpha: 1)
+        let annotation: AnnotationShape
+        switch shape.lowercased() {
+        case "circle":
+            annotation = .circle(
+                center: CGPoint(x: overlayBounds.midX, y: overlayBounds.midY),
+                radius: max(overlayBounds.width, overlayBounds.height) / 2,
+                color: color)
+        case "rectangle":
+            annotation = .rectangle(overlayBounds, color: color)
+        case "line":
+            annotation = .line(
+                from: overlayPoints[0], to: overlayPoints[overlayPoints.count - 1],
+                color: color)
+        case "scribble":
+            annotation = .scribble(overlayPoints, color: color)
+        default:
+            throw NSError(
+                domain: "FloatingCursorIntegration", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Unknown annotation shape: \(shape)"])
+        }
+        let cursor = integration.cursor
+        let tour = integration.beginTour()
+        cursor.show()
+        cursor.annotate(with: annotation, autoFade: true)
+        let target = CGPoint(x: overlayBounds.midX, y: overlayBounds.midY)
+        cursor.flyTo(target, duration: 0.52) { arrived in
+            guard arrived else { return }
+            cursor.pointAt(target, with: caption)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+                integration.returnToUserPointer(ifCurrent: tour)
+            }
+        }
+    }
+
     static func annotate(
         overlayRect rect: CGRect, shape: String, caption: String?
     ) throws {

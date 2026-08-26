@@ -420,9 +420,16 @@ public enum InfinittyCommandOperationGuideCatalog {
                 string("note", "Short visible caption."), boolean("sticky", "Remain visible until removed.")]),
             g("presence.cursor_remove", "Remove one agent's blue virtual cursor.", [string("agent_id", "Stable calling-agent identity.")]),
             g("presence.annotation_add", "Draw a visible annotation overlay in Infinitty.", [
-                enumeration("shape", "Annotation shape.", ["line", "arrow", "rect", "ellipse", "freehand"]),
-                array("points", "Normalized annotation points."),
-            ], [pane, string("label", "Visible annotation caption."), string("color", "CSS-style color value.")]),
+                pane,
+                enumeration("shape", "Annotation shape.", ["circle", "rectangle", "line", "scribble"]),
+                array(
+                    "points", "Two or more normalized pane points, from top-left.",
+                    itemSchema: schema(
+                        "object", "Normalized pane point.", properties: [
+                            "x": schema("number", "Horizontal coordinate.", minimum: 0, maximum: 1),
+                            "y": schema("number", "Vertical coordinate.", minimum: 0, maximum: 1),
+                        ], required: ["x", "y"])),
+            ], [string("label", "Visible annotation caption.")]),
             g("presence.annotation_clear", "Clear visible annotations.", [], [pane, string("agent_id", "Limit clearing to one agent.")]),
             g("presence.activity_show", "Show a short caption in the live-activity notch.", [string("text", "Status caption.")]),
 
