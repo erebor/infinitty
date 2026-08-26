@@ -51,8 +51,9 @@ final class CursorMouseTracker: NSObject {
 
     // Scripted voice flights own the avatar until they point and return.
     // Updating from the real mouse here used to cancel every flight on the
-    // next 60 Hz tick. Keep a screen annotation anchored while it is visible.
-    guard cursor.animationState == .idle, cursor.activeAnnotations.isEmpty else { return }
+    // next 60 Hz tick. Annotations have their own screen coordinates and must
+    // not freeze the real-pointer follower for their full fade duration.
+    guard cursor.animationState == .idle else { return }
 
     let screenPoint = NSEvent.mouseLocation
     let screen =

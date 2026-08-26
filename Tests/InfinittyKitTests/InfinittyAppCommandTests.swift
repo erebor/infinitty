@@ -1,9 +1,15 @@
+import AppKit
 import XCTest
 
 import InfinittyCommandCore
 @testable import InfinittyKit
 
 final class InfinittyAppCommandTests: XCTestCase {
+    override func setUp() {
+        super.setUp()
+        _ = NSApplication.shared
+    }
+
     func testCapabilitiesResponseUsesCanonicalStructuredContract() throws {
         let delegate = AppDelegate()
         let response = try send(
@@ -31,17 +37,13 @@ final class InfinittyAppCommandTests: XCTestCase {
     func testDryRunMutationIsReplayableWithoutChangingRevision() throws {
         let delegate = AppDelegate()
         let request = InfinittyCommandRequest(
-            domain: .layout,
+            domain: .system,
             requestId: "dry-run-1",
             idempotencyKey: "dry-run-layout-1",
             execution: InfinittyCommandExecution(dryRun: true),
             actions: [
                 InfinittyCommandAction(
-                    id: "split", op: "pane.split",
-                    arguments: [
-                        "paneId": .string("missing-pane"),
-                        "direction": .string("right"),
-                    ]),
+                    id: "settings", op: "system.settings_open"),
             ])
 
         let first = try send(request, to: delegate)
@@ -60,14 +62,18 @@ final class InfinittyAppCommandTests: XCTestCase {
     func testIdempotencyConflictRejectsDifferentPayload() throws {
         let delegate = AppDelegate()
         let original = InfinittyCommandRequest(
-            domain: .layout,
+            domain: .system,
             requestId: "conflict-1",
             idempotencyKey: "same-layout-key",
             execution: InfinittyCommandExecution(dryRun: true),
-            actions: [InfinittyCommandAction(id: "focus", op: "pane.focus")])
+            actions: [
+                InfinittyCommandAction(id: "settings", op: "system.settings_open"),
+            ])
         var changed = original
         changed.requestId = "conflict-2"
-        changed.actions = [InfinittyCommandAction(id: "close", op: "pane.close")]
+        changed.actions = [
+            InfinittyCommandAction(id: "about", op: "system.about_open"),
+        ]
 
         XCTAssertTrue(try send(original, to: delegate).ok)
         let response = try send(changed, to: delegate)

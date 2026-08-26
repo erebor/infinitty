@@ -20,6 +20,7 @@ struct ShadcnSettingsView: View {
     @State private var inputDeviceDraft = VoiceSettingsStore.shared.inputDeviceUID ?? ""
     @State private var inputDeviceOptions = AudioInputDeviceCatalog.selectOptions(includeDefault: true)
     @State private var cursorDraft = VoiceSettingsStore.shared.cursorEnabled
+    @State private var externalMCPStatus: String
     @State private var interfaceFontFamilyOptions: [(value: String, label: String)]
     @State private var terminalFontFamilyOptions: [(value: String, label: String)]
     @State private var interfaceFontStyleOptions: [(value: String, label: String)]
@@ -49,7 +50,22 @@ struct ShadcnSettingsView: View {
         self._terminalFontStyleOptions = State(initialValue: Self.styleOptions(
             family: config.fontName,
             configured: config.fontStyle))
+        self._externalMCPStatus = State(
+            initialValue: MCPConfiguration.externalInstallationStatus().summary)
         self.onSave = onSave
+    }
+
+    private var externalMCPSelection: Binding<Bool> {
+        Binding(
+            get: { config.mcpAutoRegister },
+            set: { enabled in
+                config.mcpAutoRegister = enabled
+                let result = MCPConfiguration.reconcileExternalInstallation(
+                    enabled: enabled)
+                externalMCPStatus = result.errors.isEmpty
+                    ? result.status.summary
+                    : result.errors.joined(separator: " ")
+            })
     }
 
     /// The theme the *whole settings window* renders in — derived from the
@@ -543,12 +559,17 @@ struct ShadcnSettingsView: View {
             }
             SettingsSection("Terminal agents") {
                 SettingsToggleRow(
-                    "Install Channel context hooks",
-                    isOn: $config.mcpAutoRegister)
+                    "Integrate external agent CLIs",
+                    isOn: externalMCPSelection)
                 Text(
-                    "Registers Infinitty MCP and installs idempotent Claude hooks. "
-                        + "The shared launcher also supports other CLIs.")
+                    "Installs a reversible Infinitty-owned MCP entry for external "
+                        + "Codex and Claude sessions, plus Claude Channel hooks. "
+                        + "Embedded Chat agents configure their tools automatically.")
                     .font(theme.typography.sans(theme.typography.sm))
+                    .foregroundStyle(mutedForeground)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(externalMCPStatus)
+                    .font(theme.typography.sans(theme.typography.xs))
                     .foregroundStyle(mutedForeground)
                     .fixedSize(horizontal: false, vertical: true)
             }

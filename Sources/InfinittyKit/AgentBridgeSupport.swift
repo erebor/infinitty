@@ -27,6 +27,38 @@ enum AgentConversationIdentity {
     }
 }
 
+/// Provider-neutral description of the bundled Infinitty stdio MCP server.
+/// Each bridge serializes this into its provider's wire format, but the command
+/// and security-sensitive environment stay defined in one place.
+struct MCPStdioLaunchDescriptor: Equatable, Sendable {
+    let name: String
+    let command: String
+    let arguments: [String]
+    let environment: [String: String]
+
+    /// ACP v1 requires environment variables as ordered name/value objects.
+    var acpObject: [String: Any] {
+        [
+            "name": name,
+            "command": command,
+            "args": arguments,
+            "env": environment.keys.sorted().map {
+                ["name": $0, "value": environment[$0] ?? ""]
+            },
+        ]
+    }
+
+    /// Claude and Amp use the conventional MCP config object with an env map.
+    var standardServerObject: [String: Any] {
+        var object: [String: Any] = [
+            "command": command,
+            "args": arguments,
+        ]
+        if !environment.isEmpty { object["env"] = environment }
+        return object
+    }
+}
+
 /// Serializes request/response protocols that do not carry a client-generated
 /// correlation id. Waiting callers are resumed in FIFO order.
 actor AgentTurnGate {

@@ -1,4 +1,46 @@
+import Darwin
 import Foundation
+
+public enum ExternalMCPComponentState: String, Equatable, Sendable {
+    case notInstalled
+    case installed
+    case stale
+    case conflict
+    case invalidConfiguration
+    case unavailable
+}
+
+public struct ExternalMCPInstallationStatus: Equatable, Sendable {
+    public let codex: ExternalMCPComponentState
+    public let claude: ExternalMCPComponentState
+    public let claudeHooks: ExternalMCPComponentState
+
+    public var summary: String {
+        let installed = [codex, claude].filter { $0 == .installed }.count
+        let conflicts = [codex, claude, claudeHooks].filter {
+            $0 == .conflict || $0 == .invalidConfiguration
+        }.count
+        if conflicts > 0 {
+            return "External CLI integration needs attention in \(conflicts) configuration"
+                + (conflicts == 1 ? "." : "s.")
+        }
+        if installed == 2 && claudeHooks == .installed {
+            return "Installed for Codex and Claude, including Claude Channel hooks."
+        }
+        if installed > 0 {
+            return "Installed for \(installed) detected external CLI"
+                + (installed == 1 ? "." : "s.")
+        }
+        return "Not installed. Embedded Chat agents configure tools automatically."
+    }
+}
+
+public struct ExternalMCPReconciliationResult: Equatable, Sendable {
+    public let status: ExternalMCPInstallationStatus
+    public let errors: [String]
+
+    public var succeeded: Bool { errors.isEmpty }
+}
 
 /// Writes the bundled `infinitty-mcp` server into Codex's and Claude's MCP
 /// config files, and (when enabled) installs the provider-neutral Claude
@@ -14,6 +56,11 @@ import Foundation
 /// `[mcp_servers.infinitty]` (TOML) and on `mcpServers.infinitty` (JSON).
 public enum MCPConfiguration {
     static let serverName = "infinitty"
+    static let ownershipEnvironmentKey = "INFINITTY_MCP_MANAGED_BY"
+    static let ownershipIdentifier = "com.jasonkneen.infinitty"
+    private static let codexOwnershipComment =
+        "# Managed by Infinitty (com.jasonkneen.infinitty)"
+    private static let mutationLock = NSLock()
     static let claudePermissionPromptToolName =
         "mcp__infinitty__infinitty_permission_prompt"
 
@@ -77,6 +124,62 @@ public enum MCPConfiguration {
         }
     }
 
+    static func embeddedServerDescriptor(
+        binaryPath: String,
+        appSocketPath: String,
+        profile: AgentExecutionProfile,
+        assistantScopeID: String? = nil
+    ) -> MCPStdioLaunchDescriptor {
+        var environment = [
+            "INFINITTY_APP_SOCKET": appSocketPath,
+            "INFINITTY_MCP_PROFILE": profile.rawValue,
+        ]
+        if let assistantScopeID,
+           !assistantScopeID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            environment["INFINITTY_ASSISTANT_SCOPE"] = assistantScopeID
+        }
+        return MCPStdioLaunchDescriptor(
+            name: serverName,
+            command: binaryPath,
+            arguments: [],
+            environment: environment)
+    }
+
+    static func acpMCPServers(
+        binaryPath: String,
+        appSocketPath: String,
+        profile: AgentExecutionProfile,
+        assistantScopeID: String? = nil
+    ) -> [[String: Any]] {
+        [embeddedServerDescriptor(
+            binaryPath: binaryPath,
+            appSocketPath: appSocketPath,
+            profile: profile,
+            assistantScopeID: assistantScopeID).acpObject]
+    }
+
+    static func ampMCPJSON(
+        binaryPath: String,
+        appSocketPath: String,
+        profile: AgentExecutionProfile,
+        assistantScopeID: String? = nil
+    ) -> String? {
+        let descriptor = embeddedServerDescriptor(
+            binaryPath: binaryPath,
+            appSocketPath: appSocketPath,
+            profile: profile,
+            assistantScopeID: assistantScopeID)
+        // Amp's `--mcp-config` accepts the server-name map itself. The
+        // persistent settings-file key is `amp.mcpServers`, but wrapping an
+        // ephemeral flag value in that key is rejected by the CLI parser.
+        let root: [String: Any] = [
+            serverName: descriptor.standardServerObject,
+        ]
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: root, options: [.sortedKeys]) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
     // MARK: - Codex
 
     /// Path to Codex's config.toml, honoring $CODEX_HOME.
@@ -114,13 +217,29 @@ public enum MCPConfiguration {
         if let start = lines.firstIndex(where: {
             $0.trimmingCharacters(in: .whitespaces) == header
         }) {
+            var blockStart = start
+            if start > 0,
+               lines[start - 1].trimmingCharacters(in: .whitespaces)
+                == codexOwnershipComment {
+                blockStart -= 1
+            }
             var end = start + 1
             while end < lines.count {
                 let trimmed = lines[end].trimmingCharacters(in: .whitespaces)
-                if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") { break }
+                if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
+                    if trimmed == "[mcp_servers.\(serverName).env]" {
+                        end += 1
+                        continue
+                    }
+                    break
+                }
                 end += 1
             }
-            lines.replaceSubrange(start..<end, with: block
+            let current = lines[blockStart..<end].joined(separator: "\n")
+            guard codexBlockIsOwned(current, binaryPath: binaryPath) else {
+                return existing
+            }
+            lines.replaceSubrange(blockStart..<end, with: block
                 .trimmingCharacters(in: .newlines)
                 .components(separatedBy: "\n"))
             var result = lines.joined(separator: "\n")
@@ -134,10 +253,84 @@ public enum MCPConfiguration {
     static func codexTOMLBlock(binaryPath: String) -> String {
         let quoted = tomlQuoted(binaryPath)
         return """
+        \(codexOwnershipComment)
         [mcp_servers.\(serverName)]
         command = \(quoted)
+        [mcp_servers.\(serverName).env]
+        \(ownershipEnvironmentKey) = \(tomlQuoted(ownershipIdentifier))
 
         """
+    }
+
+    static func removingOwnedCodexConfigTOML(
+        existing: String,
+        binaryPath: String
+    ) -> (contents: String, removed: Bool) {
+        let header = "[mcp_servers.\(serverName)]"
+        var lines = existing.components(separatedBy: "\n")
+        guard let start = lines.firstIndex(where: {
+            $0.trimmingCharacters(in: .whitespaces) == header
+        }) else { return (existing, false) }
+        var blockStart = start
+        if start > 0,
+           lines[start - 1].trimmingCharacters(in: .whitespaces)
+            == codexOwnershipComment {
+            blockStart -= 1
+        }
+        var end = start + 1
+        while end < lines.count {
+            let trimmed = lines[end].trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
+                if trimmed == "[mcp_servers.\(serverName).env]" {
+                    end += 1
+                    continue
+                }
+                break
+            }
+            end += 1
+        }
+        let block = lines[blockStart..<end].joined(separator: "\n")
+        guard codexBlockIsOwned(block, binaryPath: binaryPath) else {
+            return (existing, false)
+        }
+        lines.removeSubrange(blockStart..<end)
+        while blockStart < lines.count,
+              lines[blockStart].isEmpty,
+              blockStart > 0,
+              lines[blockStart - 1].isEmpty {
+            lines.remove(at: blockStart)
+        }
+        return (lines.joined(separator: "\n"), true)
+    }
+
+    private static func codexBlockIsOwned(
+        _ block: String,
+        binaryPath: String
+    ) -> Bool {
+        if block.contains(codexOwnershipComment)
+            || block.contains("\(ownershipEnvironmentKey) = \(tomlQuoted(ownershipIdentifier))") {
+            return true
+        }
+        return codexCommandPath(in: block).map {
+            canonicalPath($0) == canonicalPath(binaryPath)
+        } ?? false
+    }
+
+    private static func codexCommandPath(in block: String) -> String? {
+        for line in block.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("command"),
+                  let separator = trimmed.firstIndex(of: "=") else { continue }
+            let encoded = trimmed[trimmed.index(after: separator)...]
+                .trimmingCharacters(in: .whitespaces)
+            guard let data = encoded.data(using: .utf8),
+                  let value = try? JSONSerialization.jsonObject(
+                    with: data, options: [.fragmentsAllowed]) as? String else {
+                return nil
+            }
+            return value
+        }
+        return nil
     }
 
     static func codexConfigOverride(binaryPath: String) -> String {
@@ -182,21 +375,31 @@ public enum MCPConfiguration {
         } catch {
             return false
         }
-        let existing: String
-        if fileManager.fileExists(atPath: url.path) {
-            guard let contents = try? String(contentsOf: url, encoding: .utf8) else {
+        return withConfigurationLock(url: url) {
+            let existing: String
+            if fileManager.fileExists(atPath: url.path) {
+                guard let contents = try? String(contentsOf: url, encoding: .utf8) else {
+                    return false
+                }
+                existing = contents
+            } else {
+                existing = ""
+            }
+            let merged = mergedCodexConfigTOML(
+                existing: existing, binaryPath: binary)
+            guard merged != existing
+                    || codexBlockIsOwned(existing, binaryPath: binary) else {
                 return false
             }
-            existing = contents
-        } else {
-            existing = ""
-        }
-        let merged = mergedCodexConfigTOML(existing: existing, binaryPath: binary)
-        do {
-            try merged.write(to: url, atomically: true, encoding: .utf8)
-            return true
-        } catch {
-            return false
+            do {
+                if merged != existing {
+                    try merged.write(to: url, atomically: true, encoding: .utf8)
+                    _ = chmod(url.path, 0o600)
+                }
+                return true
+            } catch {
+                return false
+            }
         }
     }
 
@@ -230,21 +433,15 @@ public enum MCPConfiguration {
         profile: AgentExecutionProfile? = nil,
         assistantScopeID: String? = nil
     ) -> Data? {
-        var server: [String: Any] = ["command": binaryPath]
-        var environment: [String: String] = [:]
-        if let appSocketPath {
-            // Pin the spawned infinitty-mcp to THIS instance's control socket
-            // instead of the shared (possibly stale) current.sock symlink.
-            environment["INFINITTY_APP_SOCKET"] = appSocketPath
-        }
-        if let profile {
-            environment["INFINITTY_MCP_PROFILE"] = profile.rawValue
-        }
-        if let assistantScopeID, !assistantScopeID.isEmpty {
-            environment["INFINITTY_ASSISTANT_SCOPE"] = assistantScopeID
-        }
-        if !environment.isEmpty {
-            server["env"] = environment
+        let server: [String: Any]
+        if let appSocketPath, let profile {
+            server = embeddedServerDescriptor(
+                binaryPath: binaryPath,
+                appSocketPath: appSocketPath,
+                profile: profile,
+                assistantScopeID: assistantScopeID).standardServerObject
+        } else {
+            server = ["command": binaryPath]
         }
         let obj: [String: Any] = ["mcpServers": [serverName: server]]
         return try? JSONSerialization.data(
@@ -270,20 +467,25 @@ public enum MCPConfiguration {
             return false
         }
 
-        let existing: Data?
-        if fileManager.fileExists(atPath: url.path) {
-            guard let contents = try? Data(contentsOf: url) else { return false }
-            existing = contents
-        } else {
-            existing = nil
-        }
-        guard let data = mergedClaudeMCPJSON(
-            existing: existing, binaryPath: binary) else { return false }
-        do {
-            try data.write(to: url, options: .atomic)
-            return true
-        } catch {
-            return false
+        return withConfigurationLock(url: url) {
+            let existing: Data?
+            if fileManager.fileExists(atPath: url.path) {
+                guard let contents = try? Data(contentsOf: url) else { return false }
+                existing = contents
+            } else {
+                existing = nil
+            }
+            guard let data = mergedClaudeMCPJSON(
+                existing: existing, binaryPath: binary) else { return false }
+            do {
+                if data != existing {
+                    try data.write(to: url, options: .atomic)
+                    _ = chmod(url.path, 0o600)
+                }
+                return true
+            } catch {
+                return false
+            }
         }
     }
 
@@ -344,21 +546,25 @@ public enum MCPConfiguration {
                 guard let parsedEntries = existingEntries as? [Any] else {
                     return nil
                 }
-                entries = parsedEntries
+                entries = parsedEntries.compactMap { rawEntry in
+                    guard let entry = rawEntry as? [String: Any],
+                          let nested = entry["hooks"] as? [Any] else {
+                        return rawEntry
+                    }
+                    let retained = nested.filter { rawHook in
+                        guard let command = (rawHook as? [String: Any])?["command"]
+                                as? String else { return true }
+                        return !isOwnedClaudeHookCommand(command)
+                    }
+                    guard !retained.isEmpty else { return nil }
+                    var updated = entry
+                    updated["hooks"] = retained
+                    return updated
+                }
             } else {
                 entries = []
             }
-            let alreadyInstalled = entries.contains { rawEntry in
-                guard let entry = rawEntry as? [String: Any],
-                      let nested = entry["hooks"] as? [Any]
-                else { return false }
-                return nested.contains { rawHook in
-                    guard let command = (rawHook as? [String: Any])?["command"] as? String
-                    else { return false }
-                    return command == commandPath
-                }
-            }
-            if !alreadyInstalled { entries.append(hook) }
+            entries.append(hook)
             hooks[event] = entries
         }
         root["hooks"] = hooks
@@ -389,26 +595,84 @@ public enum MCPConfiguration {
         } catch {
             return false
         }
-        let existing: Data?
-        if fileManager.fileExists(atPath: url.path) {
-            guard let contents = try? Data(contentsOf: url) else { return false }
-            existing = contents
-        } else {
-            existing = nil
+        return withConfigurationLock(url: url) {
+            let existing: Data?
+            if fileManager.fileExists(atPath: url.path) {
+                guard let contents = try? Data(contentsOf: url) else { return false }
+                existing = contents
+            } else {
+                existing = nil
+            }
+            guard let merged = mergedClaudeChannelHookSettings(
+                existing: existing,
+                commandPaths: [
+                    "SessionStart": sessionStartPath,
+                    "UserPromptSubmit": promptSubmitPath,
+                ])
+            else { return false }
+            do {
+                if merged != existing {
+                    try merged.write(to: url, options: .atomic)
+                    _ = chmod(url.path, 0o600)
+                }
+                return true
+            } catch {
+                return false
+            }
         }
-        guard let merged = mergedClaudeChannelHookSettings(
-            existing: existing,
-            commandPaths: [
-                "SessionStart": sessionStartPath,
-                "UserPromptSubmit": promptSubmitPath,
-            ])
-        else { return false }
-        do {
-            try merged.write(to: url, options: .atomic)
-            return true
-        } catch {
-            return false
+    }
+
+    static func removingOwnedClaudeChannelHooks(
+        existing: Data
+    ) -> (contents: Data?, removed: Bool) {
+        guard var root = try? JSONSerialization.jsonObject(with: existing)
+                as? [String: Any],
+              var hooks = root["hooks"] as? [String: Any] else {
+            return (existing, false)
         }
+        var removed = false
+        for event in channelHookEvents {
+            guard let rawEntries = hooks[event] as? [Any] else { continue }
+            let entries = rawEntries.compactMap { rawEntry -> Any? in
+                guard let entry = rawEntry as? [String: Any],
+                      let nested = entry["hooks"] as? [Any] else {
+                    return rawEntry
+                }
+                let retained = nested.filter { rawHook in
+                    guard let command = (rawHook as? [String: Any])?["command"]
+                            as? String else { return true }
+                    let owned = isOwnedClaudeHookCommand(command)
+                    if owned { removed = true }
+                    return !owned
+                }
+                guard !retained.isEmpty else { return nil }
+                var updated = entry
+                updated["hooks"] = retained
+                return updated
+            }
+            if entries.isEmpty {
+                hooks.removeValue(forKey: event)
+            } else {
+                hooks[event] = entries
+            }
+        }
+        if hooks.isEmpty { root.removeValue(forKey: "hooks") }
+        else { root["hooks"] = hooks }
+        guard removed else { return (existing, false) }
+        return (
+            try? JSONSerialization.data(
+                withJSONObject: root, options: [.prettyPrinted, .sortedKeys]),
+            true)
+    }
+
+    private static func isOwnedClaudeHookCommand(_ command: String) -> Bool {
+        let url = URL(fileURLWithPath: command)
+        guard url.deletingLastPathComponent().lastPathComponent
+                == "shell-integration" else { return false }
+        return url.lastPathComponent
+            == "infinitty-agent-context-session-start.sh"
+            || url.lastPathComponent
+                == "infinitty-agent-context-user-prompt-submit.sh"
     }
 
     static func mergedClaudeMCPJSON(
@@ -421,10 +685,315 @@ public enum MCPConfiguration {
             root = parsed
         }
         var servers = (root["mcpServers"] as? [String: Any]) ?? [:]
-        servers[serverName] = ["command": binaryPath]
+        if let current = servers[serverName] as? [String: Any],
+           !claudeServerIsOwned(current, binaryPath: binaryPath) {
+            return nil
+        }
+        servers[serverName] = [
+            "command": binaryPath,
+            "env": [ownershipEnvironmentKey: ownershipIdentifier],
+        ]
         root["mcpServers"] = servers
         return try? JSONSerialization.data(
             withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+    }
+
+    static func removingOwnedClaudeMCPJSON(
+        existing: Data,
+        binaryPath: String
+    ) -> (contents: Data?, removed: Bool) {
+        guard var root = try? JSONSerialization.jsonObject(with: existing)
+                as? [String: Any],
+              var servers = root["mcpServers"] as? [String: Any],
+              let current = servers[serverName] as? [String: Any],
+              claudeServerIsOwned(current, binaryPath: binaryPath) else {
+            return (existing, false)
+        }
+        servers.removeValue(forKey: serverName)
+        root["mcpServers"] = servers
+        return (
+            try? JSONSerialization.data(
+                withJSONObject: root, options: [.prettyPrinted, .sortedKeys]),
+            true)
+    }
+
+    private static func claudeServerIsOwned(
+        _ server: [String: Any],
+        binaryPath: String
+    ) -> Bool {
+        if let environment = server["env"] as? [String: Any],
+           environment[ownershipEnvironmentKey] as? String
+            == ownershipIdentifier {
+            return true
+        }
+        guard let command = server["command"] as? String else { return false }
+        return canonicalPath(command) == canonicalPath(binaryPath)
+    }
+
+    // MARK: - External CLI installation lifecycle
+
+    public static func externalInstallationStatus(
+        fileManager: FileManager = .default,
+        bundle: Bundle = .main,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> ExternalMCPInstallationStatus {
+        guard let binary = mcpExecutablePath(
+            fileManager: fileManager, bundle: bundle) else {
+            return ExternalMCPInstallationStatus(
+                codex: .unavailable,
+                claude: .unavailable,
+                claudeHooks: .unavailable)
+        }
+        let codexURL = codexConfigURL(
+            fileManager: fileManager, environment: environment)
+        let claudeURL = claudeMCPConfigURL(
+            fileManager: fileManager, environment: environment)
+        let hooksURL = claudeSettingsURL(
+            fileManager: fileManager, environment: environment)
+        return ExternalMCPInstallationStatus(
+            codex: codexInstallationState(
+                contents: try? String(contentsOf: codexURL, encoding: .utf8),
+                binaryPath: binary,
+                providerAvailable: CLIExecutableResolver.resolve(
+                    .codex, fileManager: fileManager,
+                    environment: environment) != nil),
+            claude: claudeInstallationState(
+                contents: try? Data(contentsOf: claudeURL),
+                binaryPath: binary,
+                providerAvailable: CLIExecutableResolver.resolve(
+                    .claude, fileManager: fileManager,
+                    environment: environment) != nil),
+            claudeHooks: claudeHookInstallationState(
+                contents: try? Data(contentsOf: hooksURL),
+                providerAvailable: CLIExecutableResolver.resolve(
+                    .claude, fileManager: fileManager,
+                    environment: environment) != nil))
+    }
+
+    static func codexInstallationState(
+        contents: String?,
+        binaryPath: String,
+        providerAvailable: Bool = true
+    ) -> ExternalMCPComponentState {
+        guard let contents else {
+            return providerAvailable ? .notInstalled : .unavailable
+        }
+        let header = "[mcp_servers.\(serverName)]"
+        let lines = contents.components(separatedBy: "\n")
+        guard let start = lines.firstIndex(where: {
+            $0.trimmingCharacters(in: .whitespaces) == header
+        }) else { return providerAvailable ? .notInstalled : .unavailable }
+        var end = start + 1
+        while end < lines.count {
+            let trimmed = lines[end].trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
+                if trimmed == "[mcp_servers.\(serverName).env]" {
+                    end += 1
+                    continue
+                }
+                break
+            }
+            end += 1
+        }
+        let block = lines[start..<end].joined(separator: "\n")
+        guard codexBlockIsOwned(block, binaryPath: binaryPath) else {
+            return .conflict
+        }
+        guard let command = codexCommandPath(in: block) else {
+            return .invalidConfiguration
+        }
+        return canonicalPath(command) == canonicalPath(binaryPath)
+            ? .installed : .stale
+    }
+
+    static func claudeInstallationState(
+        contents: Data?,
+        binaryPath: String,
+        providerAvailable: Bool = true
+    ) -> ExternalMCPComponentState {
+        guard let contents else {
+            return providerAvailable ? .notInstalled : .unavailable
+        }
+        guard let root = try? JSONSerialization.jsonObject(with: contents)
+                as? [String: Any] else { return .invalidConfiguration }
+        guard let rawServer = (root["mcpServers"] as? [String: Any])?[serverName]
+        else { return providerAvailable ? .notInstalled : .unavailable }
+        guard let server = rawServer as? [String: Any],
+              let command = server["command"] as? String else {
+            return .invalidConfiguration
+        }
+        guard claudeServerIsOwned(server, binaryPath: binaryPath) else {
+            return .conflict
+        }
+        return canonicalPath(command) == canonicalPath(binaryPath)
+            ? .installed : .stale
+    }
+
+    static func claudeHookInstallationState(
+        contents: Data?,
+        providerAvailable: Bool = true
+    ) -> ExternalMCPComponentState {
+        guard let contents else {
+            return providerAvailable ? .notInstalled : .unavailable
+        }
+        guard let root = try? JSONSerialization.jsonObject(with: contents)
+                as? [String: Any] else { return .invalidConfiguration }
+        guard let hooks = root["hooks"] as? [String: Any] else {
+            return providerAvailable ? .notInstalled : .unavailable
+        }
+        let installedEvents = channelHookEvents.filter { event in
+            guard let entries = hooks[event] as? [Any] else { return false }
+            return entries.contains { rawEntry in
+                guard let entry = rawEntry as? [String: Any],
+                      let nested = entry["hooks"] as? [Any] else { return false }
+                return nested.contains { rawHook in
+                    guard let command = (rawHook as? [String: Any])?["command"]
+                            as? String else { return false }
+                    return isOwnedClaudeHookCommand(command)
+                }
+            }
+        }
+        if installedEvents.count == channelHookEvents.count { return .installed }
+        return installedEvents.isEmpty
+            ? (providerAvailable ? .notInstalled : .unavailable)
+            : .stale
+    }
+
+    public static func reconcileExternalInstallation(
+        enabled: Bool,
+        fileManager: FileManager = .default,
+        bundle: Bundle = .main,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> ExternalMCPReconciliationResult {
+        var errors: [String] = []
+        if enabled {
+            _ = registerIfNeeded(
+                fileManager: fileManager,
+                bundle: bundle,
+                environment: environment)
+            let status = externalInstallationStatus(
+                fileManager: fileManager,
+                bundle: bundle,
+                environment: environment)
+            if CLIExecutableResolver.resolve(
+                .codex, fileManager: fileManager,
+                environment: environment) != nil, status.codex != .installed {
+                errors.append("Codex MCP configuration was not installed because the existing infinitty entry is not owned by Infinitty or could not be written.")
+            }
+            if CLIExecutableResolver.resolve(
+                .claude, fileManager: fileManager,
+                environment: environment) != nil, status.claude != .installed {
+                errors.append("Claude MCP configuration was not installed because the existing infinitty entry is not owned by Infinitty or could not be written.")
+            } else if CLIExecutableResolver.resolve(
+                .claude, fileManager: fileManager,
+                environment: environment) != nil,
+                status.claudeHooks != .installed {
+                errors.append("Claude Channel hooks were not installed because the settings could not be safely merged or written.")
+            }
+        } else {
+            errors = removeOwnedExternalIntegration(
+                fileManager: fileManager,
+                bundle: bundle,
+                environment: environment)
+        }
+        return ExternalMCPReconciliationResult(
+            status: externalInstallationStatus(
+                fileManager: fileManager,
+                bundle: bundle,
+                environment: environment),
+            errors: errors)
+    }
+
+    public static func installExternalIntegration(
+        fileManager: FileManager = .default,
+        bundle: Bundle = .main,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> ExternalMCPReconciliationResult {
+        reconcileExternalInstallation(
+            enabled: true,
+            fileManager: fileManager,
+            bundle: bundle,
+            environment: environment)
+    }
+
+    public static func uninstallExternalIntegration(
+        fileManager: FileManager = .default,
+        bundle: Bundle = .main,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> ExternalMCPReconciliationResult {
+        reconcileExternalInstallation(
+            enabled: false,
+            fileManager: fileManager,
+            bundle: bundle,
+            environment: environment)
+    }
+
+    private static func removeOwnedExternalIntegration(
+        fileManager: FileManager,
+        bundle: Bundle,
+        environment: [String: String]
+    ) -> [String] {
+        let binary = mcpExecutablePath(
+            fileManager: fileManager, bundle: bundle) ?? ""
+        var errors: [String] = []
+        let codexURL = codexConfigURL(
+            fileManager: fileManager, environment: environment)
+        if fileManager.fileExists(atPath: codexURL.path) {
+            let succeeded = withConfigurationLock(url: codexURL) {
+                guard let existing = try? String(
+                    contentsOf: codexURL, encoding: .utf8) else { return false }
+                let result = removingOwnedCodexConfigTOML(
+                    existing: existing, binaryPath: binary)
+                guard result.removed else { return true }
+                do {
+                    try result.contents.write(
+                        to: codexURL, atomically: true, encoding: .utf8)
+                    _ = chmod(codexURL.path, 0o600)
+                    return true
+                } catch { return false }
+            }
+            if !succeeded { errors.append("Could not remove the owned Codex MCP entry.") }
+        }
+
+        let claudeURL = claudeMCPConfigURL(
+            fileManager: fileManager, environment: environment)
+        if fileManager.fileExists(atPath: claudeURL.path) {
+            let succeeded = withConfigurationLock(url: claudeURL) {
+                guard let existing = try? Data(contentsOf: claudeURL) else {
+                    return false
+                }
+                let result = removingOwnedClaudeMCPJSON(
+                    existing: existing, binaryPath: binary)
+                guard result.removed else { return true }
+                guard let contents = result.contents else { return false }
+                do {
+                    try contents.write(to: claudeURL, options: .atomic)
+                    _ = chmod(claudeURL.path, 0o600)
+                    return true
+                } catch { return false }
+            }
+            if !succeeded { errors.append("Could not remove the owned Claude MCP entry.") }
+        }
+
+        let hooksURL = claudeSettingsURL(
+            fileManager: fileManager, environment: environment)
+        if fileManager.fileExists(atPath: hooksURL.path) {
+            let succeeded = withConfigurationLock(url: hooksURL) {
+                guard let existing = try? Data(contentsOf: hooksURL) else {
+                    return false
+                }
+                let result = removingOwnedClaudeChannelHooks(existing: existing)
+                guard result.removed else { return true }
+                guard let contents = result.contents else { return false }
+                do {
+                    try contents.write(to: hooksURL, options: .atomic)
+                    _ = chmod(hooksURL.path, 0o600)
+                    return true
+                } catch { return false }
+            }
+            if !succeeded { errors.append("Could not remove the owned Claude Channel hooks.") }
+        }
+        return errors
     }
 
     /// Best-effort registration for whichever providers the user has
@@ -458,5 +1027,28 @@ public enum MCPConfiguration {
             withJSONObject: value,
             options: [.fragmentsAllowed, .withoutEscapingSlashes])
         return data.flatMap { String(data: $0, encoding: .utf8) } ?? "\"\""
+    }
+
+    private static func canonicalPath(_ path: String) -> String {
+        URL(fileURLWithPath: path)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL.path
+    }
+
+    private static func withConfigurationLock<T>(
+        url: URL,
+        operation: () -> T
+    ) -> T {
+        mutationLock.lock()
+        defer { mutationLock.unlock() }
+        let lockPath = url.path + ".infinitty.lock"
+        let descriptor = open(lockPath, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        guard descriptor >= 0 else { return operation() }
+        defer {
+            _ = flock(descriptor, LOCK_UN)
+            close(descriptor)
+        }
+        _ = flock(descriptor, LOCK_EX)
+        return operation()
     }
 }

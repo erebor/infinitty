@@ -2049,15 +2049,22 @@ private func commandJSON<T: Decodable>(_ type: T.Type, from value: Any) throws -
 }
 
 private func canonicalLocalFailure(
-    requestID: String, code: String, message: String
+    requestID: String,
+    code: String,
+    message: String,
+    category: InfinittyCommandErrorCategory = .validation,
+    retryable: Bool = false
 ) -> String {
     let response = InfinittyCommandResponse.failure(
         requestId: requestID,
         error: InfinittyCommandError(
             code: code,
-            category: .validation,
+            category: category,
             message: message,
-            remediation: "Call the tool again with arguments matching its schema."))
+            retryable: retryable,
+            remediation: category == .unavailable
+                ? "Start or reconnect to the intended Infinitty instance, then retry with the same request and idempotency key."
+                : "Call the tool again with arguments matching its schema."))
     guard let data = try? InfinittyCommandCodec.encodeResponse(response) else {
         return #"{"v":1,"ok":false,"requestId":"invalid","replayed":false,"partial":false,"results":[],"warnings":[],"error":{"code":"INVALID_REQUEST","category":"validation","message":"Invalid command request.","retryable":false}}"#
     }
@@ -2068,6 +2075,18 @@ private func canonicalCommandCall(
     domain: InfinittyCommandDomain,
     arguments raw: [String: Any]
 ) -> String {
+    // Two historical fine-grained tools already used the canonical Chat and
+    // Surface names. Keep their old payloads working while exposing one unique
+    // tool entry: new calls carry `operation`; old calls fall through to the
+    // legacy implementation selected here.
+    if raw["operation"] == nil,
+       raw["actions"] == nil,
+       domain == .chat || domain == .surface,
+       let compatibilityTool = tools.first(where: {
+           $0.name == "infinitty_\(domain.rawValue)"
+       }) {
+        return compatibilityTool.invoke(raw)
+    }
     let requestedID = raw["requestId"] as? String
     let requestID = requestedID?.isEmpty == false
         ? requestedID!
@@ -2105,23 +2124,25 @@ private func canonicalCommandCall(
         let execution = try raw["execution"].map {
             try commandJSON(InfinittyCommandExecution.self, from: $0)
         }
-        var request = InfinittyCommandRequest(
+        let request = InfinittyCommandRequest(
             domain: domain,
             requestId: requestID,
             idempotencyKey: raw["idempotencyKey"] as? String,
             preconditions: preconditions,
             execution: execution,
             actions: actions)
-        if InfinittyCommandOperationCatalog.effects(for: request)?.readOnly == false,
-           request.execution?.dryRun != true,
-           request.idempotencyKey == nil {
-            // The generated request id makes a single MCP invocation safe to
-            // retry at the transport layer. Callers may provide a stable key
-            // when they want replay across separate invocations.
-            request.idempotencyKey = requestID
-        }
         let encoded = try InfinittyCommandCodec.encodeRequestBase64URL(request)
-        return infinittyRequest("app \(encoded)")
+        let response = infinittyRequest("app \(encoded)")
+        if response.hasPrefix("error:") {
+            return canonicalLocalFailure(
+                requestID: requestID,
+                code: "APP_TRANSPORT_UNAVAILABLE",
+                message: String(response.dropFirst("error:".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                category: .unavailable,
+                retryable: true)
+        }
+        return response
     } catch {
         return canonicalLocalFailure(
             requestID: requestID,
@@ -2200,7 +2221,8 @@ private func canonicalToolSchema(
         ]
         return [
             "type": "object", "properties": properties,
-            "required": ["actions"], "additionalProperties": false,
+            "required": ["actions", "idempotencyKey"],
+            "additionalProperties": false,
         ]
     }
     var properties = common
@@ -2210,9 +2232,12 @@ private func canonicalToolSchema(
     ]
     properties["actionId"] = ["type": "string"]
     properties["arguments"] = ["type": "object", "additionalProperties": true]
+    let required = domain == .inspect
+        ? ["operation"]
+        : ["operation", "idempotencyKey"]
     return [
         "type": "object", "properties": properties,
-        "required": ["operation"], "additionalProperties": false,
+        "required": required, "additionalProperties": false,
     ]
 }
 
@@ -2253,7 +2278,10 @@ func toolIsAvailableForProfile(_ tool: Tool) -> Bool {
     }
     return true
 }
-let availableTools = (canonicalTools + tools).filter(toolIsAvailableForProfile)
+let canonicalToolNames = Set(canonicalTools.map(\.name))
+let availableTools = (
+    canonicalTools + tools.filter { !canonicalToolNames.contains($0.name) }
+).filter(toolIsAvailableForProfile)
 
 // MARK: - JSON-RPC over stdio (newline-delimited)
 

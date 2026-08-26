@@ -117,11 +117,12 @@ public enum InfinittyCommandOperationCatalog {
         add(.layout, ["window.create", "tab.create", "pane.create", "pane.split"],
             capability: "ui.manage")
         add(.layout, [
-            "window.focus", "window.minimize", "tab.select", "tab.rename", "tab.pin",
-            "tab.unpin", "pane.focus", "pane.move", "pane.zoom_set",
+            "window.focus", "window.minimize", "window.geometry_set",
+            "tab.select", "tab.rename", "tab.pin", "tab.unpin",
+            "pane.focus", "pane.move", "pane.rename", "pane.zoom_set",
             "pane.resize", "quick_terminal.visibility_set",
         ], idempotent: true, capability: "ui.manage")
-        add(.layout, ["window.close", "pane.close"], destructive: true,
+        add(.layout, ["window.close", "tab.close", "pane.close"], destructive: true,
             idempotent: true, capability: "ui.manage", approval: true)
 
         add(.terminal, ["terminal.send", "terminal.run", "terminal.reset"],
@@ -173,7 +174,15 @@ public enum InfinittyCommandOperationCatalog {
         ], idempotent: true, capability: "presence.manage")
         add(.presence, ["presence.activity_show"], capability: "presence.manage")
 
-        add(.system, ["system.settings_open", "system.about_open", "system.permission_open"],
+        add(.system, ["system.settings_get", "system.pet_list"],
+            readOnly: true, idempotent: true,
+            capability: "system.observe")
+        add(.system, [
+            "system.settings_open", "system.about_open", "system.permission_open",
+            "system.settings_set",
+            "system.pet_select", "system.pet_visibility_set", "system.pet_mode_set",
+            "system.pet_scale_set",
+        ],
             idempotent: true, capability: "system.manage")
         add(.system, ["system.config_reload", "system.voice_set"],
             capability: "system.manage")

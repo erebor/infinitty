@@ -30,8 +30,10 @@ final class ProviderDiscoveryTests: XCTestCase {
             JSONSerialization.jsonObject(with: data) as? [String: Any])
         let result = try XCTUnwrap(object["result"] as? [String: Any])
         let tools = try XCTUnwrap(result["tools"] as? [[String: Any]])
-        let names = Set(tools.compactMap { $0["name"] as? String })
+        let listedNames = tools.compactMap { $0["name"] as? String }
+        let names = Set(listedNames)
         XCTAssertEqual(process.terminationStatus, 0)
+        XCTAssertEqual(listedNames.count, names.count, "MCP tool names must be unique")
         XCTAssertTrue(names.contains("infinitty_list_panes"))
         XCTAssertTrue(names.contains("infinitty_events"))
         XCTAssertTrue(names.contains("infinitty_run"))
@@ -139,6 +141,52 @@ final class ProviderDiscoveryTests: XCTestCase {
         XCTAssertEqual(result["isError"] as? Bool, false)
         XCTAssertEqual(structured["requestId"] as? String, "inspect-roundtrip-1")
         XCTAssertEqual(structured["revision"] as? Int, 9)
+    }
+
+    func testGroupedToolWrapsUnavailableAppTransportAsStructuredFailure() throws {
+        let executable = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent(".build/debug/infinitty-mcp").path
+        guard FileManager.default.isExecutableFile(atPath: executable) else {
+            throw XCTSkip("infinitty-mcp executable is not built")
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        var environment = ProcessInfo.processInfo.environment
+        environment["INFINITTY_MCP_PROFILE"] = "workspace-chat"
+        environment["INFINITTY_APP_SOCKET"] = "/tmp/infinitty-does-not-exist.sock"
+        process.environment = environment
+        let input = Pipe()
+        let output = Pipe()
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = Pipe()
+        try process.run()
+        let call: [String: Any] = [
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": [
+                "name": "infinitty_inspect",
+                "arguments": [
+                    "requestId": "transport-failure-1",
+                    "operation": "capabilities.list",
+                ],
+            ],
+        ]
+        input.fileHandleForWriting.write(
+            try JSONSerialization.data(withJSONObject: call) + Data([0x0A]))
+        try input.fileHandleForWriting.close()
+        process.waitUntilExit()
+
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(
+                with: output.fileHandleForReading.readDataToEndOfFile()) as? [String: Any])
+        let result = try XCTUnwrap(object["result"] as? [String: Any])
+        let structured = try XCTUnwrap(result["structuredContent"] as? [String: Any])
+        let error = try XCTUnwrap(structured["error"] as? [String: Any])
+        XCTAssertEqual(result["isError"] as? Bool, true)
+        XCTAssertEqual(structured["ok"] as? Bool, false)
+        XCTAssertEqual(error["code"] as? String, "APP_TRANSPORT_UNAVAILABLE")
+        XCTAssertEqual(error["category"] as? String, "unavailable")
+        XCTAssertEqual(error["retryable"] as? Bool, true)
     }
 
     func testScopedWorkspaceMCPExposesInternalPermissionCallback() throws {

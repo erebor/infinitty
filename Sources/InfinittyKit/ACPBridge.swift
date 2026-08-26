@@ -30,6 +30,7 @@ final class ACPBridge: @unchecked Sendable {
     private let queue: DispatchQueue
     private let turnGate = AgentTurnGate()
     private let executableURLOverride: URL?
+    private let mcpExecutableURLOverride: URL?
     private let eventScopeID: String?
     /// The current ACP reducer assumes one prompt/session per process. Keyed
     /// conversations therefore get independent child bridges so their session
@@ -107,10 +108,12 @@ final class ACPBridge: @unchecked Sendable {
     init(
         provider: InfinittyAIProvider,
         executableURL: URL? = nil,
+        mcpExecutableURL: URL? = nil,
         eventScopeID: String? = nil
     ) {
         self.provider = provider
         self.executableURLOverride = executableURL
+        self.mcpExecutableURLOverride = mcpExecutableURL
         self.eventScopeID = eventScopeID
         self.queue = DispatchQueue(label: "infinitty.acp.bridge.\(provider.rawValue)")
     }
@@ -339,6 +342,7 @@ final class ACPBridge: @unchecked Sendable {
             let bridge = ACPBridge(
                 provider: provider,
                 executableURL: executableURLOverride,
+                mcpExecutableURL: mcpExecutableURLOverride,
                 eventScopeID: conversationID)
             conversationBridges[conversationID] = bridge
             return bridge
@@ -358,6 +362,7 @@ final class ACPBridge: @unchecked Sendable {
             let bridge = ACPBridge(
                 provider: provider,
                 executableURL: executableURLOverride,
+                mcpExecutableURL: mcpExecutableURLOverride,
                 eventScopeID: conversationID)
             conversationBridges[conversationID] = bridge
             return bridge
@@ -497,9 +502,19 @@ final class ACPBridge: @unchecked Sendable {
                     "clientCapabilities": ["fs": ["readTextFile": false, "writeTextFile": false]],
                 ],
                 requiresInitialization: false)
+            let mcpURL = mcpExecutableURLOverride
+                ?? MCPConfiguration.mcpExecutablePath().map(
+                    URL.init(fileURLWithPath:))
+            let mcpServers = mcpURL.map {
+                MCPConfiguration.acpMCPServers(
+                    binaryPath: $0.path,
+                    appSocketPath: AppControlServer.ownSocketPath,
+                    profile: .workspaceChat,
+                    assistantScopeID: eventScopeID)
+            } ?? []
             let newResponse = try await sendRequest(
                 method: "session/new",
-                params: ["cwd": cwd, "mcpServers": [] as [Any]],
+                params: ["cwd": cwd, "mcpServers": mcpServers],
                 requiresInitialization: false,
                 timeout: Self.sessionTimeoutSeconds)
             guard let id = newResponse["sessionId"] as? String else {

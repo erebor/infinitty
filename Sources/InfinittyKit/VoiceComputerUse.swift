@@ -3,6 +3,7 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 import ScreenCaptureKit
+import Security
 import Vision
 
 struct VoiceComputerUseWindowInfo: Identifiable, Sendable, Hashable {
@@ -86,6 +87,131 @@ enum VoiceComputerUseError: LocalizedError {
             return "Screen vision failed: \(message)"
         }
     }
+
+    func structuredPermissionResult(
+        using access: VoiceComputerPermissionAccess = .live
+    ) -> [String: Any]? {
+        let capability: VoicePermissionCapability
+        switch self {
+        case .accessibilityPermission: capability = .accessibility
+        case .screenRecordingPermission: capability = .screenRecording
+        default: return nil
+        }
+        return [
+            "ok": false,
+            "error": [
+                "code": "permission_required",
+                "capability": capability.rawValue,
+                "message": errorDescription ?? "Permission required",
+                "remediation": access.status(capability).remediation,
+                "settings_url": capability.settingsURL.absoluteString,
+                "requires_relaunch": capability == .screenRecording,
+            ],
+        ]
+    }
+}
+
+enum VoicePermissionCapability: String, CaseIterable {
+    case screenRecording = "screen_recording"
+    case accessibility
+
+    init?(toolValue: String) {
+        switch toolValue.lowercased().replacingOccurrences(of: "-", with: "_") {
+        case "screen", "screen_capture", "screen_recording": self = .screenRecording
+        case "accessibility", "computer_control": self = .accessibility
+        default: return nil
+        }
+    }
+
+    var displayName: String {
+        self == .screenRecording ? "Screen Recording" : "Accessibility"
+    }
+
+    var settingsURL: URL {
+        let pane = self == .screenRecording ? "Privacy_ScreenCapture" : "Privacy_Accessibility"
+        return URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!
+    }
+}
+
+struct VoiceAppPermissionIdentity: Equatable {
+    static let stableBundleIdentifier = "com.jasonkneen.infinitty"
+
+    let bundleIdentifier: String?
+    let bundleURL: URL
+    let executableURL: URL?
+    let signingIdentifier: String?
+    let teamIdentifier: String?
+
+    var isPackagedApp: Bool { bundleURL.pathExtension.lowercased() == "app" }
+    var isStableSignedApp: Bool {
+        isPackagedApp
+            && bundleIdentifier == Self.stableBundleIdentifier
+            && signingIdentifier == Self.stableBundleIdentifier
+            && !(teamIdentifier?.isEmpty ?? true)
+    }
+
+    static func current(
+        bundle: Bundle = .main
+    ) -> VoiceAppPermissionIdentity {
+        let signature = signingIdentity(for: bundle.executableURL)
+        return VoiceAppPermissionIdentity(
+            bundleIdentifier: bundle.bundleIdentifier,
+            bundleURL: bundle.bundleURL,
+            executableURL: bundle.executableURL,
+            signingIdentifier: signature.identifier,
+            teamIdentifier: signature.team)
+    }
+
+    private static func signingIdentity(for executableURL: URL?) -> (
+        identifier: String?, team: String?
+    ) {
+        guard let executableURL else { return (nil, nil) }
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(
+            executableURL as CFURL, SecCSFlags(), &code) == errSecSuccess,
+            let code else { return (nil, nil) }
+        var rawInformation: CFDictionary?
+        guard SecCodeCopySigningInformation(
+            code, SecCSFlags(rawValue: kSecCSSigningInformation), &rawInformation) == errSecSuccess,
+            let information = rawInformation as? [String: Any] else { return (nil, nil) }
+        return (
+            information[kSecCodeInfoIdentifier as String] as? String,
+            information[kSecCodeInfoTeamIdentifier as String] as? String)
+    }
+}
+
+struct VoicePermissionStatus: Equatable {
+    let capability: VoicePermissionCapability
+    let granted: Bool
+    let identity: VoiceAppPermissionIdentity
+
+    var remediation: String {
+        if granted { return "No action is required." }
+        if !identity.isStableSignedApp {
+            return "Launch the signed Infinitty.app with scripts/run-dev-app.sh, then grant \(capability.displayName) to com.jasonkneen.infinitty. Raw .build executables do not share its macOS privacy grant."
+        }
+        let restart = capability == .screenRecording
+            ? " Quit and reopen Infinitty after changing this grant."
+            : " Return to Infinitty after enabling the switch."
+        return "Enable Infinitty in System Settings, Privacy & Security, \(capability.displayName)." + restart
+    }
+
+    var dictionary: [String: Any] {
+        [
+            "capability": capability.rawValue,
+            "granted": granted,
+            "settings_url": capability.settingsURL.absoluteString,
+            "remediation": remediation,
+            "requires_relaunch": capability == .screenRecording && !granted,
+            "app_identity": [
+                "bundle_identifier": identity.bundleIdentifier ?? "",
+                "signing_identifier": identity.signingIdentifier ?? "",
+                "team_identifier": identity.teamIdentifier ?? "",
+                "packaged": identity.isPackagedApp,
+                "stable_signed": identity.isStableSignedApp,
+            ],
+        ]
+    }
 }
 
 /// Injectable TCC boundary used by voice computer control. Production calls
@@ -95,6 +221,8 @@ struct VoiceComputerPermissionAccess {
     var screenGranted: () -> Bool
     var requestScreen: () -> Bool
     var accessibilityTrusted: (_ prompt: Bool) -> Bool
+    var appIdentity: () -> VoiceAppPermissionIdentity = { .current() }
+    var openSettingsURL: (URL) -> Bool = { NSWorkspace.shared.open($0) }
 
     static let live = VoiceComputerPermissionAccess(
         screenGranted: { CGPreflightScreenCaptureAccess() },
@@ -110,6 +238,30 @@ struct VoiceComputerPermissionAccess {
 
     func ensureAccessibility(prompt: Bool) -> Bool {
         accessibilityTrusted(prompt)
+    }
+
+    func status(_ capability: VoicePermissionCapability) -> VoicePermissionStatus {
+        let granted = capability == .screenRecording
+            ? screenGranted()
+            : accessibilityTrusted(false)
+        return VoicePermissionStatus(
+            capability: capability, granted: granted, identity: appIdentity())
+    }
+
+    @discardableResult
+    func request(_ capability: VoicePermissionCapability) -> VoicePermissionStatus {
+        switch capability {
+        case .screenRecording:
+            if !screenGranted() { _ = requestScreen() }
+        case .accessibility:
+            if !accessibilityTrusted(false) { _ = accessibilityTrusted(true) }
+        }
+        return status(capability)
+    }
+
+    @discardableResult
+    func openSettings(_ capability: VoicePermissionCapability) -> Bool {
+        openSettingsURL(capability.settingsURL)
     }
 
     static func isRawDevelopmentExecutable(
@@ -203,13 +355,23 @@ enum VoiceComputerUseWindowEnumerator {
 
 enum VoiceScreenCaptureService {
     @MainActor
-    static func captureFrontmostWindow() async throws -> VoiceScreenCapture {
-        guard VoiceComputerPermissionAccess.live.ensureScreenRecording() else {
-            ScreenRecordingPermissionAssistant.shared.show()
-            throw VoiceComputerUseError.screenRecordingPermission
+    static func captureFrontmostWindow(
+        permissionAccess: VoiceComputerPermissionAccess = .live
+    ) async throws -> VoiceScreenCapture {
+        // CGPreflightScreenCaptureAccess can lag behind the effective TCC grant,
+        // especially immediately after launching a freshly signed dev bundle.
+        // The capture operation is authoritative; only classify its failure as
+        // permission-related when a fresh status check is still denied.
+        let content: SCShareableContent
+        do {
+            content = try await SCShareableContent.excludingDesktopWindows(
+                false, onScreenWindowsOnly: true)
+        } catch {
+            if !permissionAccess.status(.screenRecording).granted {
+                throw VoiceComputerUseError.screenRecordingPermission
+            }
+            throw error
         }
-        let content = try await SCShareableContent.excludingDesktopWindows(
-            false, onScreenWindowsOnly: true)
         let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let visibleWindows = VoiceComputerUseWindowEnumerator.visibleWindows()
         let targetWindow = frontmostPID.flatMap { pid in
@@ -239,9 +401,17 @@ enum VoiceScreenCaptureService {
         }
         configuration.showsCursor = false
 
-        let image = try await SCScreenshotManager.captureImage(
-            contentFilter: SCContentFilter(display: display, excludingWindows: []),
-            configuration: configuration)
+        let image: CGImage
+        do {
+            image = try await SCScreenshotManager.captureImage(
+                contentFilter: SCContentFilter(display: display, excludingWindows: []),
+                configuration: configuration)
+        } catch {
+            if !permissionAccess.status(.screenRecording).granted {
+                throw VoiceComputerUseError.screenRecordingPermission
+            }
+            throw error
+        }
         guard let data = NSBitmapImageRep(cgImage: image).representation(
             using: .jpeg, properties: [.compressionFactor: 0.82]) else {
             throw VoiceComputerUseError.imageEncoding
@@ -273,8 +443,11 @@ struct VoiceAccessibilityCandidate {
 
 enum VoiceAccessibilityScanner {
     @MainActor
-    static func candidates(limit: Int = 500) throws -> [VoiceAccessibilityCandidate] {
-        guard VoiceComputerPermissionAccess.live.ensureAccessibility(prompt: true) else {
+    static func candidates(
+        limit: Int = 500,
+        permissionAccess: VoiceComputerPermissionAccess = .live
+    ) throws -> [VoiceAccessibilityCandidate] {
+        guard permissionAccess.status(.accessibility).granted else {
             throw VoiceComputerUseError.accessibilityPermission
         }
         guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return [] }
@@ -303,10 +476,13 @@ enum VoiceAccessibilityScanner {
     }
 
     @MainActor
-    static func bestMatch(_ query: String) throws -> VoiceAccessibilityCandidate? {
+    static func bestMatch(
+        _ query: String,
+        permissionAccess: VoiceComputerPermissionAccess = .live
+    ) throws -> VoiceAccessibilityCandidate? {
         let needle = normalize(query)
         guard !needle.isEmpty else { return nil }
-        return try candidates().map { candidate in
+        return try candidates(permissionAccess: permissionAccess).map { candidate in
             (candidate, score(needle: needle, candidate: candidate))
         }
         .filter { $0.1 >= 0.42 }
@@ -324,8 +500,12 @@ enum VoiceAccessibilityScanner {
     }
 
     @MainActor
-    static func summary(limit: Int = 80) -> String {
-        guard let candidates = try? candidates(limit: limit) else { return "" }
+    static func summary(
+        limit: Int = 80,
+        permissionAccess: VoiceComputerPermissionAccess = .live
+    ) -> String {
+        guard let candidates = try? candidates(
+            limit: limit, permissionAccess: permissionAccess) else { return "" }
         let lines = candidates.compactMap { candidate -> String? in
             let label = candidate.label.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !label.isEmpty else { return nil }
@@ -501,10 +681,16 @@ enum VoiceScreenOCR {
 final class VoiceComputerUseController {
     var visionAPIKey: String?
     var visionModel = "gpt-5.4"
+    let permissionAccess: VoiceComputerPermissionAccess
     private(set) var lastCapture: VoiceScreenCapture?
 
+    init(permissionAccess: VoiceComputerPermissionAccess = .live) {
+        self.permissionAccess = permissionAccess
+    }
+
     func screenContext(question: String?) async throws -> String {
-        let capture = try await VoiceScreenCaptureService.captureFrontmostWindow()
+        let capture = try await VoiceScreenCaptureService.captureFrontmostWindow(
+            permissionAccess: permissionAccess)
         lastCapture = capture
         let question = question?.trimmingCharacters(in: .whitespacesAndNewlines)
         let requested = question?.isEmpty == false ? question! : "What is visible and actionable?"
@@ -519,7 +705,7 @@ final class VoiceComputerUseController {
         }
 
         async let ocr = VoiceScreenOCR.text(in: capture.imageData)
-        let accessible = VoiceAccessibilityScanner.summary()
+        let accessible = VoiceAccessibilityScanner.summary(permissionAccess: permissionAccess)
         var sections = ["Active screen: \(capture.window.displayTitle)"]
         let recognized = await ocr
         if !recognized.isEmpty { sections.append("Visible text:\n\(recognized.prefix(6_000))") }
@@ -531,10 +717,12 @@ final class VoiceComputerUseController {
     }
 
     func resolveTarget(_ description: String) async throws -> VoiceScreenTarget {
-        if let accessible = try? VoiceAccessibilityScanner.bestMatch(description) {
+        if let accessible = try? VoiceAccessibilityScanner.bestMatch(
+            description, permissionAccess: permissionAccess) {
             return accessible.target
         }
-        let capture = try await VoiceScreenCaptureService.captureFrontmostWindow()
+        let capture = try await VoiceScreenCaptureService.captureFrontmostWindow(
+            permissionAccess: permissionAccess)
         lastCapture = capture
         if let key = visionAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty,
            let target = try await VoiceScreenVisionAnalyzer(apiKey: key, model: visionModel)
@@ -545,14 +733,14 @@ final class VoiceComputerUseController {
     }
 
     func click(_ target: VoiceScreenTarget) throws {
-        guard VoiceComputerPermissionAccess.live.ensureAccessibility(prompt: true) else {
+        guard permissionAccess.status(.accessibility).granted else {
             throw VoiceComputerUseError.accessibilityPermission
         }
         try VoiceComputerInput.click(quartzPoint: target.quartzPoint)
     }
 
     func click(appKitPoint: CGPoint) throws {
-        guard VoiceComputerPermissionAccess.live.ensureAccessibility(prompt: true) else {
+        guard permissionAccess.status(.accessibility).granted else {
             throw VoiceComputerUseError.accessibilityPermission
         }
         guard let quartz = quartzPoint(fromAppKit: appKitPoint) else {
@@ -562,7 +750,7 @@ final class VoiceComputerUseController {
     }
 
     func typeText(_ text: String, submit: Bool) throws {
-        guard VoiceComputerPermissionAccess.live.ensureAccessibility(prompt: true) else {
+        guard permissionAccess.status(.accessibility).granted else {
             throw VoiceComputerUseError.accessibilityPermission
         }
         try VoiceComputerInput.typeText(text)
@@ -570,14 +758,14 @@ final class VoiceComputerUseController {
     }
 
     func pressKey(_ key: String, modifiers: [String]) throws {
-        guard VoiceComputerPermissionAccess.live.ensureAccessibility(prompt: true) else {
+        guard permissionAccess.status(.accessibility).granted else {
             throw VoiceComputerUseError.accessibilityPermission
         }
         try VoiceComputerInput.pressKey(key, modifiers: modifiers)
     }
 
     func scroll(direction: String, amount: Int) throws {
-        guard VoiceComputerPermissionAccess.live.ensureAccessibility(prompt: true) else {
+        guard permissionAccess.status(.accessibility).granted else {
             throw VoiceComputerUseError.accessibilityPermission
         }
         try VoiceComputerInput.scroll(direction: direction, amount: amount)

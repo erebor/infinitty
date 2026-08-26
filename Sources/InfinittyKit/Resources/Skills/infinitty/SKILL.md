@@ -18,31 +18,27 @@ not confuse native workspace shell access with a visible Infinitty terminal.
 
 ## Canonical grouped domain vocabulary
 
-Use the tool names exposed by the runtime. Some clients display the plain
-`infinitty_*` name and others add an MCP namespace such as
-`mcp__infinitty__infinitty_*`; they are the same operations.
+Prefer the eleven grouped tools: `infinitty_inspect`, `infinitty_layout`,
+`infinitty_terminal`, `infinitty_browser`, `infinitty_chat`,
+`infinitty_channel`, `infinitty_workspace`, `infinitty_surface`,
+`infinitty_presence`, `infinitty_system`, and `infinitty_batch`. Some clients
+prefix them with an MCP namespace; the operation is unchanged.
 
-- Instance and live state: `infinitty_instances`, `infinitty_list_panes`,
-  `infinitty_events`, `infinitty_activity`.
-- Pane, tab, and window layout: `infinitty_new_tab`, `infinitty_new_window`,
-  `infinitty_split`, `infinitty_focus`, `infinitty_close`,
-  `infinitty_toggle_quick_terminal`, `infinitty_sidebar`,
-  `infinitty_sidebar_tab`.
-- Visible terminal I/O: `infinitty_run`, `infinitty_send`, `infinitty_screen`,
-  `infinitty_history`, `infinitty_last_output`, `infinitty_exit_code`.
-- Chat and model control: `infinitty_chat`, `infinitty_chat_model`,
-  `infinitty_chat_effort`.
-- Browser control: `infinitty_browser_open`, `infinitty_browser_list`,
-  `infinitty_browser_navigate`, `infinitty_browser_snapshot`,
-  `infinitty_browser_click`, `infinitty_browser_type`,
-  `infinitty_browser_press`, `infinitty_browser_scroll`,
-  `infinitty_browser_screenshot`.
-- Presentation and progress: `infinitty_cursor`, `infinitty_surface`,
-  `infinitty_surface_close`, `infinitty_todos`.
-- Channel collaboration: `infinitty_channels`, `infinitty_channel_self`,
-  `infinitty_channel_post`, `infinitty_channel_link`,
-  `infinitty_channel_apply`, `infinitty_channel_panel`,
-  `infinitty_room_propose`, and `infinitty_audit_*`.
+Each domain tool takes `operation` and an `arguments` object. Its schema lists
+the exact allowed operations. State-changing calls require a stable
+`idempotencyKey`; reuse the same key only when retrying the same intended
+mutation. Use `preconditions.instanceId` and
+`preconditions.stateRevision` when a command depends on a prior inspection.
+Use `infinitty_batch` with ordered `{id, op, arguments}` actions when the user
+asked for one compound change. Set `execution.failureMode` to `stop` or
+`continue`; do not imply rollback.
+
+Results are structured: check top-level `ok`, then each result's `status`,
+`data`, and optional `error`. Reuse returned IDs. A response with `replayed`
+true is the cached result of the same idempotency key, not a second mutation.
+
+Legacy fine-grained `infinitty_*` tools may also appear for compatibility. Use
+the grouped form when both exist so app, MCP, and voice share one vocabulary.
 
 The schema shown for the installed tool is authoritative. Do not invent a tool,
 action, field, pane ID, Chat ID, Browser ID, snapshot ID, or Channel identity.
@@ -50,24 +46,33 @@ action, field, pane ID, Chat ID, Browser ID, snapshot ID, or Channel identity.
 ## Immediate common operations
 
 - If the user gives a current pane handle, act on it directly. Otherwise use
-  `infinitty_list_panes` once, choose from the returned stable handles, and reuse
-  that handle while it remains current.
-- For a finite command in a known terminal, call `infinitty_run`; it already
-  returns exact output and exit status. Use `infinitty_send` for interactive or
-  long-running input. Do not follow a successful `infinitty_run` with screen,
+  `infinitty_inspect` with `pane.list` once, choose a returned stable handle,
+  and reuse it while it remains current.
+- Open a Files, Changes, Chat, Browser, or Terminal pane with
+  `infinitty_layout` and `pane.create`; use `relativeTo` plus `direction` for
+  placement. Use `pane.split` when the requested new pane is a Terminal.
+- For a finite command in a known terminal, call `infinitty_terminal` with
+  `terminal.run`; it already
+  returns exact output and exit status. Use `terminal.send` for interactive or
+  long-running input. Do not follow a successful `terminal.run` with screen,
   output, or exit-code discovery unless the result is incomplete or state may
   have changed.
-- For layout, call split, focus, or close immediately when the pane is known.
-  A split direction is relative to that pane.
-- For Chat, use `infinitty_chat` with the requested action. Reuse returned Chat
-  and thread IDs instead of relisting.
-- For Browser, open or navigate directly when the destination is known. Take a
+- For layout, use `pane.split`, `pane.focus`, `pane.move`, `pane.resize`,
+  `pane.zoom_set`, or `pane.close` immediately when pane IDs are known.
+- For Chat, use `chat.create`, `chat.submit`, `chat.new_thread`, or the matching
+  desired-state operation. Reuse returned Chat and thread IDs instead of relisting.
+- For Browser, use `browser.open` or `browser.navigate` directly when the
+  destination is known. Take a
   fresh DOM snapshot only when an interaction needs a current element ref, and
   take another after navigation or a material page change.
+- For the blue floating cursor and captions use `infinitty_presence` with
+  `presence.cursor_set` or `presence.cursor_remove`. Use annotation add/clear
+  operations for visible drawing. These are virtual presentation controls;
+  computer-use clicks and typing remain separate permissioned actions.
 - Publish todos only when a visible plan helps the user, and replace the full
   list when status changes. Use a surface only when a rendered artifact helps.
 
-Do not call `infinitty_instances`, `infinitty_list_panes`, Chat list, Browser
+Do not call instance discovery, `pane.list`, Chat list, Browser
 list, screen, history, or snapshot merely to prove the tools exist. Discover
 state only when the required target or state is missing, ambiguous, or stale.
 Never repeat an unchanged discovery call between adjacent operations.

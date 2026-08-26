@@ -1801,6 +1801,8 @@ import sys
 
 settings_index = sys.argv.index("--settings-file")
 settings_path = sys.argv[settings_index + 1]
+mcp_index = sys.argv.index("--mcp-config")
+mcp_config = json.loads(sys.argv[mcp_index + 1])
 with open(settings_path, "r", encoding="utf-8") as handle:
     settings = json.load(handle)
 delegate = settings["amp.permissions"][0]
@@ -1812,6 +1814,7 @@ result = {
     "settingsArgument": settings_path,
     "dangerouslyAllowAll": settings.get("amp.dangerouslyAllowAll"),
     "delegate": delegate,
+    "mcp": mcp_config,
 }
 sys.stdout.write(json.dumps({"type": "result", "result": json.dumps(result)}) + "\n")
 sys.stdout.flush()
@@ -1825,6 +1828,7 @@ sys.stdout.flush()
         let bridge = AmpBridge(
             executableURL: executable,
             permissionHelperURL: helper,
+            mcpConfigSupport: true,
             environment: environment)
         let scope = "amp-approval-\(UUID().uuidString)"
         defer { bridge.cancelConversation(scope) }
@@ -1842,6 +1846,14 @@ sys.stdout.flush()
             result["socket"] as? String,
             AppControlServer.ownSocketPath)
         XCTAssertEqual(result["dangerouslyAllowAll"] as? Bool, false)
+        let mcpRoot = try XCTUnwrap(result["mcp"] as? [String: Any])
+        let mcpServer = try XCTUnwrap(
+            mcpRoot["infinitty"] as? [String: Any])
+        XCTAssertEqual(mcpServer["command"] as? String, helper.path)
+        let mcpEnvironment = try XCTUnwrap(
+            mcpServer["env"] as? [String: String])
+        XCTAssertEqual(mcpEnvironment["INFINITTY_ASSISTANT_SCOPE"], scope)
+        XCTAssertEqual(mcpEnvironment["INFINITTY_MCP_PROFILE"], "workspace-chat")
         let delegate = try XCTUnwrap(result["delegate"] as? [String: Any])
         XCTAssertEqual(delegate["tool"] as? String, "*")
         XCTAssertEqual(delegate["action"] as? String, "delegate")
@@ -1933,6 +1945,7 @@ sys.stdout.flush()
         let bridge = AmpBridge(
             executableURL: executable,
             permissionHelperURL: helper,
+            mcpConfigSupport: true,
             environment: environment)
         defer { bridge.cancelConversation(scope) }
 
@@ -1953,7 +1966,8 @@ sys.exit(1)
         defer { try? FileManager.default.removeItem(at: executable.deletingLastPathComponent()) }
         let bridge = AmpBridge(
             executableURL: executable,
-            permissionHelperURL: URL(fileURLWithPath: "/usr/bin/true"))
+            permissionHelperURL: URL(fileURLWithPath: "/usr/bin/true"),
+            mcpConfigSupport: true)
         let start = Date()
         do {
             _ = try await bridge.turn(prompt: "hi", timeout: 5)
@@ -2048,7 +2062,8 @@ sys.stdout.flush()
         let marker = directory.appendingPathComponent("started")
         let bridge = AmpBridge(
             executableURL: executable,
-            permissionHelperURL: URL(fileURLWithPath: "/usr/bin/true"))
+            permissionHelperURL: URL(fileURLWithPath: "/usr/bin/true"),
+            mcpConfigSupport: true)
         let turn = Task {
             try await bridge.turn(
                 prompt: "wait",

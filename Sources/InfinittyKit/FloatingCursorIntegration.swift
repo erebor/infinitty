@@ -1,5 +1,51 @@
 import AppKit
 
+enum FloatingCursorSemanticAction: String {
+    case show
+    case move
+    case hide
+    case remove
+}
+
+struct FloatingCursorSemanticRequest: Equatable {
+    let action: FloatingCursorSemanticAction
+    let point: CGPoint?
+    let caption: String?
+
+    init(arguments: [String: Any]) throws {
+        let raw = (arguments["action"] as? String)
+            ?? (arguments["operation"] as? String)
+            ?? "show"
+        guard let action = FloatingCursorSemanticAction(rawValue: raw.lowercased()) else {
+            throw NSError(
+                domain: "FloatingCursorIntegration", code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Unknown cursor action: \(raw)"])
+        }
+        self.action = action
+        caption = (arguments["caption"] as? String) ?? (arguments["note"] as? String)
+        let x = Self.number(arguments["x"])
+        let y = Self.number(arguments["y"])
+        guard (x == nil) == (y == nil) else {
+            throw NSError(
+                domain: "FloatingCursorIntegration", code: 4,
+                userInfo: [NSLocalizedDescriptionKey: "Cursor coordinates require both x and y"])
+        }
+        point = x.flatMap { x in y.map { CGPoint(x: x, y: $0) } }
+        if action == .move, point == nil {
+            throw NSError(
+                domain: "FloatingCursorIntegration", code: 5,
+                userInfo: [NSLocalizedDescriptionKey: "Moving the cursor requires x and y"])
+        }
+    }
+
+    private static func number(_ value: Any?) -> CGFloat? {
+        if let value = value as? NSNumber { return CGFloat(value.doubleValue) }
+        if let value = value as? Double { return CGFloat(value) }
+        if let value = value as? Int { return CGFloat(value) }
+        return nil
+    }
+}
+
 /// Installs and manages the floating cursor system for the Infinitty app.
 /// Call this from App.swift during window setup.
 @MainActor
@@ -44,6 +90,55 @@ final class FloatingCursorIntegration: NSObject {
         integration.prepareOverlay(for: mouse)
         integration.cursor.resumeFollowing(
             at: CursorGeometry.overlayPoint(fromScreen: mouse))
+    }
+
+    /// Stable semantic entry point shared by realtime voice and canonical
+    /// presence operations. Coordinates are AppKit global screen coordinates.
+    static func perform(_ request: FloatingCursorSemanticRequest) -> [String: Any] {
+        guard let integration = shared else {
+            return ["ok": false, "error": "The floating cursor is disabled"]
+        }
+        switch request.action {
+        case .show:
+            if let point = request.point {
+                _ = Self.point(
+                    atAppKitScreenPoint: point,
+                    caption: request.caption ?? "Here")
+            } else {
+                let mouse = NSEvent.mouseLocation
+                integration.prepareOverlay(for: mouse)
+                let overlayPoint = CursorGeometry.overlayPoint(fromScreen: mouse)
+                integration.cursor.resumeFollowing(at: overlayPoint)
+                integration.cursor.show()
+                if let caption = request.caption, !caption.isEmpty {
+                    integration.cursor.pointAt(overlayPoint, with: caption)
+                }
+            }
+        case .move:
+            guard let point = request.point else {
+                return ["ok": false, "error": "Moving the cursor requires x and y"]
+            }
+            _ = Self.point(
+                atAppKitScreenPoint: point,
+                caption: request.caption ?? "Here")
+        case .hide:
+            cancelActiveTour()
+            integration.cursor.hide()
+        case .remove:
+            cancelActiveTour()
+            integration.cursor.clearAnnotations()
+            integration.cursor.hide()
+        }
+        var result: [String: Any] = [
+            "ok": true,
+            "action": request.action.rawValue,
+            "color": "blue",
+        ]
+        if let point = request.point {
+            result["point"] = ["x": point.x, "y": point.y]
+        }
+        if let caption = request.caption { result["caption"] = caption }
+        return result
     }
 
     /// Fly to a target expressed in Quartz global coordinates, pause with a
@@ -153,6 +248,20 @@ final class FloatingCursorIntegration: NSObject {
         try annotate(
             overlayRect: CursorGeometry.overlayRect(fromScreen: appKitRect),
             shape: shape, caption: caption ?? target.label)
+    }
+
+    static func annotate(
+        appKitScreenRect rect: CGRect, shape: String, caption: String?
+    ) throws {
+        guard let integration = shared else {
+            throw NSError(
+                domain: "FloatingCursorIntegration", code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "The floating cursor is disabled"])
+        }
+        integration.prepareOverlay(for: CGPoint(x: rect.midX, y: rect.midY))
+        try annotate(
+            overlayRect: CursorGeometry.overlayRect(fromScreen: rect),
+            shape: shape, caption: caption)
     }
 
     static func annotate(

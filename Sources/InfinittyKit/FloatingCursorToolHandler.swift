@@ -8,7 +8,7 @@ final class FloatingCursorToolHandler: NSObject {
   weak var cursorManager: FloatingCursorManager?
   weak var elementDetector: ElementDetector?
   weak var agentStore: VoiceAgentDockStore?
-  let computerUse = VoiceComputerUseController()
+  let computerUse: VoiceComputerUseController
 
   // Callbacks for app-level actions
   var onScheduleWork: ((String, String) -> Void)?
@@ -19,8 +19,12 @@ final class FloatingCursorToolHandler: NSObject {
   var onBrowserAction: (([String: Any]) async throws -> String)?
   var onOpenFolder: ((URL, String) throws -> String)?
 
-  init(cursorManager: FloatingCursorManager? = nil) {
+  init(
+    cursorManager: FloatingCursorManager? = nil,
+    computerUse: VoiceComputerUseController? = nil
+  ) {
     self.cursorManager = cursorManager ?? FloatingCursorManager.shared
+    self.computerUse = computerUse ?? VoiceComputerUseController()
     super.init()
   }
 
@@ -84,7 +88,46 @@ final class FloatingCursorToolHandler: NSObject {
   }
 
   func screen_context(_ args: [String: Any]) async throws -> String {
-    try await computerUse.screenContext(question: args["question"] as? String)
+    var result = try await computerUse.screenContext(question: args["question"] as? String)
+    if let selection = onGetContext?()?.selectedText?.trimmingCharacters(
+      in: .whitespacesAndNewlines), !selection.isEmpty {
+      result += "\n\nUser-selected content in Infinitty:\n\(selection.prefix(6_000))"
+    }
+    return result
+  }
+
+  func permission_status(_ args: [String: Any]) async throws -> String {
+    let requested = try permissionCapabilities(from: args)
+    let statuses = requested.map { computerUse.permissionAccess.status($0).dictionary }
+    return try jsonString(["ok": true, "permissions": statuses])
+  }
+
+  func permission_request(_ args: [String: Any]) async throws -> String {
+    let requested = try permissionCapabilities(from: args)
+    let statuses = requested.map { computerUse.permissionAccess.request($0).dictionary }
+    return try jsonString(["ok": true, "permissions": statuses])
+  }
+
+  func permission_settings(_ args: [String: Any]) async throws -> String {
+    guard args["capability"] != nil else {
+      throw NSError(
+        domain: "FloatingCursorToolHandler", code: -5,
+        userInfo: [NSLocalizedDescriptionKey: "Opening permission settings requires a capability"])
+    }
+    let requested = try permissionCapabilities(from: args)
+    let opened = requested.map { capability -> [String: Any] in
+      [
+        "capability": capability.rawValue,
+        "opened": computerUse.permissionAccess.openSettings(capability),
+        "settings_url": capability.settingsURL.absoluteString,
+      ]
+    }
+    return try jsonString(["ok": true, "settings": opened])
+  }
+
+  func cursor_action(_ args: [String: Any]) async throws -> String {
+    try jsonString(FloatingCursorIntegration.perform(
+      try FloatingCursorSemanticRequest(arguments: args)))
   }
 
   func clear_annotations(_ args: [String: Any]) async throws -> String {
@@ -323,7 +366,26 @@ final class FloatingCursorToolHandler: NSObject {
   /// Called by VoiceController when model invokes a tool
   func dispatchTool(name: String, args: [String: Any]) async throws -> Any {
     try Task.checkCancellation()
+    do {
+      return try await dispatchToolUnchecked(name: name, args: args)
+    } catch let error as VoiceComputerUseError {
+      if let payload = error.structuredPermissionResult(using: computerUse.permissionAccess) {
+        return try jsonString(payload)
+      }
+      throw error
+    }
+  }
+
+  private func dispatchToolUnchecked(name: String, args: [String: Any]) async throws -> Any {
     switch name {
+    case "permission_status":
+      return try await permission_status(args)
+    case "permission_request":
+      return try await permission_request(args)
+    case "permission_settings":
+      return try await permission_settings(args)
+    case "cursor_action":
+      return try await cursor_action(args)
     case "screen_context":
       return try await screen_context(args)
     case "point_at":
@@ -379,11 +441,80 @@ final class FloatingCursorToolHandler: NSObject {
     }
   }
 
+  /// Entry point for canonical presence tools without coupling them to voice
+  /// tool names. The App layer can call this directly when wiring operations.
+  func performSemanticPresenceOperation(
+    _ operation: String, arguments: [String: Any]
+  ) async throws -> Any {
+    switch operation {
+    case "presence.cursor_set":
+      var adapted = arguments
+      adapted["action"] = adapted["action"] ?? "show"
+      return try await cursor_action(adapted)
+    case "presence.cursor_remove":
+      var adapted = arguments
+      adapted["action"] = "remove"
+      return try await cursor_action(adapted)
+    case "presence.annotation_add":
+      if arguments["target"] != nil {
+        return try await annotate_screen(arguments)
+      }
+      guard let x = number(arguments["x"]), let y = number(arguments["y"]),
+            let width = number(arguments["width"]),
+            let height = number(arguments["height"]), width > 0, height > 0 else {
+        return "Error: annotation_add requires a target or x, y, width, and height"
+      }
+      let shape = arguments["shape"] as? String ?? "rectangle"
+      try FloatingCursorIntegration.annotate(
+        appKitScreenRect: CGRect(x: x, y: y, width: width, height: height),
+        shape: shape, caption: arguments["caption"] as? String)
+      return "Added a \(shape) annotation"
+    case "presence.annotation_clear":
+      return try await clear_annotations(arguments)
+    default:
+      throw NSError(
+        domain: "FloatingCursorToolHandler", code: -2,
+        userInfo: [NSLocalizedDescriptionKey: "Unknown presence operation: \(operation)"])
+    }
+  }
+
+  func performSemanticPermissionOperation(
+    _ operation: String, arguments: [String: Any]
+  ) async throws -> Any {
+    switch operation {
+    case "system.permission_status": return try await permission_status(arguments)
+    case "system.permission_request": return try await permission_request(arguments)
+    case "system.permission_open": return try await permission_settings(arguments)
+    default:
+      throw NSError(
+        domain: "FloatingCursorToolHandler", code: -3,
+        userInfo: [NSLocalizedDescriptionKey: "Unknown permission operation: \(operation)"])
+    }
+  }
+
   private func number(_ value: Any?) -> CGFloat? {
     if let number = value as? NSNumber { return CGFloat(number.doubleValue) }
     if let value = value as? Double { return CGFloat(value) }
     if let value = value as? Int { return CGFloat(value) }
     return nil
+  }
+
+  private func permissionCapabilities(
+    from arguments: [String: Any]
+  ) throws -> [VoicePermissionCapability] {
+    let value = (arguments["capability"] as? String) ?? "all"
+    if value.lowercased() == "all" { return VoicePermissionCapability.allCases }
+    guard let capability = VoicePermissionCapability(toolValue: value) else {
+      throw NSError(
+        domain: "FloatingCursorToolHandler", code: -4,
+        userInfo: [NSLocalizedDescriptionKey: "Unknown permission capability: \(value)"])
+    }
+    return [capability]
+  }
+
+  private func jsonString(_ object: Any) throws -> String {
+    let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    return String(decoding: data, as: UTF8.self)
   }
 
 }

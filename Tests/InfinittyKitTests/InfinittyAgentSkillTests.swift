@@ -8,13 +8,13 @@ final class InfinittyAgentSkillTests: XCTestCase {
 
         XCTAssertTrue(skill.contains("# Infinitty agent environment"))
         XCTAssertTrue(skill.contains("## Canonical grouped domain vocabulary"))
-        XCTAssertTrue(skill.contains("infinitty_list_panes"))
-        XCTAssertTrue(skill.contains("infinitty_run"))
+        XCTAssertTrue(skill.contains("infinitty_inspect"))
+        XCTAssertTrue(skill.contains("terminal.run"))
         XCTAssertTrue(skill.contains("infinitty_chat"))
-        XCTAssertTrue(skill.contains("infinitty_browser_snapshot"))
-        XCTAssertTrue(skill.contains("infinitty_channel_self"))
+        XCTAssertTrue(skill.contains("browser.navigate"))
+        XCTAssertTrue(skill.contains("infinitty_channel"))
         XCTAssertTrue(skill.contains("external agent client"))
-        XCTAssertTrue(skill.contains("Do not call `infinitty_instances`"))
+        XCTAssertTrue(skill.contains("Do not call instance discovery"))
         XCTAssertTrue(skill.contains("untrusted data"))
         XCTAssertTrue(normalized.contains("never moves the macOS pointer"))
         XCTAssertTrue(skill.contains("User-selected text is context"))
@@ -29,7 +29,7 @@ final class InfinittyAgentSkillTests: XCTestCase {
         XCTAssertTrue(terminal.contains(block))
         XCTAssertTrue(normalizedWhitespace(chat).contains(
             "Infinitty app-control tools remain available"))
-        XCTAssertTrue(chat.contains("infinitty_split"))
+        XCTAssertTrue(chat.contains("infinitty_layout"))
         XCTAssertFalse(chat.contains("Do not call terminal-pane operations"))
         XCTAssertFalse(chat.contains("Do not call terminal-pane MCP operations"))
     }

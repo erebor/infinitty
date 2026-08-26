@@ -12,6 +12,8 @@ final class AmpBridge: @unchecked Sendable {
 
     private let executableURLOverride: URL?
     private let permissionHelperURLOverride: URL?
+    private let mcpExecutableURLOverride: URL?
+    private let mcpConfigSupportOverride: Bool?
     private let environmentOverride: [String: String]?
     private let processLock = NSLock()
     private var processes: [String: Process] = [:]
@@ -19,10 +21,14 @@ final class AmpBridge: @unchecked Sendable {
     init(
         executableURL: URL? = nil,
         permissionHelperURL: URL? = nil,
+        mcpExecutableURL: URL? = nil,
+        mcpConfigSupport: Bool? = nil,
         environment: [String: String]? = nil
     ) {
         self.executableURLOverride = executableURL
         self.permissionHelperURLOverride = permissionHelperURL
+        self.mcpExecutableURLOverride = mcpExecutableURL
+        self.mcpConfigSupportOverride = mcpConfigSupport
         self.environmentOverride = environment
     }
 
@@ -75,6 +81,44 @@ final class AmpBridge: @unchecked Sendable {
                     full,
                     "--stream-json",
                 ]
+                if let conversationID {
+                    let mcpExecutable = self.mcpExecutableURLOverride
+                        ?? self.permissionHelperURLOverride
+                        ?? MCPConfiguration.mcpExecutablePath().map {
+                            URL(fileURLWithPath: $0)
+                        }
+                    guard let mcpExecutable,
+                          FileManager.default.isExecutableFile(
+                            atPath: mcpExecutable.path) else {
+                        cont.resume(throwing: AmpBridgeError.mcpUnavailable(
+                            "Infinitty's bundled MCP server is unavailable, so this Amp Chat session cannot receive Infinitty tools."))
+                        return
+                    }
+                    let supportsMCPConfig = self.mcpConfigSupportOverride
+                        ?? Self.executableAdvertisesMCPConfig(
+                            executable,
+                            environment: baseEnvironment)
+                    guard supportsMCPConfig else {
+                        cont.resume(throwing: AmpBridgeError.mcpUnavailable(
+                            "The installed Amp CLI does not advertise --mcp-config, so Infinitty cannot safely inject its Chat tools."))
+                        return
+                    }
+                    let appSocketPath = baseEnvironment[
+                        "INFINITTY_CONTROL_SOCKET_OVERRIDE"]
+                        ?? AppControlServer.ownSocketPath
+                    guard let mcpJSON = MCPConfiguration.ampMCPJSON(
+                        binaryPath: mcpExecutable.path,
+                        appSocketPath: appSocketPath,
+                        profile: .workspaceChat,
+                        assistantScopeID: conversationID) else {
+                        cont.resume(throwing: AmpBridgeError.mcpUnavailable(
+                            "Infinitty could not encode the MCP configuration for Amp."))
+                        return
+                    }
+                    arguments.insert(
+                        contentsOf: ["--mcp-config", mcpJSON],
+                        at: 0)
+                }
                 var permissionSettingsURL: URL?
                 if conversationID != nil,
                    !ProviderPermissionPolicy.allowsDangerBypass(
@@ -144,14 +188,17 @@ final class AmpBridge: @unchecked Sendable {
                 env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "")
                 env["NO_COLOR"] = "1"
                 env["TERM"] = "dumb"
-                if let conversationID,
-                   let permissionSettingsURL {
-                    env["AMP_SETTINGS_FILE"] = permissionSettingsURL.path
-                    env["INFINITTY_AMP_PERMISSION_HELPER"] = "1"
+                if let conversationID {
                     env["INFINITTY_ASSISTANT_SCOPE"] = conversationID
                     env["INFINITTY_APP_SOCKET"] = baseEnvironment[
                         "INFINITTY_CONTROL_SOCKET_OVERRIDE"]
                         ?? AppControlServer.ownSocketPath
+                    env["INFINITTY_MCP_PROFILE"] =
+                        AgentExecutionProfile.workspaceChat.rawValue
+                    if let permissionSettingsURL {
+                        env["AMP_SETTINGS_FILE"] = permissionSettingsURL.path
+                        env["INFINITTY_AMP_PERMISSION_HELPER"] = "1"
+                    }
                 }
                 process.environment = env
 
@@ -343,6 +390,41 @@ final class AmpBridge: @unchecked Sendable {
         if !assistantText.isEmpty { return assistantText }
         return resultText.isEmpty ? nil : resultText
     }
+
+    static func advertisesMCPConfig(in helpText: String) -> Bool {
+        helpText.range(
+            of: #"(^|\s)--mcp-config(?:\s|=|<|$)"#,
+            options: .regularExpression) != nil
+    }
+
+    private static func executableAdvertisesMCPConfig(
+        _ executable: URL,
+        environment: [String: String]
+    ) -> Bool {
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = ["--help"]
+        process.standardInput = FileHandle.nullDevice
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = output
+        var env = environment
+        env["NO_COLOR"] = "1"
+        env["TERM"] = "dumb"
+        process.environment = env
+        do {
+            try process.run()
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0,
+                  let help = String(data: data, encoding: .utf8) else {
+                return false
+            }
+            return advertisesMCPConfig(in: help)
+        } catch {
+            return false
+        }
+    }
 }
 
 /// Thread-safe stdout accumulator for one Amp process. It recognizes complete
@@ -447,6 +529,7 @@ private final class AmpTurnOutputCollector: @unchecked Sendable {
 enum AmpBridgeError: LocalizedError {
     case processUnavailable(String)
     case approvalUnavailable(String)
+    case mcpUnavailable(String)
     case executionFailed(status: Int32)
     case turnTimeout
     case maximumDurationExceeded
@@ -464,6 +547,8 @@ enum AmpBridgeError: LocalizedError {
         case .processUnavailable(let m):
             return m
         case .approvalUnavailable(let message):
+            return message
+        case .mcpUnavailable(let message):
             return message
         case .executionFailed(let status):
             return "Amp provider execution failed with status \(status)."

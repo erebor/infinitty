@@ -24,7 +24,7 @@ final class ScreenRecordingPermissionAssistant: PermissionAssistant {
     @MainActor
     @discardableResult
     func requestAccess() -> Bool {
-        VoiceComputerPermissionAccess.live.ensureScreenRecording()
+        VoiceComputerPermissionAccess.live.request(.screenRecording).granted
     }
 
     static func launchAction(environment: [String: String]) -> LaunchAction {

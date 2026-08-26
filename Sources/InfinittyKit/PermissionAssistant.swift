@@ -2,11 +2,9 @@ import AppKit
 
 /// Shared machinery behind the permission assistant panels.
 ///
-/// macOS has no API to request Full Disk Access or Screen Recording on the
-/// user's behalf — the only supported flow is to open the relevant System
-/// Settings pane and have the user add the app themselves. These panels open
-/// the pane and hand over a draggable copy of the bundle so the drop target
-/// is a single gesture away.
+/// Some privacy capabilities provide a request API and others only provide a
+/// Settings flow. These panels handle the latter part consistently and hand
+/// over the exact packaged app whose stable identity owns the TCC grant.
 class PermissionAssistant {
     enum LaunchAction: Equatable {
         case showExplicitly
@@ -81,7 +79,7 @@ class PermissionAssistant {
     }
 
     func show() {
-        NSWorkspace.shared.open(settingsURL)
+        openSettings()
 
         let appURL = Bundle.main.bundleURL
         let draggableURL = Self.isDraggableAppURL(appURL) ? appURL : nil
@@ -101,6 +99,11 @@ class PermissionAssistant {
         position(assistantPanel)
         assistantPanel.orderFrontRegardless()
         panel = assistantPanel
+    }
+
+    @discardableResult
+    func openSettings() -> Bool {
+        NSWorkspace.shared.open(settingsURL)
     }
 
     private func makePanel() -> NSPanel {

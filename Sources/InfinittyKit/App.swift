@@ -1,9 +1,27 @@
 import AppKit
+import CoreGraphics
 import InfinittyCommandCore
 
 private enum TerminalWindowRole {
     case standard
     case quickTerminal
+}
+
+private final class CanonicalAsyncResultBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Result<Any, Error>?
+
+    func set(_ value: Result<Any, Error>) {
+        lock.lock()
+        storage = value
+        lock.unlock()
+    }
+
+    func get() -> Result<Any, Error>? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
 }
 
 private struct PaneDragState {
@@ -340,8 +358,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var appCommandRevision: UInt64 = 0
     private var appCommandReplays:
         [String: (fingerprint: String, response: String)] = [:]
+    private var appCommandInFlight: [String: String] = [:]
     private var appCommandReplayOrder: [String] = []
     private static let maximumAppCommandReplays = 256
+    /// A native tab group is the canonical window resource. Keep its id on
+    /// every member tab so selecting another tab cannot change the window id.
+    private var canonicalWindowIDsByTab: [ObjectIdentifier: String] = [:]
+    private var nextCanonicalWindowID = 1
+    private var canonicalVoiceDesiredEnabled: Bool?
     private lazy var appInstanceRegistry = AppInstanceRegistry(
         instanceID: collaborationInstanceID,
         socketPath: appControl.path)
@@ -512,7 +536,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         launchCompleted = true
         watchConfigFile()
         configureQuickTerminalHotKey()
-        if config.mcpAutoRegister { _ = MCPConfiguration.registerIfNeeded() }
+        _ = MCPConfiguration.reconcileExternalInstallation(
+            enabled: config.mcpAutoRegister)
         configureSessionNotch()
         if config.notch { notch.show(display: config.notchDisplay) }
         if ProcessInfo.processInfo.environment["INFINITTY_SHOW_SETTINGS"] != nil {
@@ -2576,7 +2601,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     /// numeric terminal ids remain valid, while utility panes can be addressed
     /// by ledger id, Channel endpoint id, or browser id.
     private func controlPane(withHandle handle: String) -> NSView? {
-        if let terminalID = Int(handle),
+        let terminalHandle = handle.hasPrefix("terminal:")
+            ? String(handle.dropFirst("terminal:".count)) : handle
+        if let terminalID = Int(terminalHandle),
            let session = sessions.first(where: { $0.id == terminalID })
         {
             return session.view
@@ -2713,35 +2740,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         let splitPath = paneSplitPath(from: pane, to: root)
         guard !splitPath.isEmpty else { return }
 
-        // Resolve from the outer split inward so every descendant target uses
-        // the size it will actually have after its ancestors expand. Applying
-        // these positions synchronously is not displayed; it lets us capture
-        // one coherent final geometry before restoring the starting layout.
-        for (split, selectedIndex) in splitPath.reversed() {
-            let length = split.isVertical ? split.bounds.width : split.bounds.height
-            let positions = PaneLayoutController.maximizedDividerPositions(
-                length: length,
-                childCount: split.arrangedSubviews.count,
-                selectedIndex: selectedIndex,
-                collapsedExtent: 0,
-                dividerThickness: split.dividerThickness)
-            for (index, position) in positions.enumerated() {
-                split.setPosition(position, ofDividerAt: index)
-            }
-            root.layoutSubtreeIfNeeded()
-        }
-        let targets = splitPath.map { split, _ in
-            (
-                split,
-                split.arrangedSubviews.dropLast().map {
-                    split.isVertical ? $0.frame.maxX : $0.frame.maxY
-                }
-            )
-        }
-        PaneLayoutController.restoreDividerRatios(dividerRatios)
-        root.layoutSubtreeIfNeeded()
-
-        let orderedTargets = Array(targets.reversed())
+        let orderedTargets = maximizedPaneDividerTargets(
+            for: splitPath, rootSize: root.bounds.size)
         let collapsedViews = splitPath.flatMap { split, selectedIndex in
             split.arrangedSubviews.enumerated().compactMap { index, view in
                 index == selectedIndex ? nil : view
@@ -2780,6 +2780,31 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             branch = parent
         }
         return result
+    }
+
+    private func maximizedPaneDividerTargets(
+        for splitPath: [(split: NSSplitView, selectedIndex: Int)],
+        rootSize: NSSize
+    ) -> PaneLayoutController.DividerPositions {
+        var branchSize = rootSize
+        return splitPath.reversed().map { split, selectedIndex in
+            let childCount = split.arrangedSubviews.count
+            let length = split.isVertical ? branchSize.width : branchSize.height
+            let positions = PaneLayoutController.maximizedDividerPositions(
+                length: length,
+                childCount: childCount,
+                selectedIndex: selectedIndex,
+                collapsedExtent: 0,
+                dividerThickness: split.dividerThickness)
+            let dividerTotal = split.dividerThickness * CGFloat(max(childCount - 1, 0))
+            let selectedExtent = max(length - dividerTotal, 0)
+            if split.isVertical {
+                branchSize.width = selectedExtent
+            } else {
+                branchSize.height = selectedExtent
+            }
+            return (split, positions)
+        }
     }
 
     private func restorePaneZoom(containing session: TerminalSession, refocus: Bool) {
@@ -4678,9 +4703,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         channelPopover?.close()
     }
 
-    private func movePaneView(_ source: NSView, relativeTo target: NSView, zone: PaneDropZone) {
-        guard source !== target, let win = source.window, target.window === win else { return }
-        guard let root = paneLayoutHost(of: win, containing: source) else { return }
+    @discardableResult
+    private func movePaneView(
+        _ source: NSView, relativeTo target: NSView, zone: PaneDropZone
+    ) -> Bool {
+        guard source !== target, let win = source.window, target.window === win else {
+            return false
+        }
+        guard let root = paneLayoutHost(of: win, containing: source) else { return false }
         _ = PaneLayoutController.normalizeRoot(in: root)
         guard PaneLayoutController.rootInvariantHolds(in: root) else {
             PaneLog.log(
@@ -4688,7 +4718,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             recordPaneLedgerFailure(
                 in: win, paneID: paneLedgerPaneID(for: source),
                 reason: "pane-move-invalid-root", origin: "pane-drag")
-            return
+            return false
         }
         let beforePanes = paneLeafViews(in: win)
         let beforeIDs = Set(beforePanes.map(ObjectIdentifier.init))
@@ -4706,7 +4736,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             recordPaneLedgerFailure(
                 in: win, paneID: paneLedgerPaneID(for: source), reason: "pane-move-unchanged",
                 origin: "pane-drag")
-            return
+            return false
         }
         if let split = result.insertedSplit {
             win.contentView?.layoutSubtreeIfNeeded()
@@ -4763,6 +4793,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         refreshPets()
         updateTitle(for: win)
         refreshShortcutHints()
+        return moveIsValid
     }
 
     private func animatePaneReflow(
@@ -7371,10 +7402,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
 
         let fingerprint = canonicalFingerprint(request)
+        var reservedIdempotencyKey: String?
         if let idempotencyKey = request["idempotencyKey"] as? String,
            !idempotencyKey.isEmpty {
             appCommandStateLock.lock()
             let cached = appCommandReplays[idempotencyKey]
+            let inFlightFingerprint = appCommandInFlight[idempotencyKey]
+            if cached == nil && inFlightFingerprint == nil {
+                appCommandInFlight[idempotencyKey] = fingerprint
+                reservedIdempotencyKey = idempotencyKey
+            }
             appCommandStateLock.unlock()
             if let cached {
                 guard cached.fingerprint == fingerprint else {
@@ -7388,6 +7425,27 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                             remediation: "Reuse the original payload or choose a new idempotency key."))
                 }
                 return canonicalResponseMarkingReplay(cached.response)
+            }
+            if let inFlightFingerprint {
+                return canonicalCommandResponse(
+                    requestID: requestID,
+                    revision: currentAppCommandRevision(),
+                    results: [], partial: false,
+                    error: canonicalError(
+                        code: inFlightFingerprint == fingerprint
+                            ? "IDEMPOTENCY_IN_FLIGHT" : "IDEMPOTENCY_CONFLICT",
+                        category: "conflict",
+                        message: inFlightFingerprint == fingerprint
+                            ? "That idempotent command is already executing."
+                            : "That idempotency key is executing with different input.",
+                        remediation: "Wait for the in-flight request to finish, then retry."))
+            }
+        }
+        defer {
+            if let reservedIdempotencyKey {
+                appCommandStateLock.lock()
+                appCommandInFlight.removeValue(forKey: reservedIdempotencyKey)
+                appCommandStateLock.unlock()
             }
         }
 
@@ -7412,6 +7470,46 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                         message: "Infinitty state changed after the caller inspected it.",
                         remediation: "Inspect current state and retry with the new revision."))
             }
+            if let expectedPane = preconditions["focusedPaneId"] as? String {
+                let actualPane = onMain { self.canonicalFocusedPaneID() }
+                if actualPane != expectedPane {
+                    return canonicalCommandResponse(
+                        requestID: requestID, revision: currentAppCommandRevision(),
+                        results: [], partial: false,
+                        error: canonicalError(
+                            code: "FOCUS_MISMATCH", category: "precondition",
+                            message: "The focused pane no longer matches the inspected pane.",
+                            remediation: "Inspect pane state and retry with the current focused pane id."))
+                }
+            }
+            if let expectedURL = preconditions["currentURL"] as? String {
+                let actualURL = onMain { self.canonicalFocusedBrowserURL() }
+                if actualURL != expectedURL {
+                    return canonicalCommandResponse(
+                        requestID: requestID, revision: currentAppCommandRevision(),
+                        results: [], partial: false,
+                        error: canonicalError(
+                            code: "URL_MISMATCH", category: "precondition",
+                            message: "The focused browser URL no longer matches the inspected URL.",
+                            remediation: "Inspect browser state and retry with the current URL."))
+                }
+            }
+            if let revisions = preconditions["resourceRevisions"] as? [String: Any] {
+                let current = currentAppCommandRevision()
+                for (resourceID, value) in revisions {
+                    guard let expected = value as? NSNumber,
+                          onMain({ self.canonicalResourceExists(resourceID) }) == true,
+                          expected.uint64Value == current else {
+                        return canonicalCommandResponse(
+                            requestID: requestID, revision: current,
+                            results: [], partial: false,
+                            error: canonicalError(
+                                code: "STALE_RESOURCE", category: "precondition",
+                                message: "Resource \(resourceID) is missing or changed.",
+                                remediation: "Inspect the resource and retry with the current revision."))
+                    }
+                }
+            }
         }
 
         let continueOnError = typedRequest.execution?.failureMode == .continue
@@ -7433,7 +7531,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             }
             let execution: CanonicalActionExecution
             if dryRun {
-                execution = (["dryRun": true, "operation": operation], nil, false)
+                execution = validateCanonicalAction(
+                    operation: operation, arguments: arguments)
+            } else if InfinittyCommandOperationCatalog.operation(named: operation)?
+                .effects.requiresApproval == true,
+                ProviderPermissionPolicy.mode.automaticDecision == nil
+            {
+                execution = (nil, canonicalError(
+                    code: "APPROVAL_REQUIRED", category: "permission",
+                    message: "\(operation) requires explicit user approval.",
+                    remediation: "Approve this action in an Infinitty Chat or use an auto-approved permission mode."), false)
             } else {
                 execution = executeCanonicalAction(
                     operation: operation, arguments: arguments)
@@ -7500,16 +7607,197 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             return (onMain { self.canonicalWindowSnapshot() } ?? [], nil, false)
         case "tab.list":
             return (onMain { self.canonicalTabSnapshot() } ?? [], nil, false)
+        case "window.focus":
+            guard let windowID = requiredHandle(["windowId", "window"]) else {
+                return missing("windowId")
+            }
+            return onMain { () -> CanonicalActionExecution in
+                guard let member = self.canonicalWindow(withID: windowID) else {
+                    return self.canonicalResourceNotFound("window", id: windowID)
+                }
+                let selected = self.selectedTabWindow(for: member)
+                let changed = NSApp.keyWindow !== selected || !selected.isVisible
+                self.selectTabWindow(selected, from: member)
+                selected.makeKeyAndOrderFront(nil)
+                self.updateRendererVisibility(in: selected)
+                return (["windowId": windowID, "focused": true], nil, changed)
+            } ?? (nil, canonicalTimeoutError(), false)
+        case "window.minimize":
+            guard let windowID = requiredHandle(["windowId", "window"]) else {
+                return missing("windowId")
+            }
+            guard let requested = arguments["minimized"] as? Bool else {
+                return missing("minimized")
+            }
+            return onMain { () -> CanonicalActionExecution in
+                guard let member = self.canonicalWindow(withID: windowID) else {
+                    return self.canonicalResourceNotFound("window", id: windowID)
+                }
+                let selected = self.selectedTabWindow(for: member)
+                let changed = selected.isMiniaturized != requested
+                if changed {
+                    requested ? selected.miniaturize(nil) : selected.deminiaturize(nil)
+                }
+                return (["windowId": windowID, "minimized": requested], nil, changed)
+            } ?? (nil, canonicalTimeoutError(), false)
+        case "window.geometry", "window.geometry_set":
+            guard let windowID = requiredHandle(["windowId", "window"]) else {
+                return missing("windowId")
+            }
+            guard let requestedFrame = canonicalRequestedFrame(arguments) else {
+                return (nil, canonicalError(
+                    code: "INVALID_FRAME", category: "validation",
+                    message: "frame must contain finite x, y, width, and height values; width and height must be positive.",
+                    field: "frame"), false)
+            }
+            return onMain { () -> CanonicalActionExecution in
+                guard let member = self.canonicalWindow(withID: windowID) else {
+                    return self.canonicalResourceNotFound("window", id: windowID)
+                }
+                let window = self.selectedTabWindow(for: member)
+                let changed = !NSEqualRects(window.frame, requestedFrame)
+                if changed { window.setFrame(requestedFrame, display: true) }
+                return ([
+                    "windowId": windowID,
+                    "frame": self.canonicalFrame(window.frame),
+                ], nil, changed)
+            } ?? (nil, canonicalTimeoutError(), false)
+        case "window.close":
+            guard let windowID = requiredHandle(["windowId", "window"]) else {
+                return missing("windowId")
+            }
+            return onMain { () -> CanonicalActionExecution in
+                guard let member = self.canonicalWindow(withID: windowID) else {
+                    return self.canonicalResourceNotFound("window", id: windowID)
+                }
+                let tabs = self.tabWindows(for: member)
+                tabs.forEach { $0.performClose(nil) }
+                let remaining = tabs.filter(\.isVisible).count
+                guard remaining == 0 else {
+                    return (nil, self.canonicalError(
+                        code: "CLOSE_VETOED", category: "permission",
+                        message: "The window close was not approved.",
+                        remediation: "Approve the running-process close prompt and retry."), false)
+                }
+                return (["windowId": windowID, "closed": true], nil, true)
+            } ?? (nil, canonicalTimeoutError(), false)
+        case "tab.select":
+            guard let tabID = requiredHandle(["tabId", "tab"]) else {
+                return missing("tabId")
+            }
+            return onMain { () -> CanonicalActionExecution in
+                guard let tab = self.canonicalTab(withID: tabID) else {
+                    return self.canonicalResourceNotFound("tab", id: tabID)
+                }
+                let changed = self.selectedTabWindow(for: tab) !== tab
+                    || NSApp.keyWindow !== tab
+                self.selectTabWindow(tab, from: tab)
+                tab.makeKeyAndOrderFront(nil)
+                self.updateRendererVisibility(in: tab)
+                return (self.canonicalTabDescriptor(tab, selected: true), nil, changed)
+            } ?? (nil, canonicalTimeoutError(), false)
+        case "tab.rename":
+            guard let tabID = requiredHandle(["tabId", "tab"]) else {
+                return missing("tabId")
+            }
+            guard let rawTitle = arguments["title"] as? String else {
+                return missing("title")
+            }
+            let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else {
+                return (nil, canonicalError(
+                    code: "INVALID_TITLE", category: "validation",
+                    message: "title must not be empty.", field: "title"), false)
+            }
+            return onMain { () -> CanonicalActionExecution in
+                guard let tab = self.canonicalTab(withID: tabID) else {
+                    return self.canonicalResourceNotFound("tab", id: tabID)
+                }
+                let changed = self.titleOverrides[ObjectIdentifier(tab)] != title
+                if changed {
+                    self.titleOverrides[ObjectIdentifier(tab)] = title
+                    self.updateTitle(for: tab)
+                    self.refreshTabStrips(in: tab)
+                }
+                return (self.canonicalTabDescriptor(
+                    tab, selected: self.selectedTabWindow(for: tab) === tab), nil, changed)
+            } ?? (nil, canonicalTimeoutError(), false)
+        case "tab.pin", "tab.unpin":
+            guard let tabID = requiredHandle(["tabId", "tab"]) else {
+                return missing("tabId")
+            }
+            let requested = operation == "tab.pin"
+            return onMain { () -> CanonicalActionExecution in
+                guard let tab = self.canonicalTab(withID: tabID) else {
+                    return self.canonicalResourceNotFound("tab", id: tabID)
+                }
+                let key = ObjectIdentifier(tab)
+                let current = self.tabPins[key] != nil
+                if current != requested {
+                    if requested {
+                        self.tabPins[key] = TerminalTabStripView.Pin(
+                            icon: "pin.fill",
+                            color: self.tabTints[key] ?? CodePalette.paneFocusAccent)
+                    } else {
+                        self.tabPins.removeValue(forKey: key)
+                    }
+                    self.refreshTabStrips(in: tab)
+                }
+                return (["tabId": tabID, "pinned": requested], nil,
+                        current != requested)
+            } ?? (nil, canonicalTimeoutError(), false)
+        case "tab.close":
+            guard let tabID = requiredHandle(["tabId", "tab"]) else {
+                return missing("tabId")
+            }
+            return onMain { () -> CanonicalActionExecution in
+                guard let tab = self.canonicalTab(withID: tabID) else {
+                    return self.canonicalResourceNotFound("tab", id: tabID)
+                }
+                tab.performClose(nil)
+                guard !tab.isVisible else {
+                    return (nil, self.canonicalError(
+                        code: "CLOSE_VETOED", category: "permission",
+                        message: "The tab close was not approved."), false)
+                }
+                return (["tabId": tabID, "closed": true], nil, true)
+            } ?? (nil, canonicalTimeoutError(), false)
         case "pane.focus":
-            guard let pane = requiredHandle(["paneId", "pane"]) else {
+            guard let paneID = requiredHandle(["paneId", "pane"]) else {
                 return missing("paneId")
             }
-            return legacy("focus \(pane)", changed: true)
+            return onMain { () -> CanonicalActionExecution in
+                guard let pane = self.controlPane(withHandle: paneID),
+                      let window = pane.window else {
+                    return self.canonicalResourceNotFound("pane", id: paneID)
+                }
+                let changed = window.firstResponder !== pane || NSApp.keyWindow !== window
+                window.makeKeyAndOrderFront(nil)
+                window.makeFirstResponder(pane)
+                self.updatePaneSelection(in: window, focused: pane)
+                return (["paneId": paneID, "focused": true], nil, changed)
+            } ?? (nil, canonicalTimeoutError(), false)
         case "pane.close":
-            guard let pane = requiredHandle(["paneId", "pane"]) else {
+            guard let paneID = requiredHandle(["paneId", "pane"]) else {
                 return missing("paneId")
             }
-            return legacy("close \(pane)", changed: true)
+            return onMain { () -> CanonicalActionExecution in
+                guard let pane = self.controlPane(withHandle: paneID),
+                      let window = pane.window else {
+                    return self.canonicalResourceNotFound("pane", id: paneID)
+                }
+                if let session = self.sessions.first(where: { $0.view === pane }) {
+                    session.terminate()
+                } else if let utility = pane as? UtilityPaneView,
+                          let record = self.utilityRecord(forPane: utility) {
+                    self.closeUtilityPanel(record, in: window)
+                } else {
+                    return (nil, self.canonicalError(
+                        code: "CLOSE_UNSUPPORTED", category: "state",
+                        message: "This pane cannot be closed independently."), false)
+                }
+                return (["paneId": paneID, "closeRequested": true], nil, true)
+            } ?? (nil, canonicalTimeoutError(), false)
         case "pane.split":
             guard let pane = requiredHandle(["paneId", "pane"]) else {
                 return missing("paneId")
@@ -7522,6 +7810,36 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                     field: "direction"), false)
             }
             return legacy("split \(pane) \(direction)", changed: true)
+        case "pane.rename":
+            guard let paneID = requiredHandle(["paneId", "pane"]) else {
+                return missing("paneId")
+            }
+            guard let rawTitle = arguments["title"] as? String else {
+                return missing("title")
+            }
+            let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else {
+                return (nil, canonicalError(
+                    code: "INVALID_TITLE", category: "validation",
+                    message: "title must not be empty.", field: "title"), false)
+            }
+            return onMain { () -> CanonicalActionExecution in
+                guard let pane = self.controlPane(withHandle: paneID) else {
+                    return self.canonicalResourceNotFound("pane", id: paneID)
+                }
+                guard let session = self.sessions.first(where: { $0.view === pane }) else {
+                    return (nil, self.canonicalError(
+                        code: "RENAME_UNSUPPORTED", category: "state",
+                        message: "Only terminal panes currently support custom names."), false)
+                }
+                let changed = session.paneTitleOverride != title
+                if changed {
+                    session.paneTitleOverride = title
+                    session.view.paneTitle = self.paneHeaderTitle(for: session)
+                    self.updateCollaborationMembership(for: session.view)
+                }
+                return (["paneId": paneID, "title": title], nil, changed)
+            } ?? (nil, canonicalTimeoutError(), false)
         case "pane.open", "pane.create":
             return canonicalOpenPane(arguments)
         case "pane.zoom", "pane.zoom_set":
@@ -7539,10 +7857,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                         remediation: "Call pane.list and retry with a live id."), false)
                 }
                 let isZoomed = self.paneZoomStates[ObjectIdentifier(root)] != nil
-                let requested = arguments["zoomed"] as? Bool ?? !isZoomed
+                guard let requested = arguments["zoomed"] as? Bool else {
+                    return self.missingCanonicalField(
+                        "zoomed", operation: operation)
+                }
                 if requested != isZoomed { self.togglePaneZoom(for: pane) }
-                return (["paneId": paneID, "zoomed": requested], nil,
-                        requested != isZoomed)
+                let actual = self.paneZoomStates[ObjectIdentifier(root)] != nil
+                guard actual == requested else {
+                    return (nil, self.canonicalError(
+                        code: "ZOOM_UNAVAILABLE", category: "state",
+                        message: "The pane cannot enter the requested zoom state.",
+                        remediation: "Zoom requires a pane in a multi-pane layout."), false)
+                }
+                return (["paneId": paneID, "zoomed": actual], nil, actual != isZoomed)
             }
             return outcome ?? (nil, canonicalTimeoutError(), false)
         case "pane.move":
@@ -7572,8 +7899,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 guard let source = self.controlPane(withHandle: paneID),
                       let target = self.controlPane(withHandle: targetID),
                       source.window === target.window else { return false }
-                self.movePaneView(source, relativeTo: target, zone: zone)
-                return true
+                return self.movePaneView(source, relativeTo: target, zone: zone)
             }
             return moved == true
                 ? (["paneId": paneID, "relativeTo": targetID, "zone": zoneName], nil, true)
@@ -7591,30 +7917,79 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                     code: "INVALID_RATIO", category: "validation",
                     message: "ratio must be between 0.1 and 0.9.", field: "ratio"), false)
             }
-            let resized = onMain { () -> Bool in
+            let resized = onMain { () -> (Bool, Bool) in
                 guard let pane = self.controlPane(withHandle: paneID),
                       let split = pane.superview as? NSSplitView,
                       let index = split.arrangedSubviews.firstIndex(where: { $0 === pane }),
-                      split.arrangedSubviews.count == 2 else { return false }
+                      split.arrangedSubviews.count == 2 else { return (false, false) }
                 split.layoutSubtreeIfNeeded()
                 let length = split.isVertical ? split.bounds.width : split.bounds.height
-                guard length > 0 else { return false }
+                guard length > 0 else { return (false, false) }
+                let currentPosition = split.isVertical
+                    ? split.arrangedSubviews[0].frame.width
+                    : split.arrangedSubviews[0].frame.height
+                let requestedPosition = index == 0
+                    ? length * ratio : length * (1 - ratio)
+                let changed = abs(currentPosition - requestedPosition) > 0.5
+                if !changed { return (true, false) }
                 split.setPosition(
-                    index == 0 ? length * ratio : length * (1 - ratio),
+                    requestedPosition,
                     ofDividerAt: 0)
-                return true
+                return (true, true)
             }
-            return resized == true
-                ? (["paneId": paneID, "ratio": ratio], nil, true)
+            return resized?.0 == true
+                ? (["paneId": paneID, "ratio": ratio], nil, resized?.1 == true)
                 : (nil, canonicalError(
                     code: "RESIZE_FAILED", category: "state",
                     message: "The pane is not in a resizable two-pane split."), false)
         case "window.open", "window.create":
-            let cwd = arguments["cwd"] as? String ?? ""
-            return legacy(cwd.isEmpty ? "new-window" : "new-window \(cwd)", changed: true)
+            let cwd = (arguments["cwd"] as? String)?.nilIfBlank
+            return onMain { () -> CanonicalActionExecution in
+                let session = self.openWindow(cwd: cwd)
+                guard let window = session.view.window else {
+                    return (nil, self.canonicalError(
+                        code: "WINDOW_CREATE_FAILED", category: "state",
+                        message: "The terminal window was created without a live AppKit window."), false)
+                }
+                return (self.canonicalWindowDescriptor(for: window), nil, true)
+            } ?? (nil, canonicalTimeoutError(), false)
         case "tab.open", "tab.create":
-            let cwd = arguments["cwd"] as? String ?? ""
-            return legacy(cwd.isEmpty ? "new-tab" : "new-tab \(cwd)", changed: true)
+            let cwd = (arguments["cwd"] as? String)?.nilIfBlank
+            let requestedWindowID = requiredHandle(["windowId", "window"])
+            return onMain { () -> CanonicalActionExecution in
+                let host: NSWindow?
+                if let requestedWindowID {
+                    guard let resolved = self.canonicalWindow(withID: requestedWindowID) else {
+                        return self.canonicalResourceNotFound(
+                            "window", id: requestedWindowID)
+                    }
+                    host = resolved
+                } else {
+                    host = self.standardKeyWindow()
+                        ?? NSApp.windows.first(where: {
+                            $0.tabbingIdentifier == "infinitty"
+                                && $0 !== self.quickTerminal.window
+                        })
+                }
+                guard let host, self.canUseNativeWindowTabs else {
+                    let session = self.openWindow(cwd: cwd)
+                    guard let window = session.view.window else {
+                        return (nil, self.canonicalError(
+                            code: "TAB_CREATE_FAILED", category: "state",
+                            message: "The terminal tab could not be created."), false)
+                    }
+                    return (self.canonicalTabDescriptor(window, selected: true), nil, true)
+                }
+                let (window, session) = self.makeTerminalWindow(cwd: cwd)
+                host.addTabbedWindow(window, ordered: .above)
+                self.recordPaneLedgerNote(
+                    in: window, reason: "tab-joined", origin: "canonical-tab-create")
+                window.makeKeyAndOrderFront(nil)
+                session.launch()
+                self.updateRendererVisibility(in: host)
+                self.refreshTabStrips(in: window)
+                return (self.canonicalTabDescriptor(window, selected: true), nil, true)
+            } ?? (nil, canonicalTimeoutError(), false)
         case "terminal.run":
             guard let pane = requiredHandle(["paneId", "pane"]) else {
                 return missing("paneId")
@@ -7630,6 +8005,34 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             guard let text = arguments["text"] as? String else { return missing("text") }
             let submit = arguments["submit"] as? Bool ?? true
             return legacy("\(submit ? "send-line" : "send") \(pane) \(text)", changed: true)
+        case "terminal.cancel":
+            guard let paneID = requiredHandle(["paneId", "pane"]) else {
+                return missing("paneId")
+            }
+            return onMain { () -> CanonicalActionExecution in
+                guard let session = self.canonicalTerminalSession(withHandle: paneID) else {
+                    return self.canonicalResourceNotFound("terminal pane", id: paneID)
+                }
+                guard let queue = self.runQueues[session.id], !queue.isEmpty else {
+                    return (["paneId": paneID, "cancelled": false], nil, false)
+                }
+                let count = queue.count
+                queue.cancelAll()
+                self.runQueues.removeValue(forKey: session.id)
+                session.pty.write([0x03])
+                return (["paneId": paneID, "cancelled": true, "count": count], nil, true)
+            } ?? (nil, canonicalTimeoutError(), false)
+        case "terminal.reset":
+            guard let paneID = requiredHandle(["paneId", "pane"]) else {
+                return missing("paneId")
+            }
+            return onMain { () -> CanonicalActionExecution in
+                guard let session = self.canonicalTerminalSession(withHandle: paneID) else {
+                    return self.canonicalResourceNotFound("terminal pane", id: paneID)
+                }
+                session.view.resetTerminal(nil)
+                return (["paneId": paneID, "reset": true], nil, true)
+            } ?? (nil, canonicalTimeoutError(), false)
         case "terminal.screen", "terminal.capture":
             guard let pane = requiredHandle(["paneId", "pane"]) else {
                 return missing("paneId")
@@ -7639,7 +8042,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             guard let pane = requiredHandle(["paneId", "pane"]) else {
                 return missing("paneId")
             }
-            return legacy("history \(pane) \(arguments["lines"] as? Int ?? 100)", changed: false)
+            let lines = arguments["lines"] as? Int ?? 100
+            guard (1...10_000).contains(lines) else {
+                return (nil, canonicalError(
+                    code: "INVALID_LINES", category: "validation",
+                    message: "lines must be between 1 and 10000.", field: "lines"), false)
+            }
+            return legacy("history \(pane) \(lines)", changed: false)
         case "terminal.last_output":
             guard let pane = requiredHandle(["paneId", "pane"]) else {
                 return missing("paneId")
@@ -7658,43 +8067,208 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         case "presence.activity", "presence.activity_show":
             guard let text = arguments["text"] as? String else { return missing("text") }
             return legacy("activity \(text)", changed: true)
-        case "presence.cursor", "presence.cursor_set":
-            guard let data = try? JSONSerialization.data(withJSONObject: arguments),
-                  let json = String(data: data, encoding: .utf8) else {
-                return (nil, canonicalError(
-                    code: "INVALID_CURSOR", category: "validation",
-                    message: "Cursor arguments could not be encoded."), false)
+        case "presence.cursor", "presence.cursor_set", "presence.cursor_remove":
+            var adapted = arguments
+            if operation == "presence.cursor_remove" { adapted["action"] = "remove" }
+            return onMain { () -> CanonicalActionExecution in
+                let result = MainActor.assumeIsolated {
+                    self.performAgentCursorOperation(adapted)
+                }
+                if result["ok"] as? Bool == false {
+                    return (nil, self.canonicalError(
+                        code: "CURSOR_OPERATION_FAILED", category: "state",
+                        message: result["error"] as? String
+                            ?? "The cursor operation failed."), false)
+                }
+                return (result, nil, true)
+            } ?? (nil, canonicalTimeoutError(), false)
+        case "presence.annotation_add", "presence.annotation_clear":
+            return canonicalSemanticExecution(changed: true) {
+                try await VoiceHub.shared.toolHandler
+                    .performSemanticPresenceOperation(operation, arguments: arguments)
             }
-            return legacy("cursor \(json)", changed: true)
+        case "pet.list", "system.pet_list":
+            return (onMain { self.canonicalPetSnapshot() }
+                ?? ["available": []], nil, false)
+        case "pet.select", "system.pet_select":
+            guard let rawName = arguments["name"] as? String else { return missing("name") }
+            let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let selected: String? = ["", "none", "off"].contains(name.lowercased())
+                ? nil : name
+            if let selected, Pet.resolveImagePath(selected) == nil {
+                return (nil, canonicalError(
+                    code: "PET_NOT_FOUND", category: "not_found",
+                    message: "No pet named \(selected) is installed.", field: "name"), false)
+            }
+            return onMain { self.applyCanonicalPetChange {
+                let changed = self.config.pet != selected
+                self.config.pet = selected
+                return changed
+            } } ?? (nil, canonicalTimeoutError(), false)
+        case "pet.visibility_set", "system.pet_visibility_set":
+            guard let rawVisibility = arguments["visibility"] as? String else {
+                return missing("visibility")
+            }
+            let visibility = rawVisibility.lowercased()
+            guard ["shown", "show", "hidden", "hide"].contains(visibility) else {
+                return (nil, canonicalError(
+                    code: "INVALID_VISIBILITY", category: "validation",
+                    message: "visibility must be shown or hidden.", field: "visibility"), false)
+            }
+            let hidden = visibility == "hidden" || visibility == "hide"
+            return onMain { self.applyCanonicalPetChange {
+                let changed = self.config.petHidden != hidden
+                self.config.petHidden = hidden
+                return changed
+            } } ?? (nil, canonicalTimeoutError(), false)
+        case "pet.placement_set", "system.pet_mode_set":
+            guard let mode = (arguments["mode"] as? String)?.lowercased() else {
+                return missing("mode")
+            }
+            guard ["window", "pane"].contains(mode) else {
+                return (nil, canonicalError(
+                    code: "INVALID_PET_MODE", category: "validation",
+                    message: "mode must be window or pane.", field: "mode"), false)
+            }
+            return onMain { self.applyCanonicalPetChange {
+                let changed = self.config.petMode != mode
+                self.config.petMode = mode
+                return changed
+            } } ?? (nil, canonicalTimeoutError(), false)
+        case "pet.scale_set", "system.pet_scale_set":
+            guard let scale = (arguments["scale"] as? NSNumber)?.doubleValue,
+                  (0.1...2.0).contains(scale) else {
+                return (nil, canonicalError(
+                    code: "INVALID_PET_SCALE", category: "validation",
+                    message: "scale must be between 0.1 and 2.0.", field: "scale"), false)
+            }
+            return onMain { self.applyCanonicalPetChange {
+                let value = CGFloat(scale)
+                let changed = abs(self.config.petScale - value) > 0.0001
+                self.config.petScale = value
+                return changed
+            } } ?? (nil, canonicalTimeoutError(), false)
         case "system.quick_terminal", "quick_terminal.visibility_set":
             let visibility = (arguments["visibility"] as? String ?? "toggle").lowercased()
-            let updated = onMain { () -> Bool in
+            let updated = onMain { () -> (valid: Bool, visible: Bool, changed: Bool) in
                 let visible = self.quickTerminal.window?.isVisible == true
                 switch visibility {
                 case "shown", "show": if !visible { self.quickTerminal.show() }
                 case "hidden", "hide": if visible { self.quickTerminal.hide() }
                 case "toggle": self.quickTerminal.toggle()
-                default: return false
+                default: return (false, visible, false)
                 }
-                return true
-            } ?? false
-            return updated
-                ? (["visibility": visibility], nil, true)
+                let actual = self.quickTerminal.window?.isVisible == true
+                return (true, actual, actual != visible)
+            } ?? (valid: false, visible: false, changed: false)
+            return updated.valid
+                ? (["visibility": updated.visible ? "shown" : "hidden"], nil,
+                   updated.changed)
                 : (nil, canonicalError(
                     code: "INVALID_VISIBILITY", category: "validation",
                     message: "visibility must be shown, hidden, or toggle.",
                     field: "visibility"), false)
+        case "system.settings_get":
+            let requestedKeys = arguments["keys"] as? [String]
+            return onMain { () -> CanonicalActionExecution in
+                let snapshot = self.canonicalSettingsSnapshot()
+                guard let requestedKeys else { return (snapshot, nil, false) }
+                let unknown = requestedKeys.filter { snapshot[$0] == nil }
+                guard unknown.isEmpty else {
+                    return (nil, self.canonicalError(
+                        code: "UNKNOWN_SETTING", category: "validation",
+                        message: "Unknown setting keys: \(unknown.joined(separator: ", ")).",
+                        field: "keys"), false)
+                }
+                return (Dictionary(uniqueKeysWithValues: requestedKeys.map {
+                    ($0, snapshot[$0]!)
+                }), nil, false)
+            } ?? (nil, canonicalTimeoutError(), false)
+        case "system.settings_set":
+            guard let values = (arguments["values"] as? [String: Any])
+                ?? (arguments["settings"] as? [String: Any]), !values.isEmpty else {
+                return missing("values")
+            }
+            return onMain {
+                self.applyCanonicalSettings(values)
+            } ?? (nil, canonicalTimeoutError(), false)
         case "system.settings.open", "system.settings_open":
-            _ = onMain { self.openSettings(nil) }
+            return onMain { () -> CanonicalActionExecution in
+                let wasVisible = self.settings?.window?.isVisible == true
+                self.openSettings(nil)
+                guard self.settings?.window?.isVisible == true else {
+                    return (nil, self.canonicalError(
+                        code: "SETTINGS_UNAVAILABLE", category: "state",
+                        message: "The Settings window could not be opened."), false)
+                }
+                return (["opened": true], nil, !wasVisible)
+            } ?? (nil, canonicalTimeoutError(), false)
+        case "system.about.open", "system.about_open":
+            _ = onMain { self.showAbout(nil) }
             return (["opened": true], nil, true)
+        case "system.permission.open", "system.permission_open",
+             "system.permission_status", "system.permission_request":
+            guard let rawPermission = arguments["permission"] as? String else {
+                return missing("permission")
+            }
+            var adapted = arguments
+            adapted["permission"] = rawPermission
+            let semanticOperation = operation.hasSuffix("status")
+                ? "system.permission_status"
+                : (operation.hasSuffix("request")
+                    ? "system.permission_request" : "system.permission_open")
+            return canonicalSemanticExecution(
+                changed: semanticOperation != "system.permission_status") {
+                try await VoiceHub.shared.toolHandler.performSemanticPermissionOperation(
+                    semanticOperation, arguments: adapted)
+            }
         case "system.config.reload", "system.config_reload":
             _ = onMain { self.reloadConfig() }
             return (["reloaded": true], nil, true)
         case "system.voice", "system.voice_set":
-            _ = onMain {
-                MainActor.assumeIsolated { self.toggleVoice(nil) }
+            guard let requested = arguments["enabled"] as? Bool else {
+                return missing("enabled")
             }
-            return (["toggled": true], nil, true)
+            return onMain { () -> CanonicalActionExecution in
+                MainActor.assumeIsolated {
+                    let hub = VoiceHub.shared
+                    hub.wire(to: self)
+                    hub.refreshComputerUseConfiguration()
+                    let previous = self.canonicalVoiceDesiredEnabled
+                        ?? hub.controller.isListening
+                    self.canonicalVoiceDesiredEnabled = requested
+                    guard previous != requested else {
+                        return (["desiredEnabled": requested], nil, false)
+                    }
+                    if requested {
+                        if VoiceSettingsStore.shared.cursorEnabled,
+                           let window = NSApp.keyWindow {
+                            FloatingCursorIntegration.installIn(window)
+                        }
+                        Task { @MainActor in
+                            do {
+                                try await hub.controller.startSession()
+                            } catch {
+                                self.canonicalVoiceDesiredEnabled = false
+                            }
+                        }
+                    } else {
+                        hub.controller.stopSession()
+                    }
+                    return ([
+                        "desiredEnabled": requested,
+                        "transition": requested ? "starting" : "stopped",
+                    ], nil, true)
+                }
+            } ?? (nil, canonicalTimeoutError(), false)
+        case "system.updates.check", "system.updates_check":
+            _ = onMain { self.checkForUpdates(nil) }
+            return (["checkStarted": true], nil, true)
+        case "system.app.quit", "system.app_quit":
+            _ = onMain {
+                DispatchQueue.main.async { NSApp.terminate(nil) }
+            }
+            return (["quitRequested": true], nil, true)
         default:
             return (nil, canonicalError(
                 code: "UNKNOWN_OPERATION", category: "validation",
@@ -7775,6 +8349,245 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 message: "Infinitty could not open the requested pane."), false)
     }
 
+    func executeCanonicalActionForTesting(
+        operation: String, arguments: [String: Any]
+    ) -> [String: Any] {
+        let execution = executeCanonicalAction(
+            operation: operation, arguments: arguments)
+        var result: [String: Any] = ["changed": execution.changed]
+        if let value = execution.value { result["data"] = value }
+        if let error = execution.error { result["error"] = error }
+        return result
+    }
+
+    func validateCanonicalActionForTesting(
+        operation: String, arguments: [String: Any]
+    ) -> [String: Any] {
+        let execution = validateCanonicalAction(
+            operation: operation, arguments: arguments)
+        var result: [String: Any] = ["changed": execution.changed]
+        if let value = execution.value { result["data"] = value }
+        if let error = execution.error { result["error"] = error }
+        return result
+    }
+
+    func handleCanonicalRequestForTesting(
+        _ request: InfinittyCommandRequest
+    ) throws -> [String: Any] {
+        let encoded = try InfinittyCommandCodec.encodeRequestBase64URL(request)
+        let response = handleCanonicalAppCommand(encoded)
+        let data = Data(response.utf8)
+        return try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
+    }
+
+    func canonicalWindowIDForTesting(_ tokens: [NSObject]) -> String {
+        canonicalWindowID(forTabKeys: tokens.map(ObjectIdentifier.init))
+    }
+
+    private func validateCanonicalAction(
+        operation: String, arguments: [String: Any]
+    ) -> CanonicalActionExecution {
+        guard canonicalHandledOperationNames.contains(operation) else {
+            return (nil, canonicalError(
+                code: "UNKNOWN_OPERATION", category: "validation",
+                message: "Unknown or unavailable Infinitty operation '\(operation)'.",
+                field: "op"), false)
+        }
+        func string(_ keys: [String]) -> String? {
+            for key in keys {
+                if let value = arguments[key] as? String, !value.isEmpty { return value }
+                if let value = arguments[key] as? Int { return String(value) }
+            }
+            return nil
+        }
+        func missing(_ field: String) -> CanonicalActionExecution {
+            missingCanonicalField(field, operation: operation)
+        }
+        func validTarget(
+            _ kind: String, keys: [String], resolver: @escaping (String) -> Bool
+        ) -> CanonicalActionExecution? {
+            guard let id = string(keys) else { return missing(keys[0]) }
+            guard onMain({ resolver(id) }) == true else {
+                return canonicalResourceNotFound(kind, id: id)
+            }
+            return nil
+        }
+
+        switch operation {
+        case "capabilities.list", "app.snapshot", "pane.list": break
+        case "window.create", "tab.create":
+            if let cwd = (arguments["cwd"] as? String)?.nilIfBlank,
+               !FileManager.default.fileExists(atPath: cwd) {
+                return (nil, canonicalError(
+                    code: "INVALID_DIRECTORY", category: "validation",
+                    message: "cwd does not exist.", field: "cwd"), false)
+            }
+            if operation == "tab.create", string(["windowId", "window"]) != nil,
+               let failure = validTarget("window", keys: ["windowId", "window"],
+                    resolver: { self.canonicalWindow(withID: $0) != nil }) {
+                return failure
+            }
+        case "window.focus", "window.minimize", "window.close", "window.geometry_set":
+            if let failure = validTarget("window", keys: ["windowId", "window"],
+                resolver: { self.canonicalWindow(withID: $0) != nil }) { return failure }
+            if operation == "window.minimize", arguments["minimized"] as? Bool == nil {
+                return missing("minimized")
+            }
+            if operation == "window.geometry_set",
+               canonicalRequestedFrame(arguments) == nil {
+                return (nil, canonicalError(
+                    code: "INVALID_FRAME", category: "validation",
+                    message: "frame must contain x, y, width, and height.",
+                    field: "frame"), false)
+            }
+        case "tab.select", "tab.pin", "tab.unpin", "tab.close":
+            if let failure = validTarget("tab", keys: ["tabId", "tab"],
+                resolver: { self.canonicalTab(withID: $0) != nil }) { return failure }
+        case "tab.rename":
+            if let failure = validTarget("tab", keys: ["tabId", "tab"],
+                resolver: { self.canonicalTab(withID: $0) != nil }) { return failure }
+            guard let title = (arguments["title"] as? String)?.nilIfBlank else {
+                return missing("title")
+            }
+            _ = title
+        case "pane.create":
+            let kind = (arguments["kind"] as? String ?? "terminal").lowercased()
+            guard ["terminal", "chat", "browser", "files", "changes"].contains(kind) else {
+                return (nil, canonicalError(
+                    code: "INVALID_PANE_KIND", category: "validation",
+                    message: "kind must be terminal, chat, browser, files, or changes.",
+                    field: "kind"), false)
+            }
+        case "pane.split", "pane.focus", "pane.close", "pane.move",
+             "pane.zoom_set", "pane.resize", "pane.rename":
+            if let failure = validTarget("pane", keys: ["paneId", "pane"],
+                resolver: { self.controlPane(withHandle: $0) != nil }) { return failure }
+            if operation == "pane.move" {
+                if let failure = validTarget("pane", keys: ["relativeTo", "targetPaneId"],
+                    resolver: { self.controlPane(withHandle: $0) != nil }) { return failure }
+            } else if operation == "pane.zoom_set",
+                      arguments["zoomed"] as? Bool == nil {
+                return missing("zoomed")
+            } else if operation == "pane.resize" {
+                guard let ratio = (arguments["ratio"] as? NSNumber)?.doubleValue,
+                      (0.1...0.9).contains(ratio) else {
+                    return (nil, canonicalError(
+                        code: "INVALID_RATIO", category: "validation",
+                        message: "ratio must be between 0.1 and 0.9.", field: "ratio"), false)
+                }
+            } else if operation == "pane.rename",
+                      (arguments["title"] as? String)?.nilIfBlank == nil {
+                return missing("title")
+            }
+        case "terminal.capture", "terminal.history", "terminal.last_output",
+             "terminal.last_command", "terminal.exit_code", "terminal.cancel",
+             "terminal.reset", "terminal.send", "terminal.run":
+            if let failure = validTarget("terminal pane", keys: ["paneId", "pane"],
+                resolver: { self.canonicalTerminalSession(withHandle: $0) != nil }) {
+                return failure
+            }
+            if operation == "terminal.run",
+               (arguments["command"] as? String)?.isEmpty != false {
+                return missing("command")
+            }
+            if operation == "terminal.send", arguments["text"] as? String == nil {
+                return missing("text")
+            }
+        case "quick_terminal.visibility_set":
+            let value = (arguments["visibility"] as? String ?? "toggle").lowercased()
+            guard ["shown", "show", "hidden", "hide", "toggle"].contains(value) else {
+                return (nil, canonicalError(
+                    code: "INVALID_VISIBILITY", category: "validation",
+                    message: "visibility must be shown, hidden, or toggle.",
+                    field: "visibility"), false)
+            }
+        case "presence.activity_show":
+            if arguments["text"] as? String == nil { return missing("text") }
+        case "presence.cursor_set", "presence.cursor_remove":
+            guard arguments["agent_id"] as? String != nil
+                    || arguments["agentId"] as? String != nil else {
+                return missing("agent_id")
+            }
+        case "presence.annotation_add", "presence.annotation_clear": break
+        case "system.settings_get":
+            if let keys = arguments["keys"] as? [String] {
+                let known = Set(canonicalSettingsSnapshot().keys)
+                if let unknown = keys.first(where: { !known.contains($0) }) {
+                    return (nil, canonicalError(
+                        code: "UNKNOWN_SETTING", category: "validation",
+                        message: "Unknown setting key \(unknown).", field: "keys"), false)
+                }
+            } else if arguments["keys"] != nil {
+                return (nil, canonicalError(
+                    code: "INVALID_SETTING_KEYS", category: "validation",
+                    message: "keys must be an array of strings.", field: "keys"), false)
+            }
+        case "system.settings_set":
+            guard let values = (arguments["values"] as? [String: Any])
+                    ?? (arguments["settings"] as? [String: Any]), !values.isEmpty else {
+                return missing("values")
+            }
+            let validation = applyCanonicalSettings(values, persist: false)
+            if validation.error != nil { return validation }
+        case "system.pet_list": break
+        case "system.pet_select":
+            guard let name = arguments["name"] as? String else { return missing("name") }
+            if !["", "none", "off"].contains(name.lowercased()),
+               Pet.resolveImagePath(name) == nil {
+                return canonicalResourceNotFound("pet", id: name)
+            }
+        case "system.pet_visibility_set":
+            guard let value = (arguments["visibility"] as? String)?.lowercased(),
+                  ["shown", "show", "hidden", "hide"].contains(value) else {
+                return (nil, canonicalError(
+                    code: "INVALID_VISIBILITY", category: "validation",
+                    message: "visibility must be shown or hidden.",
+                    field: "visibility"), false)
+            }
+        case "system.pet_mode_set":
+            guard let value = (arguments["mode"] as? String)?.lowercased(),
+                  ["window", "pane"].contains(value) else {
+                return (nil, canonicalError(
+                    code: "INVALID_PET_MODE", category: "validation",
+                    message: "mode must be window or pane.", field: "mode"), false)
+            }
+        case "system.pet_scale_set":
+            guard let value = (arguments["scale"] as? NSNumber)?.doubleValue,
+                  (0.1...2).contains(value) else {
+                return (nil, canonicalError(
+                    code: "INVALID_PET_SCALE", category: "validation",
+                    message: "scale must be between 0.1 and 2.", field: "scale"), false)
+            }
+        case "system.permission_open", "system.permission_status",
+             "system.permission_request":
+            guard let permission = (arguments["permission"] as? String)?
+                .lowercased().replacingOccurrences(of: "-", with: "_") else {
+                return missing("permission")
+            }
+            guard ["screen", "screen_recording", "accessibility", "full_disk",
+                   "full_disk_access"].contains(permission) else {
+                return (nil, canonicalError(
+                    code: "INVALID_PERMISSION", category: "validation",
+                    message: "Unsupported permission.", field: "permission"), false)
+            }
+        case "system.voice_set":
+            if arguments["enabled"] as? Bool == nil { return missing("enabled") }
+        case "system.settings_open", "system.about_open", "system.config_reload",
+             "system.updates_check", "system.app_quit": break
+        default:
+            return (nil, canonicalError(
+                code: "UNKNOWN_OPERATION", category: "validation",
+                message: "Unknown or unavailable Infinitty operation '\(operation)'.",
+                field: "op"), false)
+        }
+        return ([
+            "dryRun": true,
+            "operation": operation,
+            "requiresApproval": InfinittyCommandOperationCatalog
+                .operation(named: operation)?.effects.requiresApproval == true,
+        ], nil, false)
+    }
+
     private func canonicalLegacyExecution(
         _ text: String, changed: Bool
     ) -> CanonicalActionExecution {
@@ -7789,14 +8602,269 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
            let value = try? JSONSerialization.jsonObject(with: data) {
             if let object = value as? [String: Any], object["ok"] as? Bool == false,
                let error = object["error"] as? [String: Any] {
-                var normalized = error
-                normalized["category"] = normalized["category"] ?? "state"
-                normalized["retryable"] = normalized["retryable"] ?? false
-                return (nil, normalized, false)
+                return (nil, canonicalError(
+                    code: error["code"] as? String ?? "COMMAND_FAILED",
+                    category: error["category"] as? String ?? "state",
+                    message: error["message"] as? String ?? "The command failed.",
+                    field: error["field"] as? String,
+                    remediation: error["remediation"] as? String), false)
             }
             return (value, nil, changed)
         }
         return (text, nil, changed)
+    }
+
+    private func canonicalSemanticExecution(
+        changed: Bool,
+        _ operation: @escaping @MainActor () async throws -> Any
+    ) -> CanonicalActionExecution {
+        guard !Thread.isMainThread else {
+            return (nil, canonicalError(
+                code: "ASYNC_OPERATION_UNAVAILABLE", category: "state",
+                message: "This semantic operation cannot synchronously block AppKit.",
+                remediation: "Invoke it through the Infinitty app-control transport."), false)
+        }
+        let box = CanonicalAsyncResultBox()
+        let completed = DispatchSemaphore(value: 0)
+        Task { @MainActor in
+            do { box.set(.success(try await operation())) }
+            catch { box.set(.failure(error)) }
+            completed.signal()
+        }
+        guard completed.wait(timeout: .now() + 15) == .success,
+              let result = box.get() else {
+            return (nil, canonicalTimeoutError(), false)
+        }
+        switch result {
+        case .success(let value):
+            if let text = value as? String, text.hasPrefix("Error:") {
+                return (nil, canonicalError(
+                    code: "SEMANTIC_OPERATION_FAILED", category: "state",
+                    message: String(text.dropFirst("Error:".count))
+                        .trimmingCharacters(in: .whitespaces)), false)
+            }
+            return (value, nil, changed)
+        case .failure(let error):
+            return (nil, canonicalError(
+                code: "SEMANTIC_OPERATION_FAILED", category: "state",
+                message: error.localizedDescription), false)
+        }
+    }
+
+    private func canonicalPetSnapshot() -> [String: Any] {
+        var names = Set<String>()
+        if Pet.resolveImagePath("infinitty") != nil { names.insert("infinitty") }
+        let codexHome = ProcessInfo.processInfo.environment["CODEX_HOME"]
+            ?? NSString(string: "~/.codex").expandingTildeInPath
+        let directory = URL(fileURLWithPath: codexHome, isDirectory: true)
+            .appendingPathComponent("pets", isDirectory: true)
+        if let entries = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]) {
+            for entry in entries where Pet.resolveImagePath(entry.path) != nil {
+                names.insert(entry.lastPathComponent)
+            }
+        }
+        return [
+            "available": names.sorted(),
+            "selected": config.pet ?? NSNull(),
+            "visibility": config.petHidden ? "hidden" : "shown",
+            "mode": config.petMode,
+            "scale": Double(config.petScale),
+        ]
+    }
+
+    private func applyCanonicalPetChange(
+        _ mutate: () -> Bool
+    ) -> CanonicalActionExecution {
+        let previous = config
+        let changed = mutate()
+        guard changed else { return (canonicalPetSnapshot(), nil, false) }
+        do {
+            try config.saveAll()
+            refreshPets()
+            return (canonicalPetSnapshot(), nil, true)
+        } catch {
+            config = previous
+            return (nil, canonicalError(
+                code: "SETTINGS_WRITE_FAILED", category: "state",
+                message: error.localizedDescription,
+                remediation: "Check config file permissions and retry."), false)
+        }
+    }
+
+    private func canonicalSettingsSnapshot() -> [String: Any] {
+        func optional(_ value: String?) -> Any { value ?? NSNull() }
+        func color(_ value: UInt32?) -> Any {
+            value.map { String(format: "#%06X", $0) } ?? NSNull()
+        }
+        return [
+            "font_name": optional(config.fontName),
+            "font_style": optional(config.fontStyle),
+            "font_thicken": config.fontThicken,
+            "font_size": Double(config.fontSize), "margin": Double(config.margin),
+            "line_spacing": Double(config.lineSpacing), "kerning": Double(config.kerning),
+            "cell_width_extra": Double(config.cellWidthExtra),
+            "cell_height_extra": Double(config.cellHeightExtra),
+            "foreground": color(config.foreground), "background": color(config.background),
+            "cursor_color": color(config.cursorColor),
+            "selection_background": color(config.selectionBackground),
+            "accent_color": color(config.accentColor),
+            "interface_font_name": optional(config.interfaceFontName),
+            "interface_font_style": optional(config.interfaceFontStyle),
+            "interface_font_size": Double(config.interfaceFontSize),
+            "traffic_lights": config.trafficLights,
+            "pet": optional(config.pet), "pet_scale": Double(config.petScale),
+            "pet_mode": config.petMode, "pet_hidden": config.petHidden,
+            "background_opacity": Double(config.backgroundOpacity),
+            "background_blur_radius": Double(config.backgroundBlurRadius),
+            "notch": config.notch, "notch_display": config.notchDisplay,
+            "markdown_command": config.markdownCommand,
+            "markdown_render": config.markdownRender, "auto_update": config.autoUpdate,
+            "quick_terminal_key": optional(config.quickTerminalKey),
+            "quick_terminal_screen": config.quickTerminalScreen.rawValue,
+            "quick_terminal_autohide": config.quickTerminalAutohide,
+            "quick_terminal_animation_duration": config.quickTerminalAnimationDuration,
+            "hints": config.hints, "hint_command": optional(config.hintCommand),
+            "ai_base_url": optional(config.aiBaseURL), "ai_model": optional(config.aiModel),
+            "ai_provider": config.aiProvider,
+            "claude_model": optional(config.claudeModel),
+            "codex_model": optional(config.codexModel),
+            "opencode_model": optional(config.opencodeModel),
+            "hermes_model": optional(config.hermesModel), "amp_model": optional(config.ampModel),
+            "ai_turn_timeout": config.aiTurnTimeout ?? NSNull(),
+            "ai_approval_timeout": config.aiApprovalTimeout ?? NSNull(),
+            "ai_approval_timeout_action": config.aiApprovalTimeoutAction,
+            "ai_permission_mode": config.aiPermissionMode,
+            "recent_custom_models": config.recentCustomModels,
+            "mcp_auto_register": config.mcpAutoRegister,
+            "agent_glow": config.agentGlow, "side_tabs": config.sideTabs,
+            "option_as_alt": config.optionAsAlt,
+        ]
+    }
+
+    private func applyCanonicalSettings(
+        _ values: [String: Any], persist: Bool = true
+    ) -> CanonicalActionExecution {
+        var staged = config
+        func invalid(_ key: String, _ expectation: String) -> CanonicalActionExecution {
+            (nil, canonicalError(
+                code: "INVALID_SETTING", category: "validation",
+                message: "\(key) must be \(expectation).", field: key), false)
+        }
+        func string(_ value: Any) -> String? { value as? String }
+        func optionalString(_ value: Any) -> String? {
+            value is NSNull ? "" : value as? String
+        }
+        func number(_ value: Any) -> Double? { (value as? NSNumber)?.doubleValue }
+        func color(_ value: Any) -> UInt32?? {
+            if value is NSNull { return .some(nil) }
+            guard var text = value as? String else { return nil }
+            if text.hasPrefix("#") { text.removeFirst() }
+            guard text.count == 6, let parsed = UInt32(text, radix: 16) else { return nil }
+            return .some(parsed)
+        }
+        let known = Set(canonicalSettingsSnapshot().keys)
+        if let unknown = values.keys.first(where: { !known.contains($0) }) {
+            return (nil, canonicalError(
+                code: "UNKNOWN_SETTING", category: "validation",
+                message: "Unknown setting key \(unknown).", field: unknown), false)
+        }
+        for (key, value) in values {
+            switch key {
+            case "font_name": guard let v = optionalString(value) else { return invalid(key, "a string or null") }; staged.fontName = v.nilIfBlank
+            case "font_style": guard let v = optionalString(value) else { return invalid(key, "a string or null") }; staged.fontStyle = v.nilIfBlank
+            case "font_thicken": guard let v = value as? Bool else { return invalid(key, "a boolean") }; staged.fontThicken = v
+            case "font_size": guard let v = number(value), (6...72).contains(v) else { return invalid(key, "a number from 6 through 72") }; staged.fontSize = CGFloat(v)
+            case "margin": guard let v = number(value), (0...100).contains(v) else { return invalid(key, "a number from 0 through 100") }; staged.margin = CGFloat(v)
+            case "line_spacing": guard let v = number(value), (0.5...3).contains(v) else { return invalid(key, "a number from 0.5 through 3") }; staged.lineSpacing = CGFloat(v)
+            case "kerning": guard let v = number(value), (0.5...3).contains(v) else { return invalid(key, "a number from 0.5 through 3") }; staged.kerning = CGFloat(v)
+            case "cell_width_extra": guard let v = number(value), (-20...20).contains(v) else { return invalid(key, "a number from -20 through 20") }; staged.cellWidthExtra = CGFloat(v)
+            case "cell_height_extra": guard let v = number(value), (-20...20).contains(v) else { return invalid(key, "a number from -20 through 20") }; staged.cellHeightExtra = CGFloat(v)
+            case "foreground", "background", "cursor_color", "selection_background", "accent_color":
+                guard let parsed = color(value) else { return invalid(key, "#RRGGBB or null") }
+                switch key {
+                case "foreground": staged.foreground = parsed
+                case "background": staged.background = parsed
+                case "cursor_color": staged.cursorColor = parsed
+                case "selection_background": staged.selectionBackground = parsed
+                default: staged.accentColor = parsed
+                }
+            case "interface_font_name": guard let v = optionalString(value) else { return invalid(key, "a string or null") }; staged.interfaceFontName = v.nilIfBlank
+            case "interface_font_style": guard let v = optionalString(value) else { return invalid(key, "a string or null") }; staged.interfaceFontStyle = v.nilIfBlank
+            case "interface_font_size": guard let v = number(value), (11...22).contains(v) else { return invalid(key, "a number from 11 through 22") }; staged.interfaceFontSize = CGFloat(v)
+            case "traffic_lights": guard let v = string(value), ["circle", "square", "rectangle", "diamond"].contains(v) else { return invalid(key, "circle, square, rectangle, or diamond") }; staged.trafficLights = v
+            case "pet": guard let v = optionalString(value) else { return invalid(key, "a string or null") }; if let pet = v.nilIfBlank, Pet.resolveImagePath(pet) == nil { return invalid(key, "an installed pet name or null") }; staged.pet = v.nilIfBlank
+            case "pet_scale": guard let v = number(value), (0.1...2).contains(v) else { return invalid(key, "a number from 0.1 through 2") }; staged.petScale = CGFloat(v)
+            case "pet_mode": guard let v = string(value), ["window", "pane"].contains(v) else { return invalid(key, "window or pane") }; staged.petMode = v
+            case "pet_hidden": guard let v = value as? Bool else { return invalid(key, "a boolean") }; staged.petHidden = v
+            case "background_opacity": guard let v = number(value), (0...1).contains(v) else { return invalid(key, "a number from 0 through 1") }; staged.backgroundOpacity = CGFloat(v)
+            case "background_blur_radius": guard let v = number(value), (0...100).contains(v) else { return invalid(key, "a number from 0 through 100") }; staged.backgroundBlurRadius = CGFloat(v)
+            case "notch": guard let v = value as? Bool else { return invalid(key, "a boolean") }; staged.notch = v
+            case "notch_display": guard let v = string(value), ["builtin", "external", "primary", "all"].contains(v) else { return invalid(key, "builtin, external, primary, or all") }; staged.notchDisplay = v
+            case "markdown_command": guard let v = string(value), !v.isEmpty else { return invalid(key, "a non-empty string") }; staged.markdownCommand = v
+            case "markdown_render": guard let v = string(value), ["off", "auto"].contains(v) else { return invalid(key, "off or auto") }; staged.markdownRender = v
+            case "auto_update": guard let v = string(value), ["check", "off"].contains(v) else { return invalid(key, "check or off") }; staged.autoUpdate = v
+            case "quick_terminal_key": guard let v = optionalString(value), v.isEmpty || GlobalHotKeySpec.parse(v) != nil else { return invalid(key, "a valid shortcut string or null") }; staged.quickTerminalKey = v.nilIfBlank
+            case "quick_terminal_screen": guard let v = string(value), let screen = QuickTerminalScreen(rawValue: v) else { return invalid(key, "a supported screen selector") }; staged.quickTerminalScreen = screen
+            case "quick_terminal_autohide": guard let v = value as? Bool else { return invalid(key, "a boolean") }; staged.quickTerminalAutohide = v
+            case "quick_terminal_animation_duration": guard let v = number(value), (0...5).contains(v) else { return invalid(key, "a number from 0 through 5") }; staged.quickTerminalAnimationDuration = v
+            case "hints": guard let v = value as? Bool else { return invalid(key, "a boolean") }; staged.hints = v
+            case "hint_command": guard let v = optionalString(value) else { return invalid(key, "a string or null") }; staged.hintCommand = v.nilIfBlank
+            case "ai_base_url": guard let v = optionalString(value) else { return invalid(key, "a string or null") }; staged.aiBaseURL = v.nilIfBlank
+            case "ai_model": guard let v = optionalString(value) else { return invalid(key, "a string or null") }; staged.aiModel = v.nilIfBlank
+            case "ai_provider": guard let v = string(value), ["auto", "apple", "codex", "claude", "opencode", "hermes", "amp"].contains(v) else { return invalid(key, "a supported provider") }; staged.aiProvider = v
+            case "claude_model", "codex_model", "opencode_model", "hermes_model", "amp_model":
+                guard let v = optionalString(value) else { return invalid(key, "a string or null") }
+                switch key { case "claude_model": staged.claudeModel = v.nilIfBlank; case "codex_model": staged.codexModel = v.nilIfBlank; case "opencode_model": staged.opencodeModel = v.nilIfBlank; case "hermes_model": staged.hermesModel = v.nilIfBlank; default: staged.ampModel = v.nilIfBlank }
+            case "ai_turn_timeout": guard value is NSNull || number(value) != nil else { return invalid(key, "a number or null") }; staged.aiTurnTimeout = value is NSNull ? nil : number(value)
+            case "ai_approval_timeout": guard value is NSNull || number(value) != nil else { return invalid(key, "a number or null") }; staged.aiApprovalTimeout = value is NSNull ? nil : number(value)
+            case "ai_approval_timeout_action": guard let v = string(value), ["deny", "cancel", "allow-once", "allow-session"].contains(v) else { return invalid(key, "a supported timeout action") }; staged.aiApprovalTimeoutAction = v
+            case "ai_permission_mode": guard let v = string(value), AssistantPermissionMode(rawValue: v) != nil else { return invalid(key, "ask, auto, always, or yolo") }; staged.aiPermissionMode = v
+            case "recent_custom_models": guard let v = value as? [String], v.count <= 50, v.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 256 }) else { return invalid(key, "up to 50 model strings") }; staged.recentCustomModels = v
+            case "mcp_auto_register": guard let v = value as? Bool else { return invalid(key, "a boolean") }; staged.mcpAutoRegister = v
+            case "agent_glow": guard let v = value as? Bool else { return invalid(key, "a boolean") }; staged.agentGlow = v
+            case "side_tabs": guard let v = value as? Bool else { return invalid(key, "a boolean") }; staged.sideTabs = v
+            case "option_as_alt": guard let v = string(value), ["true", "false", "left", "right"].contains(v) else { return invalid(key, "true, false, left, or right") }; staged.optionAsAlt = v
+            default: return invalid(key, "a supported value")
+            }
+        }
+        guard staged != config else { return (canonicalSettingsSnapshot(), nil, false) }
+        if !persist { return (["validated": true], nil, false) }
+        do {
+            try staged.saveAll()
+            config = staged
+            reloadConfig()
+            return (canonicalSettingsSnapshot(), nil, true)
+        } catch {
+            return (nil, canonicalError(
+                code: "SETTINGS_WRITE_FAILED", category: "state",
+                message: error.localizedDescription), false)
+        }
+    }
+
+    private var canonicalHandledOperationNames: Set<String> {
+        [
+            "capabilities.list", "app.snapshot", "pane.list",
+            "window.create", "window.focus", "window.minimize", "window.close",
+            "window.geometry_set", "tab.create", "tab.select", "tab.rename",
+            "tab.pin", "tab.unpin", "tab.close",
+            "pane.create", "pane.split", "pane.focus", "pane.move",
+            "pane.zoom_set", "pane.resize", "pane.close", "pane.rename",
+            "quick_terminal.visibility_set",
+            "terminal.capture", "terminal.history", "terminal.last_output",
+            "terminal.last_command", "terminal.exit_code", "terminal.send",
+            "terminal.run", "terminal.cancel", "terminal.reset",
+            "presence.cursor_set", "presence.cursor_remove",
+            "presence.annotation_add", "presence.annotation_clear",
+            "presence.activity_show",
+            "system.settings_open", "system.about_open", "system.permission_open",
+            "system.permission_status", "system.permission_request",
+            "system.config_reload", "system.voice_set", "system.updates_check",
+            "system.app_quit", "system.settings_get", "system.settings_set",
+            "system.pet_list", "system.pet_select", "system.pet_visibility_set",
+            "system.pet_mode_set", "system.pet_scale_set",
+        ]
     }
 
     private func canonicalCapabilitySnapshot() -> [String: Any] {
@@ -7804,7 +8872,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             "v": 1,
             "instanceId": collaborationInstanceID,
             "domains": InfinittyCommandDomain.allCases.map(\.rawValue),
-            "operations": InfinittyCommandOperationCatalog.all.map(\.name),
+            "operations": InfinittyCommandOperationCatalog.all.map(\.name)
+                .filter(canonicalHandledOperationNames.contains),
             "limits": ["maximumActions": 32, "maximumReplayEntries": 256],
         ]
     }
@@ -7818,31 +8887,38 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             let group = window.tabGroup
             let key = group.map(ObjectIdentifier.init) ?? ObjectIdentifier(window)
             guard seen.insert(key).inserted else { return nil }
-            let tabs = tabWindows(for: window)
-            let selected = selectedTabWindow(for: window)
-            return [
-                "windowId": canonicalWindowID(selected),
-                "title": selected.title,
-                "key": selected === NSApp.keyWindow,
-                "visible": selected.isVisible,
-                "minimized": selected.isMiniaturized,
-                "frame": canonicalFrame(selected.frame),
-                "tabs": tabs.map { canonicalTabDescriptor($0, selected: $0 === selected) },
-            ]
+            return canonicalWindowDescriptor(for: window)
         }
     }
 
     private func canonicalTabSnapshot() -> [[String: Any]] {
-        NSApp.windows.filter { $0.tabbingIdentifier == "infinitty" }
+        NSApp.windows.filter {
+            $0.tabbingIdentifier == "infinitty" && $0 !== quickTerminal.window
+        }
             .map { canonicalTabDescriptor($0, selected: selectedTabWindow(for: $0) === $0) }
+    }
+
+    private func canonicalWindowDescriptor(for member: NSWindow) -> [String: Any] {
+        let tabs = tabWindows(for: member)
+        let selected = selectedTabWindow(for: member)
+        return [
+            "windowId": canonicalWindowID(selected),
+            "title": selected.title,
+            "key": selected === NSApp.keyWindow,
+            "visible": selected.isVisible,
+            "minimized": selected.isMiniaturized,
+            "frame": canonicalFrame(selected.frame),
+            "tabs": tabs.map {
+                canonicalTabDescriptor($0, selected: $0 === selected)
+            },
+        ]
     }
 
     private func canonicalTabDescriptor(
         _ window: NSWindow, selected: Bool
     ) -> [String: Any] {
         [
-            "tabId": paneLedgerTabIDs[ObjectIdentifier(window)]
-                ?? canonicalWindowID(window),
+            "tabId": canonicalTabID(window),
             "windowId": canonicalWindowID(window),
             "title": tabTitle(for: window),
             "selected": selected,
@@ -7852,8 +8928,92 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     private func canonicalWindowID(_ window: NSWindow) -> String {
-        if let tabID = paneLedgerTabIDs[ObjectIdentifier(window)] { return "window-\(tabID)" }
-        return "window-\(window.windowNumber)"
+        let tabs = tabWindows(for: window)
+        return canonicalWindowID(forTabKeys: tabs.map(ObjectIdentifier.init))
+    }
+
+    private func canonicalWindowID(forTabKeys keys: [ObjectIdentifier]) -> String {
+        if let existing = keys.compactMap({ canonicalWindowIDsByTab[$0] }).first {
+            for key in keys { canonicalWindowIDsByTab[key] = existing }
+            return existing
+        }
+        let id = "window-\(nextCanonicalWindowID)"
+        nextCanonicalWindowID += 1
+        for key in keys { canonicalWindowIDsByTab[key] = id }
+        return id
+    }
+
+    private func canonicalWindow(withID id: String) -> NSWindow? {
+        let windows = NSApplication.shared.windows.filter {
+            $0.tabbingIdentifier == "infinitty" && $0 !== quickTerminal.window
+        }
+        return windows.first { canonicalWindowID($0) == id }
+    }
+
+    private func canonicalTabID(_ window: NSWindow) -> String {
+        paneLedgerTabIDs[ObjectIdentifier(window)] ?? "tab-\(window.windowNumber)"
+    }
+
+    private func canonicalTab(withID id: String) -> NSWindow? {
+        NSApplication.shared.windows.first {
+            $0.tabbingIdentifier == "infinitty"
+                && $0 !== quickTerminal.window
+                && canonicalTabID($0) == id
+        }
+    }
+
+    private func canonicalTerminalSession(withHandle handle: String) -> TerminalSession? {
+        guard let pane = controlPane(withHandle: handle) else { return nil }
+        return sessions.first { $0.view === pane }
+    }
+
+    private func canonicalFocusedPaneID() -> String? {
+        guard let window = standardKeyWindow(),
+              let pane = focusedPaneLeaf(in: window) else { return nil }
+        return paneLedgerPaneID(for: pane)
+    }
+
+    private func canonicalFocusedBrowserURL() -> String? {
+        guard let window = standardKeyWindow(),
+              let pane = focusedPaneLeaf(in: window) as? UtilityPaneView,
+              let browser = utilityRecord(forPane: pane)?.browser else { return nil }
+        return browser.controlState()["url"] as? String
+    }
+
+    private func canonicalResourceExists(_ id: String) -> Bool {
+        controlPane(withHandle: id) != nil
+            || canonicalWindow(withID: id) != nil
+            || canonicalTab(withID: id) != nil
+    }
+
+    private func canonicalResourceNotFound(
+        _ resource: String, id: String
+    ) -> CanonicalActionExecution {
+        (nil, canonicalError(
+            code: "\(resource.uppercased().replacingOccurrences(of: " ", with: "_"))_NOT_FOUND",
+            category: "not_found",
+            message: "No \(resource) has id \(id).",
+            remediation: "List current resources and retry with a live stable id."), false)
+    }
+
+    private func missingCanonicalField(
+        _ field: String, operation: String
+    ) -> CanonicalActionExecution {
+        (nil, canonicalError(
+            code: "MISSING_FIELD", category: "validation",
+            message: "\(field) is required for \(operation).", field: field), false)
+    }
+
+    private func canonicalRequestedFrame(_ arguments: [String: Any]) -> NSRect? {
+        let source = arguments["frame"] as? [String: Any] ?? arguments
+        func number(_ key: String) -> Double? {
+            (source[key] as? NSNumber)?.doubleValue
+        }
+        guard let x = number("x"), let y = number("y"),
+              let width = number("width"), let height = number("height"),
+              x.isFinite, y.isFinite, width.isFinite, height.isFinite,
+              width > 0, height > 0 else { return nil }
+        return NSRect(x: x, y: y, width: width, height: height)
     }
 
     private func canonicalFrame(_ rect: NSRect) -> [String: Any] {
@@ -8462,7 +9622,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     private func reloadConfig() {
         config = AppConfig.load()
-        if config.mcpAutoRegister { _ = MCPConfiguration.registerIfNeeded() }
+        _ = MCPConfiguration.reconcileExternalInstallation(
+            enabled: config.mcpAutoRegister)
         CodePalette.apply(config)
         ProviderPermissionPolicy.apply(config)
         // Don't apply interface font to native macOS menu bar - use system font
@@ -8597,6 +9758,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         // Cancel any in-flight tab rename in this window's strip.
         terminalChromes[ObjectIdentifier(win)]?.strip.cancelRename()
         titleOverrides.removeValue(forKey: ObjectIdentifier(win))
+        canonicalWindowIDsByTab.removeValue(forKey: ObjectIdentifier(win))
         tabPins.removeValue(forKey: ObjectIdentifier(win))
         tabTints.removeValue(forKey: ObjectIdentifier(win))
         var invalidatedAssistants = Set<ObjectIdentifier>()

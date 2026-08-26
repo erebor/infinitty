@@ -1,6 +1,66 @@
 import AppKit
 import Foundation
 
+enum AgentCursorSemanticAction: String {
+    case show
+    case hide
+    case hideAll = "hide_all"
+    case remove
+}
+
+struct AgentCursorSemanticRequest: Equatable {
+    let action: AgentCursorSemanticAction
+    let agentID: String?
+    let agentName: String
+    let paneID: String?
+    let callerScope: String?
+    let point: CGPoint?
+    let note: String?
+    let sticky: Bool
+
+    init(arguments: [String: Any]) throws {
+        let rawAction = (arguments["action"] as? String)
+            ?? (arguments["operation"] as? String)
+            ?? ((arguments["visible"] as? Bool) == false ? "hide" : "show")
+        guard let action = AgentCursorSemanticAction(rawValue: rawAction.lowercased()) else {
+            throw NSError(
+                domain: "AppAgentCursorIntegration", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Unknown agent cursor action: \(rawAction)"])
+        }
+        self.action = action
+        agentID = (arguments["agent_id"] as? String) ?? (arguments["agentId"] as? String)
+        agentName = (arguments["agent_name"] as? String)
+            ?? (arguments["agentName"] as? String)
+            ?? agentID
+            ?? "Agent"
+        paneID = (arguments["pane_id"] as? String) ?? (arguments["paneId"] as? String)
+        callerScope = (arguments["caller_scope"] as? String)
+            ?? (arguments["callerScope"] as? String)
+        note = (arguments["note"] as? String) ?? (arguments["caption"] as? String)
+        sticky = arguments["sticky"] as? Bool ?? false
+        let x = Self.number(arguments["x"])
+        let y = Self.number(arguments["y"])
+        guard (x == nil) == (y == nil) else {
+            throw NSError(
+                domain: "AppAgentCursorIntegration", code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Agent cursor coordinates require both x and y"])
+        }
+        point = x.flatMap { x in y.map { CGPoint(x: x, y: $0) } }
+        if action != .hideAll, agentID?.isEmpty != false {
+            throw NSError(
+                domain: "AppAgentCursorIntegration", code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Agent cursor action requires agent_id"])
+        }
+    }
+
+    private static func number(_ value: Any?) -> CGFloat? {
+        if let value = value as? NSNumber { return CGFloat(value.doubleValue) }
+        if let value = value as? Double { return CGFloat(value) }
+        if let value = value as? Int { return CGFloat(value) }
+        return nil
+    }
+}
+
 /// Agent cursor overlay management, wired into the app's pane geometry.
 ///
 /// Agents address panes, not pixels: an agent knows it wants to point at "the
@@ -11,6 +71,36 @@ import Foundation
 @MainActor
 extension AppDelegate {
     private var cursorManager: AgentCursorManager { .shared }
+
+    /// Adapter for canonical presence.cursor_set / presence.cursor_remove
+    /// callers. It keeps provider/system layers independent of AppKit geometry.
+    func performAgentCursorOperation(_ arguments: [String: Any]) -> [String: Any] {
+        do {
+            let request = try AgentCursorSemanticRequest(arguments: arguments)
+            switch request.action {
+            case .show:
+                return pointAgentCursor(
+                    agentID: request.agentID!,
+                    agentName: request.agentName,
+                    paneID: request.paneID,
+                    callerScope: request.callerScope,
+                    point: request.point,
+                    note: request.note,
+                    sticky: request.sticky)
+            case .hide:
+                hideAgentCursor(agentID: request.agentID!)
+                return ["ok": true, "action": "hide", "agent_id": request.agentID!]
+            case .hideAll:
+                hideAllAgentCursors()
+                return ["ok": true, "action": "hide_all"]
+            case .remove:
+                removeAgentCursor(agentID: request.agentID!)
+                return ["ok": true, "action": "remove", "agent_id": request.agentID!]
+            }
+        } catch {
+            return ["ok": false, "error": error.localizedDescription]
+        }
+    }
 
     /// Point an agent's cursor at a pane.
     ///
