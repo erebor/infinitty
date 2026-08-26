@@ -387,7 +387,11 @@ final class FloatingCursorToolHandler: NSObject {
 
   func start_agent(_ args: [String: Any]) async throws -> String {
     let request = try VoiceAgentStartRequest(arguments: args)
-    guard let onStartAgent else { return "Error: Agent launching is unavailable" }
+    guard let onStartAgent else {
+      return VoiceToolResultEnvelope.failure(
+        tool: "start_agent", code: "agent_launcher_unavailable",
+        message: "Agent launching is unavailable.", category: "unavailable")
+    }
     let id = try onStartAgent(request)
     let location = request.destination == .terminal ? "a terminal" : "Infinitty Chat"
     return "Started and parked \(request.agent) agent \(id.uuidString.prefix(8)) in \(location) for: \(request.work)"
@@ -410,7 +414,11 @@ final class FloatingCursorToolHandler: NSObject {
           !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
       return "Error: Agent and message are required"
     }
-    guard let store = agentStore else { return "No agents are parked." }
+    guard let store = agentStore else {
+      return VoiceToolResultEnvelope.failure(
+        tool: "message_agent", code: "agent_store_unavailable",
+        message: "No agents are parked.", category: "unavailable")
+    }
     let item = try store.requireItem(matching: query)
     try store.send(message, to: item.id)
     return "Sent the follow-up to \(item.agentName)"
@@ -418,7 +426,11 @@ final class FloatingCursorToolHandler: NSObject {
 
   func stop_agent(_ args: [String: Any]) async throws -> String {
     guard let query = args["agent"] as? String else { return "Error: Agent is required" }
-    guard let store = agentStore else { return "No agents are parked." }
+    guard let store = agentStore else {
+      return VoiceToolResultEnvelope.failure(
+        tool: "stop_agent", code: "agent_store_unavailable",
+        message: "No agents are parked.", category: "unavailable")
+    }
     let item = try store.requireItem(matching: query)
     try store.stop(item.id)
     return "Stopped \(item.agentName) agent \(item.id.uuidString.prefix(8))"
@@ -455,7 +467,10 @@ final class FloatingCursorToolHandler: NSObject {
       }
       try Task.checkCancellation()
       guard CursorViewScanner.click(view) else {
-        return "Found '\(target)' but it would not accept a click"
+        return VoiceToolResultEnvelope.failure(
+          tool: "click_element", code: "click_rejected",
+          message: "Found '\(target)' but it would not accept a click.",
+          category: "operational")
       }
       return "Clicked \(target) in Infinitty"
     }

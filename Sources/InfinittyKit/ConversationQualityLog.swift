@@ -24,6 +24,11 @@ struct ConversationQualitySummary: Codable, Equatable {
     let toolFailureCounts: [String: Int]
 }
 
+private struct ConversationQualityCheckpoint: Codable {
+    let summary: ConversationQualitySummary
+    let processedBytes: [String: Int]
+}
+
 enum ConversationQualityAnalyzer {
     static func signals(
         role: String, text: String, previousAssistantText: String?
@@ -89,6 +94,7 @@ final class ConversationQualityLog: @unchecked Sendable {
     private let analysisLock = NSLock()
     private let maximumFileBytes: Int
     private let maximumTotalBytes: Int
+    private let maximumMessageBytes: Int
     private var previousAssistantText: [String: String] = [:]
     private var aggregateLoaded = false
     private var aggregateEventCount = 0
@@ -97,6 +103,7 @@ final class ConversationQualityLog: @unchecked Sendable {
     private var aggregateFailedToolCallCount = 0
     private var aggregateSignalCounts: [String: Int] = [:]
     private var aggregateToolFailureCounts: [String: Int] = [:]
+    private var processedBytes: [String: Int] = [:]
 
     init(
         directoryURL: URL? = nil,
@@ -107,6 +114,11 @@ final class ConversationQualityLog: @unchecked Sendable {
         self.fileManager = fileManager
         self.maximumFileBytes = max(1_024, maximumFileBytes)
         self.maximumTotalBytes = max(self.maximumFileBytes, maximumTotalBytes)
+        self.maximumMessageBytes = max(
+            128, min(
+                64 * 1_024,
+                self.maximumFileBytes / 2,
+                self.maximumTotalBytes / 2))
         self.ioQueue = DispatchQueue(
             label: "com.jasonkneen.infinitty.conversation-quality",
             qos: .utility)
@@ -141,7 +153,8 @@ final class ConversationQualityLog: @unchecked Sendable {
         analysisLock.unlock()
         enqueue(ConversationQualityEvent(
             timestamp: timestamp, conversationID: conversationID,
-            surface: surface, kind: "message", role: role, text: text,
+            surface: surface, kind: "message", role: role,
+            text: Self.boundedUTF8(text, limit: maximumMessageBytes),
             tool: nil, toolPhase: nil, toolSucceeded: nil,
             toolErrorCode: nil, argumentKeys: nil, signals: signals))
     }
@@ -201,11 +214,11 @@ final class ConversationQualityLog: @unchecked Sendable {
             try fileManager.createDirectory(
                 at: directoryURL, withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700])
-            let url = logURL(for: event.timestamp)
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             var data = try encoder.encode(event)
             data.append(0x0A)
+            let url = logURL(for: event.timestamp, anticipatedBytes: data.count)
             if !fileManager.fileExists(atPath: url.path) {
                 fileManager.createFile(
                     atPath: url.path, contents: nil,
@@ -216,8 +229,9 @@ final class ConversationQualityLog: @unchecked Sendable {
             try handle.seekToEnd()
             try handle.write(contentsOf: data)
             applyToAggregate(event)
-            persistAggregate()
+            processedBytes[url.lastPathComponent] = Int(handle.offsetInFile)
             enforceRetention()
+            persistCheckpoint()
         } catch {
             // Diagnostics must never break or leak into the user's conversation.
         }
@@ -227,49 +241,54 @@ final class ConversationQualityLog: @unchecked Sendable {
         guard !aggregateLoaded else { return }
         aggregateLoaded = true
         if let data = try? Data(contentsOf: summaryURL),
-           let summary = try? JSONDecoder().decode(
-            ConversationQualitySummary.self, from: data) {
-            setAggregate(summary)
-            return
+           let checkpoint = try? JSONDecoder().decode(
+            ConversationQualityCheckpoint.self, from: data) {
+            setAggregate(checkpoint.summary)
+            processedBytes = checkpoint.processedBytes
         }
-        for event in readRetainedEvents() { applyToAggregate(event) }
+        replayUncheckpointedEvents()
+        persistCheckpoint()
     }
 
-    private func readRetainedEvents() -> [ConversationQualityEvent] {
+    private func replayUncheckpointedEvents() {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        let files = (try? fileManager.contentsOfDirectory(
-            at: directoryURL, includingPropertiesForKeys: nil)) ?? []
-        return files.filter { $0.pathExtension == "jsonl" }.sorted { $0.path < $1.path }
-            .flatMap { url -> [ConversationQualityEvent] in
-                guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
-                return text.split(separator: "\n").compactMap { line in
-                    try? decoder.decode(
-                        ConversationQualityEvent.self, from: Data(line.utf8))
+        let files = sortedLogFiles((try? fileManager.contentsOfDirectory(
+            at: directoryURL, includingPropertiesForKeys: nil)) ?? [])
+        for url in files {
+            guard let data = try? Data(contentsOf: url) else { continue }
+            let name = url.lastPathComponent
+            let offset = min(max(0, processedBytes[name] ?? 0), data.count)
+            guard offset < data.count else { continue }
+            let suffix = data.subdata(in: offset..<data.count)
+            for line in suffix.split(separator: 0x0A) {
+                if let event = try? decoder.decode(
+                    ConversationQualityEvent.self, from: Data(line)) {
+                    applyToAggregate(event)
                 }
             }
+            processedBytes[name] = data.count
+        }
     }
 
-    private func logURL(for date: Date) -> URL {
+    private func logURL(for date: Date, anticipatedBytes: Int) -> URL {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.dateFormat = "yyyy-MM-dd"
         let prefix = formatter.string(from: date)
-        var index = 0
-        while true {
-            let suffix = index == 0 ? "" : "-\(index)"
-            let candidate = directoryURL.appendingPathComponent(
-                prefix + suffix + ".jsonl")
-            let size = (try? candidate.resourceValues(
+        let existing = sortedLogFiles((try? fileManager.contentsOfDirectory(
+            at: directoryURL, includingPropertiesForKeys: [.fileSizeKey])) ?? [])
+            .filter { $0.lastPathComponent.hasPrefix(prefix) }
+        if let latest = existing.last {
+            let size = (try? latest.resourceValues(
                 forKeys: [.fileSizeKey]).fileSize) ?? 0
-            if !fileManager.fileExists(atPath: candidate.path)
-                || size < maximumFileBytes {
-                return candidate
-            }
-            index += 1
+            if size + anticipatedBytes <= maximumFileBytes { return latest }
         }
+        let nextIndex = existing.compactMap(rotationIndex).max().map { $0 + 1 } ?? 0
+        let suffix = nextIndex == 0 ? "" : "-\(nextIndex)"
+        return directoryURL.appendingPathComponent(prefix + suffix + ".jsonl")
     }
 
     private var summaryURL: URL {
@@ -277,6 +296,7 @@ final class ConversationQualityLog: @unchecked Sendable {
     }
 
     private func applyToAggregate(_ event: ConversationQualityEvent) {
+        guard !(event.kind == "tool" && event.toolPhase == "start") else { return }
         aggregateEventCount += 1
         if event.kind == "message" { aggregateMessageCount += 1 }
         if event.kind == "tool" {
@@ -312,9 +332,10 @@ final class ConversationQualityLog: @unchecked Sendable {
             toolFailureCounts: aggregateToolFailureCounts)
     }
 
-    private func persistAggregate() {
+    private func persistCheckpoint() {
         do {
-            let data = try JSONEncoder().encode(aggregateSummary())
+            let data = try JSONEncoder().encode(ConversationQualityCheckpoint(
+                summary: aggregateSummary(), processedBytes: processedBytes))
             try data.write(to: summaryURL, options: .atomic)
             try fileManager.setAttributes(
                 [.posixPermissions: 0o600], ofItemAtPath: summaryURL.path)
@@ -324,11 +345,9 @@ final class ConversationQualityLog: @unchecked Sendable {
     }
 
     private func enforceRetention() {
-        var files = ((try? fileManager.contentsOfDirectory(
+        var files = sortedLogFiles((try? fileManager.contentsOfDirectory(
             at: directoryURL,
             includingPropertiesForKeys: [.fileSizeKey])) ?? [])
-            .filter { $0.pathExtension == "jsonl" }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
         var sizes = files.map {
             (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         }
@@ -336,8 +355,38 @@ final class ConversationQualityLog: @unchecked Sendable {
         while files.count > 1, total > maximumTotalBytes {
             total -= sizes.removeFirst()
             let expired = files.removeFirst()
+            processedBytes.removeValue(forKey: expired.lastPathComponent)
             try? fileManager.removeItem(at: expired)
         }
+    }
+
+    private func sortedLogFiles(_ urls: [URL]) -> [URL] {
+        urls.filter { $0.pathExtension == "jsonl" }.sorted {
+            rotationKey($0) < rotationKey($1)
+        }
+    }
+
+    private func rotationKey(_ url: URL) -> String {
+        let stem = url.deletingPathExtension().lastPathComponent
+        let date = String(stem.prefix(10))
+        let suffix = rotationIndex(url) ?? 0
+        return date + String(format: "-%08d", suffix)
+    }
+
+    private func rotationIndex(_ url: URL) -> Int? {
+        let stem = url.deletingPathExtension().lastPathComponent
+        return stem.count > 11 ? Int(stem.dropFirst(11)) : 0
+    }
+
+    private static func boundedUTF8(_ value: String, limit: Int) -> String {
+        let bytes = Array(value.utf8)
+        guard bytes.count > limit else { return value }
+        var end = min(limit, bytes.count)
+        while end > 0, String(bytes: bytes[..<end], encoding: .utf8) == nil {
+            end -= 1
+        }
+        return String(decoding: bytes[..<end], as: UTF8.self)
+            + "\n[truncated for local diagnostic retention]"
     }
 
     private static func toolOutcome(

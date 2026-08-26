@@ -97,6 +97,31 @@ enum VoiceAgentDockLayout {
             width: avatarSize + cardSpacing + cardWidth,
             height: cardHeight)
     }
+
+    static func pageControlsHitRect(
+        in panelFrame: NSRect, reversedIndex: Int
+    ) -> CGRect {
+        let center = iconCenter(in: panelFrame, reversedIndex: reversedIndex)
+        return CGRect(
+            x: panelFrame.minX + contentInset,
+            y: center.y - avatarSize / 2,
+            width: 82,
+            height: avatarSize)
+    }
+
+    static func shouldIgnoreMouseEvents(
+        at point: CGPoint,
+        iconCenters: [CGPoint],
+        pageControlsRect: CGRect?,
+        expandedCardRect: CGRect?
+    ) -> Bool {
+        let overIcon = iconCenters.contains {
+            hypot(point.x - $0.x, point.y - $0.y) <= 30
+        }
+        return !(overIcon
+            || pageControlsRect?.contains(point) == true
+            || expandedCardRect?.contains(point) == true)
+    }
 }
 
 struct VoiceAgentDockExpansionState: Equatable {
@@ -704,7 +729,7 @@ private struct VoiceAgentDockRootView: View {
             .disabled(store.page + 1 >= store.pageCount(panelHeight: panelHeight))
         }
         .buttonStyle(.plain)
-        .frame(width: VoiceAgentDockLayout.avatarSize, height: VoiceAgentDockLayout.avatarSize)
+        .frame(width: 82, height: VoiceAgentDockLayout.avatarSize, alignment: .leading)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Parked agent pages")
     }
@@ -962,22 +987,30 @@ final class VoiceAgentDockWindowManager {
 
     private func updateInteractivity(at point: CGPoint) {
         guard let panel, panel.isVisible else { return }
-        let overIcon = store?.items.contains(where: { item in
-            guard let center = iconCenter(for: item.id) else { return false }
-            return hypot(point.x - center.x, point.y - center.y) <= 30
-        }) ?? false
-        let overExpandedCard: Bool
+        let iconCenters = store?.items.compactMap { iconCenter(for: $0.id) } ?? []
+        let pageControlsRect: CGRect?
+        if let store, store.pageCount(panelHeight: panel.frame.height) > 1 {
+            pageControlsRect = VoiceAgentDockLayout.pageControlsHitRect(
+                in: panel.frame,
+                reversedIndex: store.visibleItems(panelHeight: panel.frame.height).count)
+        } else {
+            pageControlsRect = nil
+        }
+        let expandedCardRect: CGRect?
         if let expandedID, let center = iconCenter(for: expandedID),
            let reversedIndex = store?.visibleItems(panelHeight: panel.frame.height)
             .firstIndex(where: { $0.id == expandedID }) {
-            let cardRect = VoiceAgentDockLayout.expandedHitRect(
+            expandedCardRect = VoiceAgentDockLayout.expandedHitRect(
                 in: panel.frame,
                 iconCenter: center,
                 reversedIndex: reversedIndex)
-            overExpandedCard = cardRect.contains(point)
         } else {
-            overExpandedCard = false
+            expandedCardRect = nil
         }
-        panel.ignoresMouseEvents = !(overIcon || overExpandedCard)
+        panel.ignoresMouseEvents = VoiceAgentDockLayout.shouldIgnoreMouseEvents(
+            at: point,
+            iconCenters: iconCenters,
+            pageControlsRect: pageControlsRect,
+            expandedCardRect: expandedCardRect)
     }
 }

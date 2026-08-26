@@ -174,4 +174,51 @@ final class VoiceCommandBridgeTests: XCTestCase {
         XCTAssertEqual(error["code"] as? String, "tool_rejected")
         XCTAssertEqual(error["category"] as? String, "operational")
     }
+
+    @MainActor
+    func testCompoundAgentStructuredFailureIsNotReportedAsSuccess() async throws {
+        let controller = VoiceController()
+        let handler = FloatingCursorToolHandler()
+        controller.toolHandler = handler
+
+        let output = await controller.dispatchToolForTesting(
+            name: "start_agent",
+            args: ["agent": "codex", "work": "Implement the feature"])
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
+        let agent = try XCTUnwrap((object["agents"] as? [[String: Any]])?.first)
+        let error = try XCTUnwrap(agent["error"] as? [String: Any])
+
+        XCTAssertEqual(object["ok"] as? Bool, false)
+        XCTAssertEqual(agent["ok"] as? Bool, false)
+        XCTAssertEqual(error["code"] as? String, "agent_launcher_unavailable")
+    }
+
+    @MainActor
+    func testVoiceControllerRecordsOneCompletedToolThroughProductionEventPath() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let log = ConversationQualityLog(directoryURL: directory)
+        let controller = VoiceController(conversationQualityLog: log)
+        let delivered = expectation(description: "completed tool event delivered")
+        controller.onToolEvent = { event in
+            if event.phase == .done { delivered.fulfill() }
+        }
+        let started = VoiceToolEvent(
+            phase: .start, callId: "call-1", name: "clipboard_action",
+            args: ["operation": "write"], result: nil, errorMessage: nil)
+        let completed = VoiceToolEvent(
+            phase: .done, callId: "call-1", name: "clipboard_action",
+            args: ["operation": "write"],
+            result: "{\"ok\":true}", errorMessage: nil)
+
+        controller.handleToolEventForTesting(started)
+        controller.handleToolEventForTesting(completed)
+        await fulfillment(of: [delivered], timeout: 1)
+        let summary = await log.summaryAsync()
+
+        XCTAssertEqual(summary.toolCallCount, 1)
+        XCTAssertEqual(summary.failedToolCallCount, 0)
+    }
 }

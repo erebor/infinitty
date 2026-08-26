@@ -239,8 +239,15 @@ final class VoiceController: NSObject, ObservableObject {
   private var startTask: Task<Void, Error>?
   private var pendingFinishAfterStart = false
   private let qualityConversationID = "voice-" + UUID().uuidString.lowercased()
+  private let conversationQualityLog: ConversationQualityLog
 
   override init() {
+    self.conversationQualityLog = .shared
+    super.init()
+  }
+
+  init(conversationQualityLog: ConversationQualityLog) {
+    self.conversationQualityLog = conversationQualityLog
     super.init()
   }
 
@@ -527,13 +534,22 @@ final class VoiceController: NSObject, ObservableObject {
         } ?? rawAction
         do {
           let result = try await handler.dispatchTool(name: "start_agent", args: action)
-          results.append([
-            "ok": true,
-            "index": index,
-            "agent": action["agent"] as? String ?? "",
-            "destination": action["destination"] as? String ?? "shared_chat",
-            "result": String(describing: result),
-          ])
+          let normalized = VoiceToolResultEnvelope.normalizedSuccess(
+            tool: "start_agent", raw: String(describing: result))
+          var item = normalized.data(using: .utf8).flatMap {
+            try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+          } ?? [
+            "ok": false,
+            "error": [
+              "code": "invalid_tool_result",
+              "category": "internal",
+              "message": "The agent launcher returned an invalid result.",
+            ],
+          ]
+          item["index"] = index
+          item["agent"] = action["agent"] as? String ?? ""
+          item["destination"] = action["destination"] as? String ?? "shared_chat"
+          results.append(item)
         } catch {
           results.append([
             "ok": false,
@@ -557,6 +573,10 @@ final class VoiceController: NSObject, ObservableObject {
 
   func dispatchToolForTesting(name: String, args: [String: Any]) async -> String {
     await runTool(name: name, args: args)
+  }
+
+  func handleToolEventForTesting(_ event: VoiceToolEvent) {
+    handleToolEvent(event)
   }
 
   private func requestMicrophoneAccess() async -> Bool {
@@ -587,7 +607,7 @@ final class VoiceController: NSObject, ObservableObject {
   private func handleTranscript(_ turn: VoiceTranscriptTurn) {
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
-      ConversationQualityLog.shared.recordMessage(
+      self.conversationQualityLog.recordMessage(
         conversationID: self.qualityConversationID,
         surface: "voice", role: turn.role, text: turn.text,
         timestamp: turn.timestamp)
@@ -600,7 +620,7 @@ final class VoiceController: NSObject, ObservableObject {
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
       if event.phase != .start {
-        ConversationQualityLog.shared.recordTool(
+        self.conversationQualityLog.recordTool(
           conversationID: self.qualityConversationID,
           surface: "voice", tool: event.name, phase: event.phase.rawValue,
           argumentKeys: event.args.map { Array($0.keys) } ?? [],

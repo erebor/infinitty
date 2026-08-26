@@ -77,6 +77,103 @@ final class ConversationQualityLogTests: XCTestCase {
         }
         XCTAssertLessThanOrEqual(retainedBytes, 4_096)
         XCTAssertGreaterThan(files.count, 1)
+        let retained = try files.map { try String(contentsOf: $0, encoding: .utf8) }
+            .joined(separator: "\n")
+        XCTAssertTrue(retained.contains("message 39"))
+        XCTAssertFalse(retained.contains("message 0 "))
+    }
+
+    func testRestartReplaysRawTailWrittenAfterCheckpoint() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let first = ConversationQualityLog(directoryURL: directory)
+        first.recordMessage(
+            conversationID: "chat", surface: "chat", role: "You", text: "first")
+        XCTAssertEqual(first.summary().messageCount, 1)
+
+        let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil)
+            .first(where: { $0.pathExtension == "jsonl" }))
+        let tail = ConversationQualityEvent(
+            timestamp: Date(), conversationID: "chat", surface: "chat",
+            kind: "message", role: "You", text: "second", tool: nil,
+            toolPhase: nil, toolSucceeded: nil, toolErrorCode: nil,
+            argumentKeys: nil, signals: [])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var data = try encoder.encode(tail)
+        data.append(0x0A)
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: data)
+        try handle.close()
+
+        let restarted = ConversationQualityLog(directoryURL: directory)
+        XCTAssertEqual(restarted.summary().messageCount, 2)
+    }
+
+    func testSingleOversizedMessageIsTruncatedWithinRetentionBounds() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let log = ConversationQualityLog(
+            directoryURL: directory,
+            maximumFileBytes: 1_024,
+            maximumTotalBytes: 4_096)
+        log.recordMessage(
+            conversationID: "chat", surface: "chat", role: "You",
+            text: String(repeating: "large private diagnostic ", count: 10_000))
+        XCTAssertEqual(log.summary().messageCount, 1)
+
+        let files = try FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.fileSizeKey])
+            .filter { $0.pathExtension == "jsonl" }
+        let bytes = try files.reduce(0) {
+            $0 + (try $1.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+        }
+        XCTAssertLessThanOrEqual(bytes, 4_096)
+        for file in files {
+            XCTAssertLessThanOrEqual(
+                try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0,
+                1_024)
+        }
+        let storedURL = try XCTUnwrap(files.first)
+        let stored = try String(contentsOf: storedURL, encoding: .utf8)
+        XCTAssertTrue(stored.contains("truncated for local diagnostic retention"))
+    }
+
+    func testLegacyRawToolLifecycleCountsOnlyItsTerminalEvent() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let base = Date(timeIntervalSince1970: 1)
+        let events = [
+            ConversationQualityEvent(
+                timestamp: base, conversationID: "voice", surface: "voice",
+                kind: "tool", role: nil, text: nil, tool: "cursor_action",
+                toolPhase: "start", toolSucceeded: nil, toolErrorCode: nil,
+                argumentKeys: ["x", "y"], signals: []),
+            ConversationQualityEvent(
+                timestamp: base.addingTimeInterval(1), conversationID: "voice",
+                surface: "voice", kind: "tool", role: nil, text: nil,
+                tool: "cursor_action", toolPhase: "done", toolSucceeded: true,
+                toolErrorCode: nil, argumentKeys: ["x", "y"], signals: []),
+        ]
+        let data = try events.reduce(into: Data()) { output, event in
+            output.append(try encoder.encode(event))
+            output.append(0x0A)
+        }
+        try data.write(to: directory.appendingPathComponent("1970-01-01.jsonl"))
+
+        let log = ConversationQualityLog(directoryURL: directory)
+        let summary = log.summary()
+        XCTAssertEqual(summary.eventCount, 1)
+        XCTAssertEqual(summary.toolCallCount, 1)
     }
 
     @MainActor

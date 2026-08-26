@@ -157,6 +157,17 @@ final class TitermAgentAvatarTests: XCTestCase {
                 in: panel, reversedIndex: index)
             XCTAssertTrue(panel.contains(center))
         }
+        let controls = VoiceAgentDockLayout.pageControlsHitRect(
+            in: panel,
+            reversedIndex: store.visibleItems(panelHeight: height).count)
+        XCTAssertTrue(panel.contains(controls))
+        XCTAssertGreaterThan(controls.width, VoiceAgentDockLayout.avatarSize)
+        XCTAssertFalse(VoiceAgentDockLayout.shouldIgnoreMouseEvents(
+            at: CGPoint(x: controls.midX, y: controls.midY),
+            iconCenters: [], pageControlsRect: controls, expandedCardRect: nil))
+        XCTAssertTrue(VoiceAgentDockLayout.shouldIgnoreMouseEvents(
+            at: CGPoint(x: panel.maxX - 1, y: panel.minY + 1),
+            iconCenters: [], pageControlsRect: controls, expandedCardRect: nil))
     }
 
     func testPinnedAgentReturnsAfterHoveringAnotherAgent() {
