@@ -3,7 +3,7 @@ import XCTest
 @testable import InfinittyKit
 
 final class ProviderDiscoveryTests: XCTestCase {
-    func testWorkspaceMCPExecutableOmitsPaneDiscoveryAndEventTools() throws {
+    func testWorkspaceMCPExecutableExposesFullAppControlSurface() throws {
         let executable = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent(".build/debug/infinitty-mcp").path
         guard FileManager.default.isExecutableFile(atPath: executable) else {
@@ -31,9 +31,16 @@ final class ProviderDiscoveryTests: XCTestCase {
         let tools = try XCTUnwrap(result["tools"] as? [[String: Any]])
         let names = Set(tools.compactMap { $0["name"] as? String })
         XCTAssertEqual(process.terminationStatus, 0)
-        XCTAssertFalse(names.contains("infinitty_list_panes"))
-        XCTAssertFalse(names.contains("infinitty_events"))
-        XCTAssertFalse(names.contains("infinitty_run"))
+        XCTAssertTrue(names.contains("infinitty_list_panes"))
+        XCTAssertTrue(names.contains("infinitty_events"))
+        XCTAssertTrue(names.contains("infinitty_run"))
+        XCTAssertTrue(names.contains("infinitty_new_tab"))
+        XCTAssertTrue(names.contains("infinitty_new_window"))
+        XCTAssertTrue(names.contains("infinitty_split"))
+        XCTAssertTrue(names.contains("infinitty_focus"))
+        XCTAssertTrue(names.contains("infinitty_close"))
+        XCTAssertTrue(names.contains("infinitty_cursor"))
+        XCTAssertTrue(names.contains("infinitty_chat"))
         XCTAssertTrue(names.contains("infinitty_browser_list"))
         XCTAssertFalse(names.contains("infinitty_permission_prompt"),
                        "the internal callback must not appear without a Chat scope")

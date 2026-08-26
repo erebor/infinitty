@@ -1992,33 +1992,18 @@ let tools: [Tool] = [
     ),
 ]
 
-/// Ephemeral Chat bridges set this at process launch. Persistent/manual MCP
-/// registrations omit it and retain the full visible-terminal tool surface for
-/// compatibility.
+/// Ephemeral Chat bridges set this at process launch. The profile describes
+/// how provider-native execution is configured; it must not silently remove
+/// Infinitty controls. Auto Chat is the app's default agent surface and needs
+/// the same app, pane, window, cursor, and terminal command vocabulary as an
+/// externally launched MCP client.
 let mcpToolProfile = ProcessInfo.processInfo.environment["INFINITTY_MCP_PROFILE"]
     ?? "visible-terminal"
-let workspaceBlockedToolNames: Set<String> = [
-    "infinitty_toggle_quick_terminal",
-    "infinitty_list_panes",
-    "infinitty_events",
-    "infinitty_run",
-    "infinitty_screen",
-    "infinitty_history",
-    "infinitty_send",
-    "infinitty_last_output",
-    "infinitty_exit_code",
-    "infinitty_new_tab",
-    "infinitty_new_window",
-    "infinitty_split",
-    "infinitty_focus",
-    "infinitty_close",
-]
 func toolIsAvailableForProfile(_ tool: Tool) -> Bool {
     if tool.name == "infinitty_permission_prompt" {
         return assistantScopeID?.isEmpty == false
     }
-    return mcpToolProfile != "workspace-chat"
-        || !workspaceBlockedToolNames.contains(tool.name)
+    return true
 }
 let availableTools = tools.filter(toolIsAvailableForProfile)
 
@@ -2109,13 +2094,6 @@ while let line = readLine(strippingNewline: true) {
         let args = params["arguments"] as? [String: Any] ?? [:]
         guard let tool = tools.first(where: { $0.name == name }) else {
             replyError(id: id, code: -32602, message: "unknown tool \(name)")
-            continue
-        }
-        guard toolIsAvailableForProfile(tool) else {
-            replyError(
-                id: id,
-                code: -32602,
-                message: "tool \(name) is unavailable in workspace-chat profile")
             continue
         }
         let text = tool.invoke(args)
