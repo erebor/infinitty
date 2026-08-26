@@ -123,6 +123,7 @@ final class ConversationQualityLog: @unchecked Sendable {
     private var aggregateSignalCounts: [String: Int] = [:]
     private var aggregateToolFailureCounts: [String: Int] = [:]
     private var processedBytes: [String: Int] = [:]
+    private var processCreatedFileIdentities: [String: String] = [:]
     private var legacyUnresolvedSegments = Set<String>()
     private var legacyDiscardedBaselineCount = 0
     private var legacyDiscardedSegmentIDs = Set<String>()
@@ -299,10 +300,14 @@ final class ConversationQualityLog: @unchecked Sendable {
             guard data.count + 1 <= maximumFileBytes else { return }
             data.append(0x0A)
             let url = logURL(for: event.timestamp, anticipatedBytes: data.count)
-            if !fileManager.fileExists(atPath: url.path) {
+            let existedBeforeAppend = fileManager.fileExists(atPath: url.path)
+            if !existedBeforeAppend {
                 fileManager.createFile(
                     atPath: url.path, contents: nil,
                     attributes: [.posixPermissions: 0o600])
+                if let identity = fileIdentity(at: url) {
+                    processCreatedFileIdentities[url.lastPathComponent] = identity
+                }
             }
             let handle = try FileHandle(forWritingTo: url)
             defer { try? handle.close() }
@@ -579,6 +584,8 @@ final class ConversationQualityLog: @unchecked Sendable {
         guard let discard = try? createDiscardMarker(for: url) else { return nil }
         do {
             try moveData(url, discard.evidence)
+            processCreatedFileIdentities.removeValue(
+                forKey: url.lastPathComponent)
         } catch {
             try? removeMarkerData(discard.marker)
             return nil
@@ -653,7 +660,12 @@ final class ConversationQualityLog: @unchecked Sendable {
                 }
                 let alreadyCheckpointed = legacyDiscardedSegmentIDs.contains(id)
                 legacyDiscardedSegmentIDs.insert(id)
-                guard !alreadyCheckpointed else { continue }
+                if alreadyCheckpointed {
+                    if originalExists, processedBytes[name] == nil {
+                        reconcileReplacementMetadata(name: name, url: original)
+                    }
+                    continue
+                }
             } else {
                 let original = directoryURL.appendingPathComponent(name)
                 guard !fileManager.fileExists(atPath: original.path) else {
@@ -689,7 +701,9 @@ final class ConversationQualityLog: @unchecked Sendable {
         let size = (try? url.resourceValues(
             forKeys: [.fileSizeKey]).fileSize) ?? 0
         if !isInitialRecovery {
-            if processedBytes[name] == size {
+            let identity = fileIdentity(at: url)
+            if processedBytes[name] == size,
+               processCreatedFileIdentities[name] == identity {
                 legacyUnresolvedSegments.remove(name)
             } else {
                 legacyUnresolvedSegments.insert(name)
@@ -813,7 +827,19 @@ final class ConversationQualityLog: @unchecked Sendable {
             total -= sizes.remove(at: expiredIndex)
             files.remove(at: expiredIndex)
             processedBytes.removeValue(forKey: expired.lastPathComponent)
+            processCreatedFileIdentities.removeValue(
+                forKey: expired.lastPathComponent)
         }
+    }
+
+    private func fileIdentity(at url: URL) -> String? {
+        guard let attributes = try? fileManager.attributesOfItem(
+            atPath: url.path),
+              let system = attributes[.systemNumber] as? NSNumber,
+              let file = attributes[.systemFileNumber] as? NSNumber else {
+            return nil
+        }
+        return "\(system.uint64Value):\(file.uint64Value)"
     }
 
     private func sortedLogFiles(_ urls: [URL]) -> [URL] {
