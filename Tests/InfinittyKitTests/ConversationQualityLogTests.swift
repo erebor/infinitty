@@ -199,8 +199,11 @@ final class ConversationQualityLogTests: XCTestCase {
         encoder.dateEncodingStrategy = .iso8601
         var retainedData = try encoder.encode(retained)
         retainedData.append(0x0A)
-        try retainedData.write(
-            to: directory.appendingPathComponent("2026-08-26-12.jsonl"))
+        let retainedURL = directory.appendingPathComponent("2026-08-26-12.jsonl")
+        try retainedData.write(to: retainedURL)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSince1970: 2)],
+            ofItemAtPath: retainedURL.path)
         try JSONEncoder().encode(legacy).write(
             to: directory.appendingPathComponent("quality-summary.json"))
 
@@ -217,7 +220,7 @@ final class ConversationQualityLogTests: XCTestCase {
             81)
     }
 
-    func testLegacySummaryMigrationReplaysRawTailNewerThanSummaryFile() throws {
+    func testLegacyMigrationReplaysSameSecondBackdatedRawTailByStorageOrder() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -231,7 +234,7 @@ final class ConversationQualityLogTests: XCTestCase {
         let checkpointDate = try XCTUnwrap(summaryURL.resourceValues(
             forKeys: [.contentModificationDateKey]).contentModificationDate)
         let tail = ConversationQualityEvent(
-            timestamp: checkpointDate.addingTimeInterval(1),
+            timestamp: Date(timeIntervalSince1970: 1),
             conversationID: "chat", surface: "chat", kind: "message",
             role: "You", text: "raw tail", tool: nil, toolPhase: nil,
             toolSucceeded: nil, toolErrorCode: nil, argumentKeys: nil, signals: [])
@@ -239,7 +242,10 @@ final class ConversationQualityLogTests: XCTestCase {
         encoder.dateEncodingStrategy = .iso8601
         var data = try encoder.encode(tail)
         data.append(0x0A)
-        try data.write(to: directory.appendingPathComponent("2026-08-26.jsonl"))
+        let tailURL = directory.appendingPathComponent("2026-08-26.jsonl")
+        try data.write(to: tailURL)
+        try FileManager.default.setAttributes(
+            [.modificationDate: checkpointDate], ofItemAtPath: tailURL.path)
 
         let migrated = ConversationQualityLog(directoryURL: directory).summary()
         XCTAssertEqual(migrated.eventCount, 13)
