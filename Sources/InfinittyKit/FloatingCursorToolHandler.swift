@@ -9,8 +9,8 @@ final class FloatingCursorToolHandler: NSObject {
   weak var elementDetector: ElementDetector?
 
   // Callbacks for app-level actions
-  var onScheduleWork: ((agentName: String, work: String) -> Void)?
-  var onExecuteCommand: ((command: String) -> Void)?
+  var onScheduleWork: ((String, String) -> Void)?
+  var onExecuteCommand: ((String) -> Void)?
   var onGetContext: (() -> VoiceContextSnapshot?)?
 
   init(cursorManager: FloatingCursorManager? = nil) {
@@ -154,7 +154,7 @@ final class FloatingCursorToolHandler: NSObject {
       return "Error: Both agent name and work description required"
     }
 
-    onScheduleWork?((agentName, work))
+    onScheduleWork?(agentName, work)
     return "Scheduled work for \(agentName): \(work)"
   }
 
@@ -173,6 +173,32 @@ final class FloatingCursorToolHandler: NSObject {
     return "Executing: \(command)"
   }
 
+  /// "Click the settings button" — points at it, then actually clicks it.
+  func click_element(_ args: [String: Any]) async throws -> String {
+    let target = args["target"] as? String ?? ""
+
+    print("[VoiceTools] click_element: \(target)")
+
+    guard let detector = elementDetector else {
+      return "Error: Element detector not available"
+    }
+    guard let element = detector.detectElementByDescription(target),
+      let view = detector.view(matching: target)
+    else {
+      return "Could not find '\(target)' on screen"
+    }
+
+    let center = CGPoint(x: element.bounds.midX, y: element.bounds.midY)
+    cursorManager?.userCursor.flyTo(center, duration: 0.35) { [weak self] in
+      self?.cursorManager?.userCursor.pointAt(center, with: target)
+    }
+
+    guard CursorViewScanner.click(view) else {
+      return "Found '\(target)' but it would not accept a click"
+    }
+    return "Clicked \(target)"
+  }
+
   // MARK: - Dispatch Tool Call
 
   /// Main entry point for voice model tool calls
@@ -183,6 +209,8 @@ final class FloatingCursorToolHandler: NSObject {
       return try await point_at(args)
     case "annotate_screen":
       return try await annotate_screen(args)
+    case "click_element":
+      return try await click_element(args)
     case "list_panes":
       return try await list_panes(args)
     case "get_context":
@@ -215,6 +243,9 @@ protocol ElementDetectorProtocol {
 
   /// Get text under cursor
   func captureTextUnderCursor() -> String?
+
+  /// The live view behind a spoken description, for clicking it.
+  func view(matching description: String) -> NSView?
 }
 
 // Simple implementation for now (expanded in Phase 3)
@@ -228,18 +259,35 @@ class ElementDetector: NSObject, ElementDetectorProtocol {
   }
 
   func detectElementByDescription(_ description: String) -> DetectedElement? {
-    // TODO: Implement smart element matching
-    // For now, return nil to test gracefully
-    print("[ElementDetector] Would search for: \(description)")
-    return nil
+    guard let match = CursorViewScanner.bestMatch(for: description, in: searchWindow) else {
+      print("[ElementDetector] no match for: \(description)")
+      return nil
+    }
+    print(
+      "[ElementDetector] \(description) -> \(match.candidate.labels.first ?? "?") "
+        + "(score \(String(format: "%.2f", match.score)))")
+    return CursorViewScanner.element(from: match.candidate)
   }
 
   func detectElement(at position: CGPoint) -> DetectedElement? {
-    guard let window = appWindow, let contentView = window.contentView else { return nil }
+    guard let window = searchWindow, let root = window.contentView else { return nil }
+    // `position` is in overlay space; hitTest wants window space.
+    let screenPoint = CursorGeometry.screenPoint(fromOverlay: position, on: window.screen)
+    let inWindow = window.convertPoint(fromScreen: screenPoint)
+    guard let hit = root.hitTest(inWindow),
+      let candidate = CursorViewCandidate(view: hit)
+    else { return nil }
+    return CursorViewScanner.element(from: candidate)
+  }
 
-    // TODO: Traverse view hierarchy to find element at position
-    // For now, return nil
-    return nil
+  /// The live view behind a spoken description, so `click` can act on it.
+  func view(matching description: String) -> NSView? {
+    CursorViewScanner.bestMatch(for: description, in: searchWindow)?.candidate.view
+  }
+
+  /// Scan the window this detector was built for, or whatever is frontmost.
+  private var searchWindow: NSWindow? {
+    appWindow ?? NSApp.keyWindow ?? NSApp.mainWindow
   }
 
   func captureTextUnderCursor() -> String? {

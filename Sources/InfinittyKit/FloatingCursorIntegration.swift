@@ -4,47 +4,58 @@ import AppKit
 /// Call this from App.swift during window setup.
 @MainActor
 final class FloatingCursorIntegration: NSObject {
-  private weak var window: NSWindow?
-  private var tracker: CursorMouseTracker?
-  private var overlay: FloatingCursorOverlayView?
+    /// The app gets exactly ONE overlay panel and ONE mouse tracker.
+    /// Installing per-window (the first cut) stacked a full-screen panel and a
+    /// 60Hz tracker every single time, so you saw several avatars drifting apart
+    /// and the whole thing appeared to grow.
+    private static var shared: FloatingCursorIntegration?
 
-  private let cursor = FloatingCursorManager.shared.userCursor
+    private var overlay: FloatingCursorOverlayWindow?
+    // nonisolated(unsafe) so deinit can reach it; the stop itself hops to main.
+    private nonisolated(unsafe) var tracker: CursorMouseTracker?
 
-  /// Install the floating cursor in a window
-  static func installIn(_ window: NSWindow) {
-    let integration = FloatingCursorIntegration()
-    integration.window = window
-    integration.install()
-    // Keep a reference to prevent early deallocation
-    objc_setAssociatedObject(
-      window, &FloatingCursorIntegrationKey, integration, .OBJC_ASSOCIATION_RETAIN
-    )
-  }
+    private let cursor = FloatingCursorManager.shared.userCursor
 
-  private func install() {
-    guard let window = window, let contentView = window.contentView else { return }
+    /// Idempotent: safe to call on every window creation and every voice start.
+    static func installIn(_ window: NSWindow) {
+        if let existing = shared {
+            existing.overlay?.orderFrontRegardless()
+            return
+        }
+        let integration = FloatingCursorIntegration()
+        integration.install()
+        shared = integration
+    }
 
-    // 1. Install the overlay view (renders cursor, annotations, voice indicators)
-    overlay = FloatingCursorOverlayView.install(in: window, cursor: cursor)
+    /// Tear the overlay down (cursor disabled in settings).
+    static func uninstall() {
+        shared?.overlay?.orderOut(nil)
+        shared?.overlay?.close()
+        shared?.tracker?.stopTracking()
+        shared = nil
+    }
 
-    // 2. Install mouse tracker (polls cursor position, updates floating cursor)
-    tracker = CursorMouseTracker()
-    tracker?.cursor = cursor
-    tracker?.contentView = contentView
-    tracker?.window = window
+    private func install() {
+        // A screen-wide click-through panel, not a subview of the terminal —
+        // the cursor has to be able to leave the app.
+        let panel = FloatingCursorOverlayWindow(cursor: cursor)
+        overlay = panel
 
-    // 3. Start tracking
-    tracker?.startTracking()
+        let tracker = CursorMouseTracker()
+        tracker.cursor = cursor
+        tracker.overlayWindow = panel
+        tracker.startTracking()
+        self.tracker = tracker
 
-    // 4. Enable the cursor
-    FloatingCursorManager.shared.enable()
+        FloatingCursorManager.shared.enable()
 
-    print("[FloatingCursor] Installed in window: \(window.title)")
-  }
+    }
 
-  deinit {
-    tracker?.stopTracking()
-  }
+    deinit {
+        if let tracker {
+            DispatchQueue.main.async { tracker.stopTracking() }
+        }
+    }
 }
 
 // Key for associated object storage

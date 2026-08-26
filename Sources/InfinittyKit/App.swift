@@ -382,6 +382,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var launchCompleted = false
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        // Voice: arm the push-to-talk shortcut, and bring the cursor companion
+        // back if the user left it enabled.
+        VoicePushToTalk.shared.install()
+        if VoiceSettingsStore.shared.cursorEnabled {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                if let window = NSApp.keyWindow ?? NSApp.windows.first {
+                    FloatingCursorIntegration.installIn(window)
+                }
+            }
+        }
+
         // QA hook: open Settings straight away so a screenshot pass can
         // capture it without driving the menu.
         if ProcessInfo.processInfo.environment["INFINITTY_OPEN_SETTINGS"] == "1" {
@@ -7965,6 +7976,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             withTitle: "Design Gallery",
             action: #selector(AppDelegate.showDesignGallery(_:)),
             keyEquivalent: "")
+        let voiceItem = windowMenu.addItem(
+            withTitle: "Voice",
+            action: #selector(AppDelegate.toggleVoice(_:)),
+            keyEquivalent: "v")
+        voiceItem.keyEquivalentModifierMask = [.command, .shift]
         windowMenu.addItem(.separator())
 
         let previousTab = windowMenu.addItem(
@@ -8043,5 +8059,126 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
         main.applyInterfaceFontRecursively(BundledTypography.interfaceFontFamily)
         return main
+    }
+}
+
+// MARK: - Voice (realtime speech-to-speech)
+
+/// Owns the single voice session and the tool handler it drives.
+/// Lives here rather than in an AppDelegate stored property because extensions
+/// can't add storage, and the wiring needs AppDelegate's file-private helpers.
+@MainActor
+final class VoiceHub: ObservableObject {
+    static let shared = VoiceHub()
+
+    let controller = VoiceController()
+    let toolHandler = FloatingCursorToolHandler()
+    private var elementDetector: ElementDetector?
+    private var wired = false
+
+    private init() {}
+    
+
+    /// Push-to-talk pressed: bring the session up if it isn't already.
+    func startFromShortcut() {
+        guard let delegate = NSApp.delegate as? AppDelegate else { return }
+        wire(to: delegate)
+        if let window = NSApp.keyWindow ?? NSApp.windows.first {
+            FloatingCursorIntegration.installIn(window)
+        }
+        Task { @MainActor in
+            do { try await controller.startSession() } catch {
+                NSLog("[Voice] start failed: %@", error.localizedDescription)
+                VoiceHub.shared.lastError = error.localizedDescription
+            }
+        }
+    }
+
+    /// Push-to-talk released.
+    func stopFromShortcut() {
+        controller.stopSession()
+    }
+
+    /// Surfaced by the Voice settings panel so a failed start isn't silent.
+    @Published var lastError: String?
+
+    func wire(to delegate: AppDelegate) {
+        guard !wired else { return }
+        wired = true
+
+        let detector = ElementDetector(window: NSApp.keyWindow)
+        elementDetector = detector
+        toolHandler.elementDetector = detector
+        toolHandler.onExecuteCommand = { [weak delegate] command in
+            delegate?.voiceExecuteCommand(command)
+        }
+        toolHandler.onScheduleWork = { [weak delegate] agent, work in
+            delegate?.voiceScheduleWork(agent: agent, work: work)
+        }
+        toolHandler.onGetContext = { [weak delegate] in
+            delegate?.voiceContextSnapshot()
+        }
+
+        controller.toolHandler = toolHandler
+        controller.contextProvider = { [weak delegate] in delegate?.voiceContextSnapshot() }
+        controller.onStateChange = { [weak self] state in
+            FloatingCursorManager.shared.updateVoiceState(
+                state, activity: self?.controller.activity)
+        }
+        controller.onTranscript = { turn in
+            print("[Voice] \(turn.role): \(turn.text)")
+        }
+    }
+}
+
+extension AppDelegate {
+    /// Cmd+Shift+V — start or stop the realtime voice session.
+    @MainActor
+    @objc func toggleVoice(_ sender: Any?) {
+        let hub = VoiceHub.shared
+        hub.wire(to: self)
+
+        // The cursor overlay is what the voice tools point and draw with.
+        if let window = NSApp.keyWindow {
+            FloatingCursorIntegration.installIn(window)
+        }
+
+        Task { @MainActor in
+            do {
+                try await hub.controller.toggleListening()
+            } catch {
+                let alert = NSAlert()
+                alert.messageText = "Voice unavailable"
+                alert.informativeText = error.localizedDescription
+                alert.alertStyle = .warning
+                alert.runModal()
+            }
+        }
+    }
+
+    /// Tool: execute_command — types the command into the focused pane.
+    func voiceExecuteCommand(_ command: String) {
+        guard let session = focusedSession() ?? activeSessions(in: NSApp.keyWindow ?? NSWindow()).first
+        else { return }
+        session.view.showAgentGlow()
+        session.pty.write(Array(command.utf8) + [0x0D])
+    }
+
+    /// Tool: schedule_work — opens a tab running the named agent CLI on the work.
+    func voiceScheduleWork(agent: String, work: String) {
+        let quoted = "'" + work.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        _ = openTab(cwd: nil, launchCommand: "\(agent) \(quoted)")
+    }
+
+    /// What the model is told about the app when it asks.
+    func voiceContextSnapshot() -> VoiceContextSnapshot? {
+        guard let window = NSApp.keyWindow else { return nil }
+        let active = focusedSession()
+        return VoiceContextSnapshot(
+            activePane: active?.title,
+            visiblePanes: activeSessions(in: window).map { $0.title },
+            selectedText: active?.terminal.selectedText(),
+            recentTerminalOutput: active?.terminal.historyText(lines: 40),
+            timestamp: Date())
     }
 }

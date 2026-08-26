@@ -1,44 +1,72 @@
 import SwiftUI
 
 /// SwiftUI rendering of the floating cursor avatar (triangle + optional label)
+/// openclicky's `ClickyTriangleShape` (spec 15-overlay §5.2), as a Shape.
+///
+/// This started life as a `Canvas`, which drew nothing inside the transparent
+/// overlay panel; a plain Shape composites correctly and is what the spec
+/// describes anyway. Geometry is copied verbatim — SwiftUI's y-down space is
+/// the same space the spec's numbers are written in.
+private struct ClickyTriangleShape: Shape {
+  func path(in rect: CGRect) -> Path {
+    let cx = rect.midX
+    let cy = rect.midY
+    let size = min(rect.width, rect.height) * 0.82
+    let h = (size * 3.0.squareRoot()) / 2
+
+    var path = Path()
+    path.move(to: CGPoint(x: cx, y: cy + h * 0.56))
+    path.addLine(to: CGPoint(x: cx - size / 2, y: cy - h * 0.44))
+    path.addLine(to: CGPoint(x: cx + size / 2, y: cy - h * 0.44))
+    path.closeSubpath()
+    return path
+  }
+}
+
 private struct FloatingCursorTriangle: View {
   let color: NSColor
   let isPointing: Bool
   let isFlying: Bool
+  /// User size scale; openclicky clamps this to [0.65, 1.85].
+  var sizeScale: CGFloat = 1.0
+  /// 1.0 idle, ~1.3 at flight apex — drives the glow radius with it.
+  var flightScale: CGFloat = 1.0
+  /// Filled triangle, or the outline variant.
+  var outlined: Bool = false
+
+  /// openclicky spec §9.5: triangle avatars are 25x33 (48x52 is the *pet*
+  /// sprite size). Anything bigger reads as a giant arrowhead.
+  static let baseSize = CGSize(width: 25, height: 33)
+
+  private var swatch: Color { Color(color) }
 
   var body: some View {
-    Canvas { context, size in
-      // Triangle pointing up by default
-      let width = size.width
-      let height = size.height
-      let cx = width / 2
-      let cy = height / 2
-
-      // Triangle geometry: roughly 0.86 aspect
-      let size_tri = min(width, height) * 0.82
-      let h = (size_tri * sqrt(3)) / 2
-
-      let top = CGPoint(x: cx, y: cy + h * 0.56)
-      let bottomLeft = CGPoint(x: cx - size_tri / 2, y: cy - h * 0.44)
-      let bottomRight = CGPoint(x: cx + size_tri / 2, y: cy - h * 0.44)
-
-      var path = Path()
-      path.move(to: top)
-      path.addLine(to: bottomLeft)
-      path.addLine(to: bottomRight)
-      path.closeSubpath()
-
-      // Filled + glowing shadow
-      context.fill(path, with: .color(Color(color)))
-      context.setBlendMode(.colorDodge)
-      context.stroke(
-        path,
-        with: .color(Color(color).opacity(0.4)),
-        lineWidth: 2
-      )
+    Group {
+      if outlined {
+        ZStack {
+          // Soft halo pass, then the crisp edge — spec §5.1.
+          ClickyTriangleShape()
+            .stroke(swatch.opacity(0.34), style: StrokeStyle(lineWidth: 8, lineJoin: .round))
+            .blur(radius: 1.8)
+          ClickyTriangleShape()
+            .stroke(swatch, style: StrokeStyle(lineWidth: 3.2, lineJoin: .round))
+        }
+      } else {
+        ClickyTriangleShape()
+          .fill(swatch)
+          .overlay(
+            ClickyTriangleShape()
+              .stroke(swatch.opacity(0.9), lineWidth: 1)
+          )
+      }
     }
-    .frame(width: 48, height: 52)
-    .shadow(color: Color(color).opacity(0.6), radius: isFlying ? 12 : 6, y: 2)
+    .frame(
+      width: Self.baseSize.width * sizeScale,
+      height: Self.baseSize.height * sizeScale
+    )
+    // Spec: opacity .86, radius 8 + (flightScale - 1) * 20, so the glow blooms
+    // as the cursor swoops.
+    .shadow(color: swatch.opacity(0.86), radius: 8 + (flightScale - 1.0) * 20)
   }
 }
 
@@ -194,12 +222,36 @@ struct FloatingCursorLayer: View {
         FloatingCursorTriangle(
           color: cursor.avatarColor,
           isPointing: cursor.animationState == .pointing,
-          isFlying: cursor.animationState == .flying
+          isFlying: cursor.animationState == .flying,
+          sizeScale: cursor.avatarScale,
+          flightScale: cursor.scale
         )
-        .position(cursor.position)
+        // ORDER MATTERS. scaleEffect/rotationEffect must be applied to the
+        // avatar itself, BEFORE .position(). Applied after, they transform the
+        // full-screen positioning layer instead: a 12° rotation about the
+        // centre of a 3840-point canvas throws the avatar hundreds of points
+        // away from the mouse and drags it further the further out you go.
         .scaleEffect(cursor.scale)
-        .rotationEffect(.degrees(cursor.rotationDegrees), anchor: .center)
-        .animation(.spring(response: 0.4, dampingFraction: 0.8), value: cursor.position)
+        // Baseline clockwise tilt (spec: triangleBaseRotationDegrees = 12).
+        .rotationEffect(
+          .degrees(FloatingCursor.triangleBaseRotationDegrees + cursor.rotationDegrees))
+        // Sit to the bottom-right of the real pointer instead of underneath
+        // it: the system arrow's hotspot is its top-left tip, so a centred
+        // avatar covers the thing you're aiming with. The clearance comes from
+        // the user's ACTUAL pointer size (Accessibility can scale it 1–4x), not
+        // a fixed number.
+        .position(
+          x: cursor.position.x + cursor.pointerOffset.width
+            + FloatingCursorTriangle.baseSize.width / 2 * cursor.avatarScale,
+          y: cursor.position.y + cursor.pointerOffset.height
+            + FloatingCursorTriangle.baseSize.height / 2 * cursor.avatarScale)
+        // The bounce: spec §9.5 position animation while following the mouse.
+        // A slower/heavier spring is what made it feel dead.
+        .animation(
+          cursor.animationState == .flying
+            ? nil
+            : .spring(response: 0.2, dampingFraction: 0.6, blendDuration: 0),
+          value: cursor.position)
         .transition(.opacity)
 
         // Voice indicator (overlay on cursor)
@@ -281,5 +333,52 @@ final class FloatingCursorOverlayView: NSView {
     overlay.frame = content.bounds
     content.addSubview(overlay, positioned: .above, relativeTo: nil)
     return overlay
+  }
+}
+
+
+/// Screen-wide overlay the cursor actually lives in.
+///
+/// The first cut hosted the avatar inside the terminal window's contentView,
+/// which is why the cursor stopped at the app's edges and why its y axis was
+/// inverted (AppKit view coords are y-up, SwiftUI's are y-down). This is a
+/// borderless click-through panel sized to a whole screen, so the avatar can
+/// follow the mouse anywhere — the same thing openclicky does per screen.
+final class FloatingCursorOverlayWindow: NSPanel {
+  private let hosting: NSHostingView<FloatingCursorLayer>
+  private(set) var screenFrame: NSRect
+
+  init(cursor: FloatingCursor) {
+    let frame = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    hosting = NSHostingView(rootView: FloatingCursorLayer(cursor: cursor))
+    screenFrame = frame
+    super.init(
+      contentRect: frame,
+      styleMask: [.borderless, .nonactivatingPanel],
+      backing: .buffered,
+      defer: false)
+
+    isOpaque = false
+    backgroundColor = .clear
+    hasShadow = false
+    ignoresMouseEvents = true
+    level = .screenSaver
+    collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+    isReleasedWhenClosed = false
+    if #available(macOS 13.0, *) { hosting.sizingOptions = [] }
+    hosting.frame = NSRect(origin: .zero, size: frame.size)
+    hosting.autoresizingMask = [.width, .height]
+    contentView = hosting
+    orderFrontRegardless()
+  }
+
+  override var canBecomeKey: Bool { false }
+  override var canBecomeMain: Bool { false }
+
+  /// Follow the mouse across displays.
+  func follow(_ screen: NSScreen) {
+    guard screen.frame != screenFrame else { return }
+    screenFrame = screen.frame
+    setFrame(screen.frame, display: false)
   }
 }

@@ -8,6 +8,13 @@ import SwiftUI
 /// so the two are interchangeable — same `AppConfig` in, same `onSave` out.
 struct ShadcnSettingsView: View {
     @State private var config: AppConfig
+    @ObservedObject private var voiceSettings = VoiceSettingsStore.shared
+    // Typing edits local state and persists on change; binding a text field
+    // straight at the store made every keystroke republish mid-update.
+    @State private var openAIKeyDraft = VoiceSettingsStore.shared.openAIKey
+    @State private var xaiKeyDraft = VoiceSettingsStore.shared.xaiKey
+    @State private var openAIModelDraft = VoiceSettingsStore.shared.openAIModel
+    @State private var xaiModelDraft = VoiceSettingsStore.shared.xaiModel
     // QA hook: lets a screenshot pass open straight onto a panel.
     @State private var panel: SettingsPanel = SettingsPanel(
         rawValue: ProcessInfo.processInfo.environment["INFINITTY_SETTINGS_PANEL"] ?? ""
@@ -193,6 +200,7 @@ struct ShadcnSettingsView: View {
                     case .appearance: appearancePanel
                     case .terminal: terminalPanel
                     case .pet: petPanel
+                    case .voice: voicePanel
                     case .agents: agentsPanel
                     case .about: aboutPanel
                     }
@@ -331,6 +339,113 @@ struct ShadcnSettingsView: View {
                 )
             }
             ShadcnSliderRow("Size", value: doubleBinding(\.petScale), in: 0.2...2, step: 0.05)
+        }
+    }
+
+    private var voicePanel: some View {
+        Group {
+            SettingsSection("Voice") {
+                SettingsRow("Provider") {
+                    ShadcnSelect(
+                        "Provider",
+                        selection: Binding(
+                            get: { Optional(voiceSettings.provider.rawValue) },
+                            set: {
+                                voiceSettings.provider =
+                                    VoiceProvider(rawValue: $0 ?? "openai") ?? .openai
+                            }
+                        ),
+                        width: 200,
+                        options: [("openai", "OpenAI Realtime"), ("xai", "Grok Voice")]
+                    )
+                }
+                SettingsRow("Start talking with") {
+                    ShadcnSelect(
+                        "Activation",
+                        selection: Binding(
+                            get: { Optional(voiceSettings.activation.rawValue) },
+                            set: {
+                                voiceSettings.activation =
+                                    VoiceSettingsStore.Activation(rawValue: $0 ?? "")
+                                    ?? .controlOption
+                            }
+                        ),
+                        width: 220,
+                        options: VoiceSettingsStore.Activation.allCases.map {
+                            ($0.rawValue, $0.label)
+                        }
+                    )
+                }
+                Text(
+                    voiceSettings.activation == .controlOption
+                        ? "Hold control + option anywhere to talk; let go to stop. "
+                            + "Outside Infinitty this needs Accessibility permission."
+                        : "Window ▸ Voice, or ⌘⇧V, starts and stops the session."
+                )
+                .font(theme.typography.sans(theme.typography.xs))
+                .foregroundStyle(mutedForeground)
+            }
+
+            SettingsSection("API keys") {
+                SettingsRow("OpenAI") {
+                    ShadcnTextField(
+                        "sk-…",
+                        text: $openAIKeyDraft,
+                        isSecure: true
+                    )
+                    .frame(width: 260)
+                }
+                SettingsRow("Model") {
+                    ShadcnTextField(
+                        VoiceSettingsStore.defaultOpenAIModel,
+                        text: $openAIModelDraft
+                    )
+                    .frame(width: 260)
+                }
+                SettingsRow("xAI") {
+                    ShadcnTextField(
+                        "xai-…",
+                        text: $xaiKeyDraft,
+                        isSecure: true
+                    )
+                    .frame(width: 260)
+                }
+                SettingsRow("Model") {
+                    ShadcnTextField(
+                        VoiceSettingsStore.defaultXaiModel,
+                        text: $xaiModelDraft
+                    )
+                    .frame(width: 260)
+                }
+                Text(
+                    voiceSettings.activeProviderHasKey
+                        ? "Key found for the selected provider."
+                        : "No key for the selected provider — voice will not start. "
+                            + "$OPENAI_API_KEY / $XAI_API_KEY also work when Infinitty is "
+                            + "launched from a shell."
+                )
+                .font(theme.typography.sans(theme.typography.xs))
+                .foregroundStyle(mutedForeground)
+            }
+            .onChange(of: openAIKeyDraft) { voiceSettings.openAIKey = $1 }
+            .onChange(of: xaiKeyDraft) { voiceSettings.xaiKey = $1 }
+            .onChange(of: openAIModelDraft) { voiceSettings.openAIModel = $1 }
+            .onChange(of: xaiModelDraft) { voiceSettings.xaiModel = $1 }
+
+            SettingsSection("Cursor companion") {
+                SettingsToggleRow(
+                    "Show the floating cursor",
+                    isOn: Binding(
+                        get: { voiceSettings.cursorEnabled },
+                        set: { voiceSettings.cursorEnabled = $0 }
+                    ))
+                Text(
+                    "A screen-wide avatar that follows the mouse and is what voice points, "
+                        + "draws and clicks with."
+                )
+                .font(theme.typography.sans(theme.typography.xs))
+                .foregroundStyle(mutedForeground)
+            }
         }
     }
 
@@ -493,7 +608,7 @@ struct ShadcnSettingsView: View {
 // MARK: - Panels
 
 enum SettingsPanel: String, CaseIterable, Identifiable {
-    case appearance, terminal, pet, agents, about
+    case appearance, terminal, pet, voice, agents, about
 
     var id: String { rawValue }
 
@@ -502,6 +617,7 @@ enum SettingsPanel: String, CaseIterable, Identifiable {
         case .appearance: "Appearance"
         case .terminal: "Terminal"
         case .pet: "Pet"
+        case .voice: "Voice"
         case .agents: "Agents"
         case .about: "About"
         }
@@ -512,6 +628,7 @@ enum SettingsPanel: String, CaseIterable, Identifiable {
         case .appearance: "paintpalette"
         case .terminal: "terminal"
         case .pet: "pawprint"
+        case .voice: "mic"
         case .agents: "sparkles"
         case .about: "info.circle"
         }

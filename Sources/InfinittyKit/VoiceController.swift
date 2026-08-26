@@ -1,3 +1,4 @@
+import AVFoundation
 import AppKit
 import Foundation
 
@@ -137,9 +138,13 @@ final class VoiceController: NSObject, ObservableObject {
   var onToolEvent: ((VoiceToolEvent) -> Void)?
   var onTranscript: ((VoiceTranscriptTurn) -> Void)?
 
+  /// Runs tool calls the model makes (cursor, agents, commands).
+  weak var toolHandler: FloatingCursorToolHandler?
+  /// Supplies a snapshot of app state for `syncContext()`.
+  var contextProvider: (() -> VoiceContextSnapshot?)?
+
   // Session handle (kept alive while voice is active)
   private var sessionHandle: VoiceSessionHandle?
-  private var audioEngine: AVAudioEngine?
 
   override init() {
     super.init()
@@ -149,17 +154,12 @@ final class VoiceController: NSObject, ObservableObject {
 
   /// Start voice session
   func startSession() async throws {
-    guard status == .idle else { return }
+    guard sessionHandle == nil else { return }
 
     updateStatus(.connecting)
 
     do {
-      switch voiceProvider {
-      case .openai:
-        try await startOpenAISession()
-      case .xai:
-        try await startXaiSession()
-      }
+      try await startRealtimeSession(provider: voiceProvider)
     } catch {
       updateStatus(.error(error.localizedDescription))
       throw error
@@ -170,6 +170,8 @@ final class VoiceController: NSObject, ObservableObject {
   func stopSession() {
     sessionHandle?.stop()
     sessionHandle = nil
+    isListening = false
+    audioLevel = 0
     updateStatus(.stopped)
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
       self?.updateStatus(.idle)
@@ -178,110 +180,169 @@ final class VoiceController: NSObject, ObservableObject {
 
   /// Toggle voice on/off
   func toggleListening() async throws {
-    if status.isActive {
+    if sessionHandle != nil {
       stopSession()
     } else {
       try await startSession()
     }
   }
 
-  // MARK: - OpenAI Realtime Integration
+  // MARK: - Provider endpoints
 
-  private func startOpenAISession() async throws {
-    // 1. Mint ephemeral key from server
-    guard let sessionData = try await mintEphemeralSession(provider: .openai) else {
-      throw NSError(domain: "VoiceController", code: 1, userInfo: [
-        NSLocalizedDescriptionKey: "Failed to mint ephemeral session"
-      ])
-    }
-
-    print("[Voice] OpenAI Realtime session acquired")
-    updateStatus(.listening)
-    updateActivity("Listening...")
-
-    // 2. Set up WebRTC peer connection
-    // NOTE: Full implementation would use WebRTC framework
-    // For now, placeholder that shows the pattern
-
-    // 3. Send system instructions to model
-    let instructions = buildSystemInstructions()
-    let tools = buildToolDefinitions()
-
-    // 4. Keep session alive
-    // (Real implementation would use WebRTC callbacks)
-    sessionHandle = OpenAIVoiceSession(
-      ephemeralKey: sessionData.ephemeralKey,
-      model: sessionData.model,
-      onTranscript: { [weak self] turn in
-        self?.handleTranscript(turn)
-      },
-      onToolEvent: { [weak self] event in
-        self?.handleToolEvent(event)
-      }
-    )
+  /// Where each provider's realtime socket lives, and what it's called there.
+  /// Every value is overridable in defaults so a protocol change doesn't need a
+  /// rebuild: e.g. `defaults write com.jasonkneen.infinitty VoiceModelOpenAI gpt-realtime`
+  private struct ProviderEndpoint {
+    var host: String
+    var model: String
+    var voice: String
+    var keyEnvVar: String
+    var keyDefaultsKey: String
   }
 
-  private func startXaiSession() async throws {
-    // Similar to OpenAI, but uses WebSocket to Grok voice 2
-    guard let sessionData = try await mintEphemeralSession(provider: .xai) else {
-      throw NSError(domain: "VoiceController", code: 2, userInfo: [
-        NSLocalizedDescriptionKey: "Failed to mint Grok session"
-      ])
+  private func endpoint(for provider: VoiceProvider) -> ProviderEndpoint {
+    let defaults = UserDefaults.standard
+    switch provider {
+    case .openai:
+      return ProviderEndpoint(
+        host: defaults.string(forKey: "VoiceHostOpenAI") ?? "wss://api.openai.com/v1/realtime",
+        model: defaults.string(forKey: "VoiceModelOpenAI") ?? "gpt-realtime-2.1-mini",
+        voice: defaults.string(forKey: "VoiceNameOpenAI") ?? "marin",
+        keyEnvVar: "OPENAI_API_KEY",
+        keyDefaultsKey: "OpenAIAPIKey")
+    case .xai:
+      return ProviderEndpoint(
+        host: defaults.string(forKey: "VoiceHostXai") ?? "wss://api.x.ai/v1/realtime",
+        model: defaults.string(forKey: "VoiceModelXai") ?? "grok-voice-think-fast-2.0",
+        voice: defaults.string(forKey: "VoiceNameXai") ?? "eve",
+        keyEnvVar: "XAI_API_KEY",
+        keyDefaultsKey: "XAIAPIKey")
     }
-
-    print("[Voice] Grok voice session acquired")
-    updateStatus(.listening)
-    updateActivity("Grok Voice 2 listening...")
-
-    let instructions = buildSystemInstructions()
-    let tools = buildToolDefinitions()
-
-    sessionHandle = XaiVoiceSession(
-      ephemeralKey: sessionData.ephemeralKey,
-      wsUrl: sessionData.wsUrl,
-      onTranscript: { [weak self] turn in
-        self?.handleTranscript(turn)
-      },
-      onToolEvent: { [weak self] event in
-        self?.handleToolEvent(event)
-      }
-    )
   }
 
-  // MARK: - Server Communication
+  /// Env first (works under `swift run`), then defaults (the only thing that
+  /// reaches Infinitty.app when it is launched from Finder).
+  private func apiKey(for endpoint: ProviderEndpoint) -> String? {
+    if let env = ProcessInfo.processInfo.environment[endpoint.keyEnvVar],
+      !env.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    {
+      return env
+    }
+    if let stored = UserDefaults.standard.string(forKey: endpoint.keyDefaultsKey),
+      !stored.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    {
+      return stored
+    }
+    return nil
+  }
 
-  /// Request ephemeral session key from server
-  private func mintEphemeralSession(provider: VoiceProvider) async throws
-    -> (ephemeralKey: String, wsUrl: String?, model: String)?
-  {
-    let url = URL(string: "http://localhost:3000/api/realtime/session")!
-    var request = URLRequest(url: url)
-    request.httpMethod = "POST"
-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+  // MARK: - Connecting
 
-    let payload: [String: Any] = [
-      "provider": provider.rawValue,
-      "model": provider == .xai ? "grok-voice-2" : nil,
-      "voice": provider == .xai ? "eve" : nil
-    ].compactMapValues { $0 }
+  private func startRealtimeSession(provider: VoiceProvider) async throws {
+    let endpoint = endpoint(for: provider)
 
-    request.httpBody = try JSONSerialization.data(withJSONObject: payload)
-
-    let (data, response) = try await URLSession.shared.data(for: request)
-    guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
-      throw NSError(domain: "VoiceController", code: 3)
+    guard let key = apiKey(for: endpoint) else {
+      throw NSError(
+        domain: "VoiceController", code: 1,
+        userInfo: [
+          NSLocalizedDescriptionKey:
+            "No API key. Set $\(endpoint.keyEnvVar), or run: "
+            + "defaults write com.jasonkneen.infinitty \(endpoint.keyDefaultsKey) '<key>'"
+        ])
     }
 
-    let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-    let ephemeralKey = json?["value"] as? String ?? json?["ephemeralKey"] as? String
-    let wsUrl = json?["wsUrl"] as? String
-    let model = json?["model"] as? String ?? "gpt-realtime-2.1-mini"
-
-    guard let key = ephemeralKey else {
-      throw NSError(domain: "VoiceController", code: 4)
+    guard await requestMicrophoneAccess() else {
+      throw NSError(
+        domain: "VoiceController", code: 2,
+        userInfo: [
+          NSLocalizedDescriptionKey:
+            "Microphone access denied — enable Infinitty in System Settings › Privacy › Microphone"
+        ])
     }
 
-    return (key, wsUrl, model)
+    var components = URLComponents(string: endpoint.host)
+    components?.queryItems = [URLQueryItem(name: "model", value: endpoint.model)]
+    guard let url = components?.url else {
+      throw NSError(
+        domain: "VoiceController", code: 3,
+        userInfo: [NSLocalizedDescriptionKey: "Bad voice endpoint: \(endpoint.host)"])
+    }
+
+    let config = RealtimeVoiceSession.Config(
+      provider: provider,
+      url: url,
+      apiKey: key,
+      voice: endpoint.voice,
+      instructions: buildSystemInstructions(),
+      tools: buildToolDefinitions(),
+      turnDetection: UserDefaults.standard.string(forKey: "VoiceTurnDetection") ?? "server_vad")
+
+    let session = RealtimeVoiceSession(config: config)
+    session.onTranscript = { [weak self] turn in self?.handleTranscript(turn) }
+    session.onToolEvent = { [weak self] event in self?.handleToolEvent(event) }
+    session.onActivity = { [weak self] text in self?.updateActivity(text) }
+    session.onAudioLevel = { [weak self] level in
+      DispatchQueue.main.async { self?.audioLevel = level }
+    }
+    session.onConnected = { [weak self] in
+      self?.updateStatus(.listening)
+      self?.updateActivity("Listening…")
+      DispatchQueue.main.async { self?.isListening = true }
+    }
+    session.onError = { [weak self] message in
+      print("[Voice] \(message)")
+      self?.updateStatus(.error(message))
+      // Drop the dead session so the next ⌘⇧V starts a fresh one.
+      DispatchQueue.main.async {
+        self?.sessionHandle?.stop()
+        self?.sessionHandle = nil
+        self?.isListening = false
+        self?.audioLevel = 0
+      }
+    }
+    session.toolDispatch = { [weak self] name, args in
+      await self?.runTool(name: name, args: args) ?? "Tool handler unavailable"
+    }
+
+    try session.start()
+    sessionHandle = session
+    print("[Voice] connecting to \(url.absoluteString)")
+  }
+
+  /// Runs a model tool call against the cursor/agent tool handler.
+  private func runTool(name: String, args: [String: Any]) async -> String {
+    guard let handler = toolHandler else {
+      return "Tool \(name) is unavailable: no tool handler is installed"
+    }
+    do {
+      let result = try await handler.dispatchTool(name: name, args: args)
+      return String(describing: result)
+    } catch {
+      return "Tool \(name) failed: \(error.localizedDescription)"
+    }
+  }
+
+  private func requestMicrophoneAccess() async -> Bool {
+    switch AVCaptureDevice.authorizationStatus(for: .audio) {
+    case .authorized: return true
+    case .denied, .restricted: return false
+    case .notDetermined:
+      return await AVCaptureDevice.requestAccess(for: .audio)
+    @unknown default:
+      return false
+    }
+  }
+
+  /// Speak to the model as text — used for wiring checks and for pushing
+  /// app notifications into the conversation.
+  func sendText(_ text: String) {
+    (sessionHandle as? RealtimeVoiceSession)?.sendUserText(text)
+  }
+
+  /// Push current app state to the model without prompting a reply.
+  func syncContext() {
+    guard let context = contextProvider?() else { return }
+    sessionHandle?.syncContext(context)
   }
 
   // MARK: - System Instructions & Tools
@@ -291,6 +352,7 @@ final class VoiceController: NSObject, ObservableObject {
     You are a voice assistant integrated into the Infinitty terminal application.
     You have access to tools to:
     - Point the cursor at UI elements ("point at the login button")
+    - Click buttons, tabs and controls ("click the settings button")
     - Draw annotations (circles, rectangles) to highlight things
     - Detect and describe what's on screen
     - Schedule and manage work for agents
@@ -300,8 +362,8 @@ final class VoiceController: NSObject, ObservableObject {
     Be direct and concise. Speak in short sentences. Use tools actively — when the user
     mentions a UI element, point at it. When they ask about something visual, describe it.
 
-    Available tools: point_at, annotate_screen, list_panes, get_context, schedule_work,
-    execute_command
+    Available tools: point_at, annotate_screen, click_element, list_panes, get_context,
+    schedule_work, execute_command
     """
   }
 
@@ -344,6 +406,23 @@ final class VoiceController: NSObject, ObservableObject {
             ]
           ],
           "required": ["shape", "target"]
+        ]
+      ],
+      [
+        "type": "function",
+        "name": "click_element",
+        "description":
+          "Click a button, tab, or control in the app by describing it. Use this to actually "
+          + "operate the UI, not just point at it.",
+        "parameters": [
+          "type": "object",
+          "properties": [
+            "target": [
+              "type": "string",
+              "description": "What to click (e.g., 'settings button', 'close tab')"
+            ]
+          ],
+          "required": ["target"]
         ]
       ],
       [
@@ -429,77 +508,5 @@ final class VoiceController: NSObject, ObservableObject {
     DispatchQueue.main.async { [weak self] in
       self?.activity = text
     }
-  }
-}
-
-// MARK: - Placeholder Session Implementations
-
-// These would be expanded to full WebRTC/WebSocket implementations
-
-private class OpenAIVoiceSession: NSObject, VoiceSessionHandle {
-  private let ephemeralKey: String
-  private let model: String
-  private var onTranscript: (VoiceTranscriptTurn) -> Void
-  private var onToolEvent: (VoiceToolEvent) -> Void
-
-  init(
-    ephemeralKey: String,
-    model: String,
-    onTranscript: @escaping (VoiceTranscriptTurn) -> Void,
-    onToolEvent: @escaping (VoiceToolEvent) -> Void
-  ) {
-    self.ephemeralKey = ephemeralKey
-    self.model = model
-    self.onTranscript = onTranscript
-    self.onToolEvent = onToolEvent
-    super.init()
-    // TODO: Set up WebRTC connection to api.openai.com
-  }
-
-  func stop() {
-    // TODO: Close WebRTC connection
-  }
-
-  func syncContext(_ context: VoiceContextSnapshot) {
-    // TODO: Send context update over data channel
-  }
-
-  func notify(_ text: String) {
-    // TODO: Send notification text to model
-  }
-}
-
-private class XaiVoiceSession: NSObject, VoiceSessionHandle {
-  private let ephemeralKey: String
-  private let wsUrl: String
-  private var webSocket: URLSessionWebSocketTask?
-  private var onTranscript: (VoiceTranscriptTurn) -> Void
-  private var onToolEvent: (VoiceToolEvent) -> Void
-
-  init(
-    ephemeralKey: String,
-    wsUrl: String,
-    onTranscript: @escaping (VoiceTranscriptTurn) -> Void,
-    onToolEvent: @escaping (VoiceToolEvent) -> Void
-  ) {
-    self.ephemeralKey = ephemeralKey
-    self.wsUrl = wsUrl
-    self.onTranscript = onTranscript
-    self.onToolEvent = onToolEvent
-    super.init()
-    // TODO: Set up WebSocket connection to Grok
-  }
-
-  func stop() {
-    webSocket?.cancel(with: .goingAway, reason: nil)
-    webSocket = nil
-  }
-
-  func syncContext(_ context: VoiceContextSnapshot) {
-    // TODO: Send context update over WebSocket
-  }
-
-  func notify(_ text: String) {
-    // TODO: Send notification over WebSocket
   }
 }

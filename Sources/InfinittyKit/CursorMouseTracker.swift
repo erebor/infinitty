@@ -7,80 +7,61 @@ import AppKit
 @MainActor
 final class CursorMouseTracker: NSObject {
   weak var cursor: FloatingCursor?
-  weak var contentView: NSView?
-  weak var window: NSWindow?
+  weak var overlayWindow: FloatingCursorOverlayWindow?
 
-  private var displayLink: CVDisplayLink?
+  // nonisolated(unsafe) so deinit (which is not main-actor isolated) can stop it.
+  private nonisolated(unsafe) var pollTimer: Timer?
   private var lastPosition: CGPoint = .zero
   private var isTracking: Bool = false
 
   deinit {
-    stopTracking()
+    pollTimer?.invalidate()
   }
 
   /// Begin tracking mouse position
   func startTracking() {
     guard !isTracking else { return }
     isTracking = true
-
-    // Use CVDisplayLink for smooth 60Hz polling (synchronized with display refresh)
-    var displayLink: CVDisplayLink?
-    let result = CVDisplayLinkCreateWithActiveCGDisplay(&displayLink)
-
-    guard result == kCVReturnSuccess, let link = displayLink else {
-      // Fallback to Timer if CVDisplayLink isn't available
-      startWithTimer()
-      return
-    }
-
-    // Set up callback
-    let displayLinkHandle = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-    CVDisplayLinkSetOutputCallback(
-      link,
-      { _, _, _, _, _, displayLinkHandle in
-        let trackerPtr = Unmanaged<CursorMouseTracker>.fromOpaque(displayLinkHandle!)
-        trackerPtr.takeUnretainedValue().updatePosition()
-        return kCVReturnSuccess
-      },
-      displayLinkHandle
-    )
-
-    self.displayLink = link
-    CVDisplayLinkStart(link)
+    startWithTimer()
   }
 
   /// Stop tracking mouse position
   func stopTracking() {
     guard isTracking else { return }
     isTracking = false
-
-    if let link = displayLink {
-      CVDisplayLinkStop(link)
-    }
-    displayLink = nil
+    pollTimer?.invalidate()
+    pollTimer = nil
   }
 
   // MARK: - Private
 
-  /// Fallback to Timer-based polling if CVDisplayLink isn't available
+  /// Poll the system cursor on the main run loop at ~60Hz.
+  /// (CVDisplayLink is unavailable to Swift on current SDKs, so this is the only path.)
   private func startWithTimer() {
     let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-      self?.updatePosition()
+      MainActor.assumeIsolated { self?.updatePosition() }
     }
     RunLoop.main.add(timer, forMode: .common)
-    // Keep a reference (usually the timer is retained by RunLoop)
+    pollTimer = timer
   }
 
   /// Poll system cursor and update floating cursor position
   private func updatePosition() {
-    guard let cursor = cursor, let window = window else { return }
+    guard let cursor = cursor else { return }
 
     let screenPoint = NSEvent.mouseLocation
-    guard let contentView = contentView else { return }
+    let screen =
+      NSScreen.screens.first { $0.frame.contains(screenPoint) } ?? NSScreen.main
+    guard let screen else { return }
+    overlayWindow?.follow(screen)
 
-    // Convert from screen coordinates to window's content view coordinates
-    let windowRect = window.convertFromScreen(NSRect(origin: screenPoint, size: .zero))
-    let localPoint = contentView.convert(windowRect.origin, from: nil)
+    // NSEvent.mouseLocation is screen coords with the origin bottom-left;
+    // SwiftUI draws y-down. Flipping here — once — is what stops the avatar
+    // travelling down the screen when the mouse goes up.
+    let frame = screen.frame
+    let localPoint = CGPoint(
+      x: screenPoint.x - frame.minX,
+      y: frame.maxY - screenPoint.y)
 
     // Only update if position changed to avoid excessive redraws
     let delta = hypot(localPoint.x - lastPosition.x, localPoint.y - lastPosition.y)
@@ -96,9 +77,14 @@ final class CursorMouseTracker: NSObject {
 @MainActor
 final class CursorMouseTrackerGesture: NSObject {
   weak var cursor: FloatingCursor?
-  weak var contentView: NSView?
+  nonisolated(unsafe) weak var contentView: NSView?
 
-  private var trackingArea: NSTrackingArea?
+  private nonisolated(unsafe) var trackingArea: NSTrackingArea?
+
+  private struct TrackingAreaRemoval: @unchecked Sendable {
+    let view: NSView
+    let area: NSTrackingArea
+  }
 
   /// Install gesture tracking on a view
   func installOn(_ view: NSView) {
@@ -120,21 +106,25 @@ final class CursorMouseTrackerGesture: NSObject {
     trackingArea = nil
   }
 
-  override func mouseMoved(with event: NSEvent) {
+  @objc func mouseMoved(with event: NSEvent) {
     guard let contentView = contentView else { return }
     let localPoint = contentView.convert(event.locationInWindow, from: nil)
     cursor?.updatePosition(localPoint)
   }
 
-  override func mouseEntered(with event: NSEvent) {
+  @objc func mouseEntered(with event: NSEvent) {
     cursor?.show()
   }
 
-  override func mouseExited(with event: NSEvent) {
+  @objc func mouseExited(with event: NSEvent) {
     cursor?.hide()
   }
 
   deinit {
-    remove()
+    // deinit is not main-actor isolated; hand the AppKit work back to main.
+    if let area = trackingArea, let view = contentView {
+      let removal = TrackingAreaRemoval(view: view, area: area)
+      DispatchQueue.main.async { removal.view.removeTrackingArea(removal.area) }
+    }
   }
 }
