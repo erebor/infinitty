@@ -382,14 +382,20 @@ final class ConversationQualityLog: @unchecked Sendable {
             ])
             let modified = values?.contentModificationDate ?? .distantPast
             guard modified >= checkpointDate else { continue }
-            guard let data = try? Data(contentsOf: url) else { continue }
-            let events = data.split(separator: 0x0A).compactMap {
+            let createdAfterCheckpoint = values?.creationDate.map {
+                $0 > checkpointDate
+            } ?? false
+            guard let data = try? Data(contentsOf: url) else {
+                legacyUnresolvedSegments.insert(url.lastPathComponent)
+                continue
+            }
+            let lines = data.split(separator: 0x0A)
+            let events = lines.compactMap {
                 try? decoder.decode(ConversationQualityEvent.self, from: Data($0))
             }
-            let createdAfterCheckpoint = values?.creationDate.map {
-                $0 >= checkpointDate
-            } ?? false
-            if createdAfterCheckpoint {
+            if events.count != lines.count {
+                legacyUnresolvedSegments.insert(url.lastPathComponent)
+            } else if createdAfterCheckpoint {
                 for event in events { applyToAggregate(event) }
             } else {
                 legacyUnresolvedSegments.insert(url.lastPathComponent)
@@ -485,8 +491,11 @@ final class ConversationQualityLog: @unchecked Sendable {
         }
         var total = sizes.reduce(0, +)
         while files.count > 1, total > maximumTotalBytes {
-            total -= sizes.removeFirst()
-            let expired = files.removeFirst()
+            guard let expiredIndex = files.firstIndex(where: {
+                !legacyUnresolvedSegments.contains($0.lastPathComponent)
+            }) else { break }
+            total -= sizes.remove(at: expiredIndex)
+            let expired = files.remove(at: expiredIndex)
             processedBytes.removeValue(forKey: expired.lastPathComponent)
             try? fileManager.removeItem(at: expired)
         }

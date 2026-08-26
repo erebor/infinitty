@@ -244,7 +244,11 @@ final class ConversationQualityLogTests: XCTestCase {
         try data.write(to: tailURL)
         let sameFilesystemSecond = Date(timeIntervalSince1970: 100)
         try FileManager.default.setAttributes(
-            [.modificationDate: sameFilesystemSecond], ofItemAtPath: tailURL.path)
+            [.modificationDate: sameFilesystemSecond],
+            ofItemAtPath: tailURL.path)
+        try FileManager.default.setAttributes(
+            [.creationDate: sameFilesystemSecond.addingTimeInterval(1)],
+            ofItemAtPath: tailURL.path)
         try FileManager.default.setAttributes(
             [.modificationDate: sameFilesystemSecond], ofItemAtPath: summaryURL.path)
 
@@ -364,6 +368,106 @@ final class ConversationQualityLogTests: XCTestCase {
             ConversationQualityLog(directoryURL: directory)
                 .legacyUnresolvedSegmentCount(),
             1)
+    }
+
+    func testLegacyMigrationMarksEqualCreationTimeUnresolved() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        let sharedTime = Date(timeIntervalSince1970: 100)
+        let segmentURL = directory.appendingPathComponent("2026-08-26.jsonl")
+        let event = ConversationQualityEvent(
+            timestamp: sharedTime, conversationID: "chat", surface: "chat",
+            kind: "message", role: "You", text: "ambiguous", tool: nil,
+            toolPhase: nil, toolSucceeded: nil, toolErrorCode: nil,
+            argumentKeys: nil, signals: [])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var data = try encoder.encode(event)
+        data.append(0x0A)
+        try data.write(to: segmentURL)
+        let summaryURL = directory.appendingPathComponent("quality-summary.json")
+        try JSONEncoder().encode(ConversationQualitySummary(
+            eventCount: 4, messageCount: 4, toolCallCount: 0,
+            failedToolCallCount: 0, signalCounts: [:], toolFailureCounts: [:]))
+            .write(to: summaryURL)
+        try FileManager.default.setAttributes(
+            [.creationDate: sharedTime, .modificationDate: sharedTime],
+            ofItemAtPath: segmentURL.path)
+        try FileManager.default.setAttributes(
+            [.modificationDate: sharedTime], ofItemAtPath: summaryURL.path)
+
+        let log = ConversationQualityLog(directoryURL: directory)
+        XCTAssertEqual(log.summary().eventCount, 4)
+        XCTAssertEqual(log.legacyUnresolvedSegmentCount(), 1)
+    }
+
+    func testLegacyMigrationMarksMalformedNewSegmentUnresolvedAcrossRestart() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        let summaryURL = directory.appendingPathComponent("quality-summary.json")
+        try JSONEncoder().encode(ConversationQualitySummary(
+            eventCount: 6, messageCount: 6, toolCallCount: 0,
+            failedToolCallCount: 0, signalCounts: [:], toolFailureCounts: [:]))
+            .write(to: summaryURL)
+        let checkpointDate = try XCTUnwrap(summaryURL.resourceValues(
+            forKeys: [.contentModificationDateKey]).contentModificationDate)
+        let segmentURL = directory.appendingPathComponent("2026-08-27.jsonl")
+        try Data("not-json\n".utf8).write(to: segmentURL)
+        try FileManager.default.setAttributes(
+            [.creationDate: checkpointDate.addingTimeInterval(1),
+             .modificationDate: checkpointDate.addingTimeInterval(1)],
+            ofItemAtPath: segmentURL.path)
+
+        let migrated = ConversationQualityLog(directoryURL: directory)
+        XCTAssertEqual(migrated.summary().eventCount, 6)
+        XCTAssertEqual(migrated.legacyUnresolvedSegmentCount(), 1)
+        XCTAssertEqual(
+            ConversationQualityLog(directoryURL: directory)
+                .legacyUnresolvedSegmentCount(),
+            1)
+    }
+
+    func testRetentionPreservesUnresolvedLegacyEvidence() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        let segmentURL = directory.appendingPathComponent("2026-08-26.jsonl")
+        try Data("ambiguous legacy bytes\n".utf8).write(to: segmentURL)
+        try FileManager.default.setAttributes(
+            [.creationDate: Date(timeIntervalSince1970: 1)],
+            ofItemAtPath: segmentURL.path)
+        let summaryURL = directory.appendingPathComponent("quality-summary.json")
+        try JSONEncoder().encode(ConversationQualitySummary(
+            eventCount: 1, messageCount: 1, toolCallCount: 0,
+            failedToolCallCount: 0, signalCounts: [:], toolFailureCounts: [:]))
+            .write(to: summaryURL)
+        let checkpointDate = try XCTUnwrap(summaryURL.resourceValues(
+            forKeys: [.contentModificationDateKey]).contentModificationDate)
+        try FileManager.default.setAttributes(
+            [.modificationDate: checkpointDate.addingTimeInterval(1)],
+            ofItemAtPath: segmentURL.path)
+        let log = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 1_024)
+        XCTAssertEqual(log.legacyUnresolvedSegmentCount(), 1)
+        for index in 0..<12 {
+            log.recordMessage(
+                conversationID: "new", surface: "chat", role: "You",
+                text: "\(index)-" + String(repeating: "x", count: 400),
+                timestamp: Date(timeIntervalSince1970: 2_000 + Double(index)))
+        }
+        _ = log.summary()
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: segmentURL.path))
+        XCTAssertEqual(log.legacyUnresolvedSegmentCount(), 1)
     }
 
     func testOversizedToolMetadataIsBoundedWithinFileAndRetentionCaps() throws {
