@@ -576,9 +576,16 @@ final class ConversationQualityLogTests: XCTestCase {
 
         XCTAssertEqual(log.legacyUnresolvedSegmentCount(), 4)
         XCTAssertEqual(log.legacyDiscardedSegmentCountValue(), 0)
-        XCTAssertTrue(evidenceURLs.allSatisfy {
+        let quarantine = directory.appendingPathComponent(
+            "LegacyDiscardMarkers", isDirectory: true)
+        let quarantinedEvidence = (try? FileManager.default.contentsOfDirectory(
+            at: quarantine, includingPropertiesForKeys: nil))?.filter {
+                $0.pathExtension == "evidence"
+            } ?? []
+        let retainedOriginals = evidenceURLs.filter {
             FileManager.default.fileExists(atPath: $0.path)
-        })
+        }
+        XCTAssertEqual(retainedOriginals.count + quarantinedEvidence.count, 4)
     }
 
     func testDiscardMarkerSurvivesMissingCheckpoint() throws {
@@ -604,16 +611,37 @@ final class ConversationQualityLogTests: XCTestCase {
         }
         let migrated = ConversationQualityLog(
             directoryURL: directory, maximumFileBytes: 1_024,
-            maximumTotalBytes: 1_024)
+            maximumTotalBytes: 1_024,
+            persistData: { _, _ in throw CocoaError(.fileWriteNoPermission) })
         _ = migrated.summary()
         let discarded = migrated.legacyDiscardedSegmentCountValue()
         XCTAssertGreaterThan(discarded, 0)
-        try FileManager.default.removeItem(at: summaryURL)
+
+        let reusedURL = directory.appendingPathComponent("2026-07-10.jsonl")
+        let reusedEvent = ConversationQualityEvent(
+            timestamp: Date(), conversationID: "reused", surface: "chat",
+            kind: "message", role: "You", text: "new conversation", tool: nil,
+            toolPhase: nil, toolSucceeded: nil, toolErrorCode: nil,
+            argumentKeys: nil, signals: [])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var reusedData = try encoder.encode(reusedEvent)
+        reusedData.append(0x0A)
+        try reusedData.write(to: reusedURL)
+        try FileManager.default.setAttributes(
+            [.creationDate: checkpointDate.addingTimeInterval(2),
+             .modificationDate: checkpointDate.addingTimeInterval(2)],
+            ofItemAtPath: reusedURL.path)
 
         let restarted = ConversationQualityLog(
             directoryURL: directory, maximumFileBytes: 1_024,
             maximumTotalBytes: 1_024)
         XCTAssertEqual(restarted.legacyDiscardedSegmentCountValue(), discarded)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: reusedURL.path))
+        XCTAssertEqual(restarted.summary().eventCount, 2)
+        let markerDirectory = directory.appendingPathComponent(
+            "LegacyDiscardMarkers", isDirectory: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: markerDirectory.path))
     }
 
     func testOversizedToolMetadataIsBoundedWithinFileAndRetentionCaps() throws {
