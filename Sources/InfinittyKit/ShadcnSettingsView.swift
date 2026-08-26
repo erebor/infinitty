@@ -384,6 +384,8 @@ struct ShadcnSettingsView: View {
                 )
                 .font(theme.typography.sans(theme.typography.xs))
                 .foregroundStyle(mutedForeground)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 420, alignment: .leading)
             }
 
             SettingsSection("API keys") {
@@ -426,6 +428,8 @@ struct ShadcnSettingsView: View {
                 )
                 .font(theme.typography.sans(theme.typography.xs))
                 .foregroundStyle(mutedForeground)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 420, alignment: .leading)
             }
             .onChange(of: openAIKeyDraft) { voiceSettings.openAIKey = $1 }
             .onChange(of: xaiKeyDraft) { voiceSettings.xaiKey = $1 }
@@ -445,6 +449,8 @@ struct ShadcnSettingsView: View {
                 )
                 .font(theme.typography.sans(theme.typography.xs))
                 .foregroundStyle(mutedForeground)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 420, alignment: .leading)
             }
         }
     }
