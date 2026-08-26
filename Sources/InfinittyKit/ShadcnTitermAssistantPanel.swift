@@ -495,6 +495,10 @@ struct TitermAssistantPanel: View {
                     Button("Handoff") {
                         handoffQueuedPrompt(group)
                     }
+                    Divider()
+                    Button("Add to todo list") {
+                        runState.addTodo(group.text)
+                    }
                 } label: {
                     ShadcnIconView(ShadcnIcon.arrowUp, size: 12)
                         .frame(width: 24, height: 24)
@@ -503,7 +507,7 @@ struct TitermAssistantPanel: View {
                 .menuStyle(.borderlessButton)
                 .fixedSize()
                 .accessibilityLabel("Queued message actions")
-                .help("Send now or hand off")
+                .help("Send now, hand off, or add to todo list")
 
                 ShadcnButton(
                     icon: ShadcnIcon.xMark, variant: .ghost, size: .iconXS
@@ -807,6 +811,15 @@ struct TitermAssistantPanel: View {
                     .accessibilityLabel("Permission mode")
                     .shadcnTooltip(permissionTooltip)
                 ShadcnButton(
+                    icon: ShadcnIcon.checkCircle, variant: .ghost, size: .iconXS
+                ) {
+                    addCurrentInputToTodos()
+                }
+                .disabled(model.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityLabel("Add to todo list")
+                .shadcnTooltip("Add current message to todo list")
+
+                ShadcnButton(
                     icon: ShadcnIcon.plus, variant: .ghost, size: .iconXS
                 ) {
                     model.addSelectedAgent()
@@ -875,6 +888,10 @@ struct TitermAssistantPanel: View {
         completion.select(suggestion)
         guard let updated = completion.accept(into: model.input) else { return }
         model.input = updated
+    }
+
+    private func addCurrentInputToTodos() {
+        runState.addTodo(model.input)
     }
 
     private func copy(_ text: String) {

@@ -107,6 +107,18 @@ final class AssistantRunPresentationState: ObservableObject {
         if todos.isEmpty { todosExpanded = false }
     }
 
+    /// Add a new todo item with the given text, expanding the drawer.
+    func addTodo(_ text: String) {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let todo = ChatTodo(
+            id: "todo-\(UUID().uuidString)",
+            text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+            status: .notStarted)
+        todos.append(todo)
+        todosExpanded = true
+        onTodoChanged?(todo)
+    }
+
     /// Advance one item to its next state, assigning or re-assigning as it
     /// enters `.pending`.
     func advanceTodo(_ id: String, agents: [String]) {
