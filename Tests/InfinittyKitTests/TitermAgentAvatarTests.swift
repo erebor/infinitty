@@ -136,6 +136,29 @@ final class TitermAgentAvatarTests: XCTestCase {
         XCTAssertLessThanOrEqual(card.maxY, panel.maxY)
     }
 
+    @MainActor
+    func testActiveAgentOverflowPagesWithoutOffPanelHitTargets() {
+        let store = VoiceAgentDockStore()
+        let ids = (0..<12).map { index in
+            store.park(agentName: "Agent \(index)", task: "Task \(index)")
+        }
+        let height: CGFloat = 536
+
+        XCTAssertEqual(store.pageCount(panelHeight: height), 2)
+        XCTAssertEqual(store.visibleItems(panelHeight: height).count, 7)
+        XCTAssertEqual(store.visibleItems(panelHeight: height).first?.id, ids.last)
+        store.nextPage(panelHeight: height)
+        XCTAssertEqual(store.visibleItems(panelHeight: height).count, 5)
+        XCTAssertEqual(store.visibleItems(panelHeight: height).last?.id, ids.first)
+
+        let panel = NSRect(x: 0, y: 0, width: 410, height: height)
+        for index in store.visibleItems(panelHeight: height).indices {
+            let center = VoiceAgentDockLayout.iconCenter(
+                in: panel, reversedIndex: index)
+            XCTAssertTrue(panel.contains(center))
+        }
+    }
+
     func testPinnedAgentReturnsAfterHoveringAnotherAgent() {
         let pinned = UUID()
         let other = UUID()

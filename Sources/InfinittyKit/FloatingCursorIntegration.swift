@@ -254,7 +254,12 @@ final class FloatingCursorIntegration: NSObject {
                 domain: "FloatingCursorIntegration", code: 2,
                 userInfo: [NSLocalizedDescriptionKey: "The floating cursor is disabled"])
         }
-        integration.prepareOverlay(for: CGPoint(x: appKitRect.midX, y: appKitRect.midY))
+        guard integration.prepareOverlay(for: CGPoint(
+            x: appKitRect.midX, y: appKitRect.midY)) else {
+            throw NSError(
+                domain: "FloatingCursorIntegration", code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Annotation coordinates are outside every display"])
+        }
         try annotate(
             overlayRect: CursorGeometry.overlayRect(fromScreen: appKitRect),
             shape: shape, caption: caption ?? target.label)
@@ -268,7 +273,11 @@ final class FloatingCursorIntegration: NSObject {
                 domain: "FloatingCursorIntegration", code: 2,
                 userInfo: [NSLocalizedDescriptionKey: "The floating cursor is disabled"])
         }
-        integration.prepareOverlay(for: CGPoint(x: rect.midX, y: rect.midY))
+        guard integration.prepareOverlay(for: CGPoint(x: rect.midX, y: rect.midY)) else {
+            throw NSError(
+                domain: "FloatingCursorIntegration", code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Annotation coordinates are outside every display"])
+        }
         try annotate(
             overlayRect: CursorGeometry.overlayRect(fromScreen: rect),
             shape: shape, caption: caption)

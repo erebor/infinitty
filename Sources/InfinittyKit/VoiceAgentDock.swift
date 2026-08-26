@@ -38,6 +38,23 @@ enum VoiceAgentDockLayout {
     static let cardSpacing: CGFloat = 12
     static let cardWidth: CGFloat = 310
     static let cardHeight: CGFloat = 300
+    static let maximumAgentRows = 8
+
+    static func availableRows(panelHeight: CGFloat) -> Int {
+        let contentHeight = max(avatarSize, panelHeight - 2 * contentInset)
+        let fitted = Int((contentHeight + itemSpacing) / (avatarSize + itemSpacing))
+        return max(1, min(maximumAgentRows, fitted))
+    }
+
+    static func pageSize(itemCount: Int, panelHeight: CGFloat) -> Int {
+        let rows = availableRows(panelHeight: panelHeight)
+        return itemCount > rows ? max(1, rows - 1) : rows
+    }
+
+    static func pageCount(itemCount: Int, panelHeight: CGFloat) -> Int {
+        let size = pageSize(itemCount: itemCount, panelHeight: panelHeight)
+        return max(1, Int(ceil(Double(itemCount) / Double(size))))
+    }
 
     static func panelSize(in visibleFrame: NSRect) -> NSSize {
         NSSize(
@@ -248,6 +265,7 @@ final class VoiceAgentDockStore: ObservableObject {
     }
 
     @Published private(set) var items: [VoiceAgentDockItem] = []
+    @Published private(set) var page = 0
     var onItemsChanged: (() -> Void)?
     private var bindings: [UUID: Binding] = [:]
 
@@ -262,6 +280,7 @@ final class VoiceAgentDockStore: ObservableObject {
             id: id, agentName: agentName, task: task,
             status: .starting, detail: "Preparing the agent", recentOutput: nil,
             createdAt: Date()))
+        page = 0
         bindings[id] = binding
         if items.count > 8 {
             let removable = items.filter { [.done, .failed, .stopped].contains($0.status) }
@@ -380,6 +399,32 @@ final class VoiceAgentDockStore: ObservableObject {
     func dismiss(_ id: UUID) {
         items.removeAll { $0.id == id }
         bindings.removeValue(forKey: id)
+        page = min(page, max(0, pageCount(panelHeight: VoiceAgentDockLayout.panelSize.height) - 1))
+        changed()
+    }
+
+    func pageCount(panelHeight: CGFloat) -> Int {
+        VoiceAgentDockLayout.pageCount(itemCount: items.count, panelHeight: panelHeight)
+    }
+
+    func visibleItems(panelHeight: CGFloat) -> [VoiceAgentDockItem] {
+        let newestFirst = Array(items.reversed())
+        let size = VoiceAgentDockLayout.pageSize(
+            itemCount: newestFirst.count, panelHeight: panelHeight)
+        let clampedPage = min(page, max(0, pageCount(panelHeight: panelHeight) - 1))
+        let start = clampedPage * size
+        return Array(newestFirst.dropFirst(start).prefix(size))
+    }
+
+    func previousPage(panelHeight: CGFloat) {
+        guard page > 0 else { return }
+        page -= 1
+        changed()
+    }
+
+    func nextPage(panelHeight: CGFloat) {
+        guard page + 1 < pageCount(panelHeight: panelHeight) else { return }
+        page += 1
         changed()
     }
 
@@ -613,7 +658,8 @@ private struct VoiceAgentDockRootView: View {
     var body: some View {
         GeometryReader { geometry in
             VStack(alignment: .leading, spacing: VoiceAgentDockLayout.itemSpacing) {
-                ForEach(Array(store.items.reversed().enumerated()), id: \.element.id) {
+                ForEach(Array(store.visibleItems(
+                    panelHeight: geometry.size.height).enumerated()), id: \.element.id) {
                     index, item in
                     HStack(alignment: .top, spacing: VoiceAgentDockLayout.cardSpacing) {
                         dockButton(item)
@@ -630,11 +676,37 @@ private struct VoiceAgentDockRootView: View {
                     .frame(height: VoiceAgentDockLayout.avatarSize, alignment: .top)
                     .zIndex(expansion.visibleID == item.id ? 1 : 0)
                 }
+                if store.pageCount(panelHeight: geometry.size.height) > 1 {
+                    pageControls(panelHeight: geometry.size.height)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .padding(VoiceAgentDockLayout.contentInset)
         }
         .onChange(of: expansion.visibleID) { _, value in onExpansionChanged(value) }
+        .onChange(of: store.page) { _, _ in
+            expansion = VoiceAgentDockExpansionState()
+        }
+    }
+
+    private func pageControls(panelHeight: CGFloat) -> some View {
+        HStack(spacing: 5) {
+            Button { store.previousPage(panelHeight: panelHeight) } label: {
+                Image(systemName: "chevron.up")
+            }
+            .disabled(store.page == 0)
+            Text("\(store.page + 1)/\(store.pageCount(panelHeight: panelHeight))")
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .frame(minWidth: 28)
+            Button { store.nextPage(panelHeight: panelHeight) } label: {
+                Image(systemName: "chevron.down")
+            }
+            .disabled(store.page + 1 >= store.pageCount(panelHeight: panelHeight))
+        }
+        .buttonStyle(.plain)
+        .frame(width: VoiceAgentDockLayout.avatarSize, height: VoiceAgentDockLayout.avatarSize)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Parked agent pages")
     }
 
     private func dockButton(_ item: VoiceAgentDockItem) -> some View {
@@ -830,7 +902,8 @@ final class VoiceAgentDockWindowManager {
 
     func iconCenter(for itemID: UUID) -> CGPoint? {
         guard let store, let panel,
-              let reversedIndex = Array(store.items.reversed()).firstIndex(where: { $0.id == itemID })
+              let reversedIndex = store.visibleItems(panelHeight: panel.frame.height)
+                .firstIndex(where: { $0.id == itemID })
         else { return nil }
         return VoiceAgentDockLayout.iconCenter(
             in: panel.frame,
@@ -895,7 +968,7 @@ final class VoiceAgentDockWindowManager {
         }) ?? false
         let overExpandedCard: Bool
         if let expandedID, let center = iconCenter(for: expandedID),
-           let reversedIndex = store.map({ Array($0.items.reversed()) })?
+           let reversedIndex = store?.visibleItems(panelHeight: panel.frame.height)
             .firstIndex(where: { $0.id == expandedID }) {
             let cardRect = VoiceAgentDockLayout.expandedHitRect(
                 in: panel.frame,

@@ -238,6 +238,15 @@ final class VoicePermissionAndCursorTests: XCTestCase {
     }
 
     @MainActor
+    func testCaptionCursorRejectsOneSidedCoordinates() async throws {
+        let handler = FloatingCursorToolHandler()
+        let result = try await handler.caption_cursor([
+            "caption": "Move here", "x": 120,
+        ])
+        XCTAssertEqual(result, "Error: Cursor coordinates require both x and y")
+    }
+
+    @MainActor
     func testCoordinateAnnotationDoesNotRequireScreenOrAccessibilityPermission() async throws {
         _ = NSApplication.shared
         let window = NSWindow(
@@ -263,6 +272,31 @@ final class VoicePermissionAndCursorTests: XCTestCase {
         ])
         XCTAssertTrue(result.contains("Drew"))
         XCTAssertEqual(cursor.activeAnnotations.count, 1)
+    }
+
+    @MainActor
+    func testRectangleAnnotationRejectsCoordinatesOutsideDisplays() async throws {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 100, height: 100),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        FloatingCursorIntegration.installIn(window)
+        defer { FloatingCursorIntegration.uninstall() }
+        let handler = FloatingCursorToolHandler()
+
+        do {
+            _ = try await handler.annotate_screen([
+                "shape": "rectangle",
+                "x": CGFloat.greatestFiniteMagnitude,
+                "y": CGFloat.greatestFiniteMagnitude,
+                "width": 80, "height": 50,
+            ])
+            XCTFail("Off-display annotations must fail")
+        } catch {
+            XCTAssertEqual(
+                error.localizedDescription,
+                "Annotation coordinates are outside every display")
+        }
     }
 
     @MainActor

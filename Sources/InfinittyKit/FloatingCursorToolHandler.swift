@@ -171,8 +171,13 @@ final class FloatingCursorToolHandler: NSObject {
           !caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
       return "Error: A cursor caption is required"
     }
+    let x = number(args["x"])
+    let y = number(args["y"])
+    guard (x == nil) == (y == nil) else {
+      return "Error: Cursor coordinates require both x and y"
+    }
     var request: [String: Any] = ["action": "show", "caption": caption]
-    if let x = number(args["x"]), let y = number(args["y"]) {
+    if let x, let y {
       request["action"] = "move"
       request["x"] = x
       request["y"] = y
@@ -223,7 +228,7 @@ final class FloatingCursorToolHandler: NSObject {
   }
 
   func conversation_quality(_ args: [String: Any]) async throws -> String {
-    let summary = conversationQualityLog.summary()
+    let summary = await conversationQualityLog.summaryAsync()
     return try jsonString([
       "ok": true,
       "log_directory": conversationQualityLog.directoryURL.path,

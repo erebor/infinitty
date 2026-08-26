@@ -21,6 +21,9 @@ final class ConversationQualityLogTests: XCTestCase {
             text: "I can't move the blue cursor because there is no tool.")
         log.recordTool(
             conversationID: conversation, surface: "voice",
+            tool: "clipboard_action", phase: "start", argumentKeys: ["operation", "text"])
+        log.recordTool(
+            conversationID: conversation, surface: "voice",
             tool: "clipboard_action", phase: "done", argumentKeys: ["operation", "text"],
             result: "{\"ok\":false,\"error\":{\"code\":\"write_failed\"}}")
 
@@ -35,10 +38,45 @@ final class ConversationQualityLogTests: XCTestCase {
 
         let file = try XCTUnwrap(
             FileManager.default.contentsOfDirectory(
-                at: directory, includingPropertiesForKeys: nil).first)
+                at: directory, includingPropertiesForKeys: nil)
+                .first(where: { $0.pathExtension == "jsonl" }))
         let stored = try String(contentsOf: file, encoding: .utf8)
         XCTAssertTrue(stored.contains("couldn't set it"))
         XCTAssertTrue(stored.contains("write_failed"))
+    }
+
+    func testLegacyTextualToolErrorsAreFailuresAndHistoryIsRotatedOffMain() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let log = ConversationQualityLog(
+            directoryURL: directory,
+            maximumFileBytes: 1_024,
+            maximumTotalBytes: 4_096)
+
+        log.recordTool(
+            conversationID: "voice", surface: "voice", tool: "caption_cursor",
+            phase: "done", argumentKeys: ["caption"],
+            result: "Error: A cursor caption is required")
+        for index in 0..<40 {
+            log.recordMessage(
+                conversationID: "chat", surface: "chat", role: "You",
+                text: "message \(index) " + String(repeating: "x", count: 600))
+        }
+
+        let summary = log.summary()
+        XCTAssertEqual(summary.messageCount, 40)
+        XCTAssertEqual(summary.toolCallCount, 1)
+        XCTAssertEqual(summary.failedToolCallCount, 1)
+        XCTAssertEqual(summary.toolFailureCounts["caption_cursor"], 1)
+        let files = try FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.fileSizeKey])
+            .filter { $0.pathExtension == "jsonl" }
+        let retainedBytes = try files.reduce(0) { partial, url in
+            partial + (try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+        }
+        XCTAssertLessThanOrEqual(retainedBytes, 4_096)
+        XCTAssertGreaterThan(files.count, 1)
     }
 
     @MainActor

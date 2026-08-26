@@ -129,6 +129,14 @@ enum VoiceCanonicalCommandBridge {
 
 enum VoiceToolResultEnvelope {
   static func normalizedSuccess(tool: String, raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.lowercased().hasPrefix("error:") {
+      let message = String(trimmed.dropFirst("error:".count))
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      return failure(
+        tool: tool, code: "tool_rejected", message: message,
+        category: "operational")
+    }
     if let data = raw.data(using: .utf8),
        let object = try? JSONSerialization.jsonObject(with: data),
        object is [String: Any] {
@@ -591,11 +599,13 @@ final class VoiceController: NSObject, ObservableObject {
   private func handleToolEvent(_ event: VoiceToolEvent) {
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
-      ConversationQualityLog.shared.recordTool(
-        conversationID: self.qualityConversationID,
-        surface: "voice", tool: event.name, phase: event.phase.rawValue,
-        argumentKeys: event.args.map { Array($0.keys) } ?? [],
-        result: event.result, errorMessage: event.errorMessage)
+      if event.phase != .start {
+        ConversationQualityLog.shared.recordTool(
+          conversationID: self.qualityConversationID,
+          surface: "voice", tool: event.name, phase: event.phase.rawValue,
+          argumentKeys: event.args.map { Array($0.keys) } ?? [],
+          result: event.result, errorMessage: event.errorMessage)
+      }
       switch event.phase {
       case .start:
         self.updateActivity("Tool: \(event.name)")

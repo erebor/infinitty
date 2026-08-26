@@ -158,4 +158,20 @@ final class VoiceCommandBridgeTests: XCTestCase {
         XCTAssertEqual((object["agents"] as? [[String: Any]])?.count, 2)
         XCTAssertEqual(object["ok"] as? Bool, true)
     }
+
+    @MainActor
+    func testPlainTextHandlerFailureIsNeverNormalizedAsSuccess() async throws {
+        let controller = VoiceController()
+        let handler = FloatingCursorToolHandler()
+        controller.toolHandler = handler
+
+        let output = await controller.dispatchToolForTesting(
+            name: "caption_cursor", args: [:])
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
+        let error = try XCTUnwrap(object["error"] as? [String: Any])
+        XCTAssertEqual(object["ok"] as? Bool, false)
+        XCTAssertEqual(error["code"] as? String, "tool_rejected")
+        XCTAssertEqual(error["category"] as? String, "operational")
+    }
 }

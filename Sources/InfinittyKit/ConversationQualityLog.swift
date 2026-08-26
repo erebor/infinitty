@@ -76,22 +76,40 @@ enum ConversationQualityAnalyzer {
     }
 }
 
-/// Private, append-only local diagnostics for Chat and realtime voice. Message
-/// text is retained because the user explicitly asked for conversation-quality
-/// analysis; tool payload values are deliberately excluded.
+/// Private, rotated local diagnostics for Chat and realtime voice. Message text
+/// is retained because the user explicitly asked for conversation-quality
+/// analysis; tool payload values are deliberately excluded. Disk work and
+/// aggregation stay on a dedicated serial queue, never the AppKit main actor.
 final class ConversationQualityLog: @unchecked Sendable {
     static let shared = ConversationQualityLog()
 
     let directoryURL: URL
     private let fileManager: FileManager
-    private let lock = NSLock()
+    private let ioQueue: DispatchQueue
+    private let analysisLock = NSLock()
+    private let maximumFileBytes: Int
+    private let maximumTotalBytes: Int
     private var previousAssistantText: [String: String] = [:]
+    private var aggregateLoaded = false
+    private var aggregateEventCount = 0
+    private var aggregateMessageCount = 0
+    private var aggregateToolCallCount = 0
+    private var aggregateFailedToolCallCount = 0
+    private var aggregateSignalCounts: [String: Int] = [:]
+    private var aggregateToolFailureCounts: [String: Int] = [:]
 
     init(
         directoryURL: URL? = nil,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        maximumFileBytes: Int = 5 * 1_024 * 1_024,
+        maximumTotalBytes: Int = 128 * 1_024 * 1_024
     ) {
         self.fileManager = fileManager
+        self.maximumFileBytes = max(1_024, maximumFileBytes)
+        self.maximumTotalBytes = max(self.maximumFileBytes, maximumTotalBytes)
+        self.ioQueue = DispatchQueue(
+            label: "com.jasonkneen.infinitty.conversation-quality",
+            qos: .utility)
         if let directoryURL {
             self.directoryURL = directoryURL
         } else {
@@ -102,6 +120,7 @@ final class ConversationQualityLog: @unchecked Sendable {
                 .appendingPathComponent("Infinitty", isDirectory: true)
                 .appendingPathComponent("ConversationLogs", isDirectory: true)
         }
+        ioQueue.async { [weak self] in self?.loadAggregateIfNeeded() }
     }
 
     func recordMessage(
@@ -111,8 +130,7 @@ final class ConversationQualityLog: @unchecked Sendable {
         text: String,
         timestamp: Date = Date()
     ) {
-        lock.lock()
-        defer { lock.unlock() }
+        analysisLock.lock()
         let prior = previousAssistantText[conversationID]
         let signals = ConversationQualityAnalyzer.signals(
             role: role, text: text, previousAssistantText: prior)
@@ -120,7 +138,8 @@ final class ConversationQualityLog: @unchecked Sendable {
         if normalizedRole != "you" && normalizedRole != "user" {
             previousAssistantText[conversationID] = text
         }
-        appendLocked(ConversationQualityEvent(
+        analysisLock.unlock()
+        enqueue(ConversationQualityEvent(
             timestamp: timestamp, conversationID: conversationID,
             surface: surface, kind: "message", role: role, text: text,
             tool: nil, toolPhase: nil, toolSucceeded: nil,
@@ -137,11 +156,10 @@ final class ConversationQualityLog: @unchecked Sendable {
         errorMessage: String? = nil,
         timestamp: Date = Date()
     ) {
-        lock.lock()
-        defer { lock.unlock() }
+        guard phase != "start" else { return }
         let outcome = Self.toolOutcome(
             phase: phase, result: result, errorMessage: errorMessage)
-        appendLocked(ConversationQualityEvent(
+        enqueue(ConversationQualityEvent(
             timestamp: timestamp, conversationID: conversationID,
             surface: surface, kind: "tool", role: nil, text: nil,
             tool: tool, toolPhase: phase, toolSucceeded: outcome.succeeded,
@@ -151,30 +169,35 @@ final class ConversationQualityLog: @unchecked Sendable {
     }
 
     func summary() -> ConversationQualitySummary {
-        lock.lock()
-        defer { lock.unlock() }
-        let events = readEventsLocked()
-        var signals: [String: Int] = [:]
-        var failures: [String: Int] = [:]
-        for event in events {
-            for signal in event.signals { signals[signal, default: 0] += 1 }
-            if event.kind == "tool", event.toolSucceeded == false, let tool = event.tool {
-                failures[tool, default: 0] += 1
-            }
+        ioQueue.sync {
+            loadAggregateIfNeeded()
+            return aggregateSummary()
         }
-        return ConversationQualitySummary(
-            eventCount: events.count,
-            messageCount: events.filter { $0.kind == "message" }.count,
-            toolCallCount: events.filter { $0.kind == "tool" }.count,
-            failedToolCallCount: events.filter {
-                $0.kind == "tool" && $0.toolSucceeded == false
-            }.count,
-            signalCounts: signals,
-            toolFailureCounts: failures)
     }
 
-    private func appendLocked(_ event: ConversationQualityEvent) {
+    func summaryAsync() async -> ConversationQualitySummary {
+        await withCheckedContinuation { continuation in
+            ioQueue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: ConversationQualitySummary(
+                        eventCount: 0, messageCount: 0, toolCallCount: 0,
+                        failedToolCallCount: 0, signalCounts: [:],
+                        toolFailureCounts: [:]))
+                    return
+                }
+                self.loadAggregateIfNeeded()
+                continuation.resume(returning: self.aggregateSummary())
+            }
+        }
+    }
+
+    private func enqueue(_ event: ConversationQualityEvent) {
+        ioQueue.async { [weak self] in self?.append(event) }
+    }
+
+    private func append(_ event: ConversationQualityEvent) {
         do {
+            loadAggregateIfNeeded()
             try fileManager.createDirectory(
                 at: directoryURL, withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700])
@@ -192,12 +215,27 @@ final class ConversationQualityLog: @unchecked Sendable {
             defer { try? handle.close() }
             try handle.seekToEnd()
             try handle.write(contentsOf: data)
+            applyToAggregate(event)
+            persistAggregate()
+            enforceRetention()
         } catch {
             // Diagnostics must never break or leak into the user's conversation.
         }
     }
 
-    private func readEventsLocked() -> [ConversationQualityEvent] {
+    private func loadAggregateIfNeeded() {
+        guard !aggregateLoaded else { return }
+        aggregateLoaded = true
+        if let data = try? Data(contentsOf: summaryURL),
+           let summary = try? JSONDecoder().decode(
+            ConversationQualitySummary.self, from: data) {
+            setAggregate(summary)
+            return
+        }
+        for event in readRetainedEvents() { applyToAggregate(event) }
+    }
+
+    private func readRetainedEvents() -> [ConversationQualityEvent] {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let files = (try? fileManager.contentsOfDirectory(
@@ -218,7 +256,88 @@ final class ConversationQualityLog: @unchecked Sendable {
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.dateFormat = "yyyy-MM-dd"
-        return directoryURL.appendingPathComponent(formatter.string(from: date) + ".jsonl")
+        let prefix = formatter.string(from: date)
+        var index = 0
+        while true {
+            let suffix = index == 0 ? "" : "-\(index)"
+            let candidate = directoryURL.appendingPathComponent(
+                prefix + suffix + ".jsonl")
+            let size = (try? candidate.resourceValues(
+                forKeys: [.fileSizeKey]).fileSize) ?? 0
+            if !fileManager.fileExists(atPath: candidate.path)
+                || size < maximumFileBytes {
+                return candidate
+            }
+            index += 1
+        }
+    }
+
+    private var summaryURL: URL {
+        directoryURL.appendingPathComponent("quality-summary.json")
+    }
+
+    private func applyToAggregate(_ event: ConversationQualityEvent) {
+        aggregateEventCount += 1
+        if event.kind == "message" { aggregateMessageCount += 1 }
+        if event.kind == "tool" {
+            aggregateToolCallCount += 1
+            if event.toolSucceeded == false {
+                aggregateFailedToolCallCount += 1
+                if let tool = event.tool {
+                    aggregateToolFailureCounts[tool, default: 0] += 1
+                }
+            }
+        }
+        for signal in event.signals {
+            aggregateSignalCounts[signal, default: 0] += 1
+        }
+    }
+
+    private func setAggregate(_ summary: ConversationQualitySummary) {
+        aggregateEventCount = summary.eventCount
+        aggregateMessageCount = summary.messageCount
+        aggregateToolCallCount = summary.toolCallCount
+        aggregateFailedToolCallCount = summary.failedToolCallCount
+        aggregateSignalCounts = summary.signalCounts
+        aggregateToolFailureCounts = summary.toolFailureCounts
+    }
+
+    private func aggregateSummary() -> ConversationQualitySummary {
+        ConversationQualitySummary(
+            eventCount: aggregateEventCount,
+            messageCount: aggregateMessageCount,
+            toolCallCount: aggregateToolCallCount,
+            failedToolCallCount: aggregateFailedToolCallCount,
+            signalCounts: aggregateSignalCounts,
+            toolFailureCounts: aggregateToolFailureCounts)
+    }
+
+    private func persistAggregate() {
+        do {
+            let data = try JSONEncoder().encode(aggregateSummary())
+            try data.write(to: summaryURL, options: .atomic)
+            try fileManager.setAttributes(
+                [.posixPermissions: 0o600], ofItemAtPath: summaryURL.path)
+        } catch {
+            // The raw event remains the source of truth if its summary fails.
+        }
+    }
+
+    private func enforceRetention() {
+        var files = ((try? fileManager.contentsOfDirectory(
+            at: directoryURL,
+            includingPropertiesForKeys: [.fileSizeKey])) ?? [])
+            .filter { $0.pathExtension == "jsonl" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        var sizes = files.map {
+            (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        }
+        var total = sizes.reduce(0, +)
+        while files.count > 1, total > maximumTotalBytes {
+            total -= sizes.removeFirst()
+            let expired = files.removeFirst()
+            try? fileManager.removeItem(at: expired)
+        }
     }
 
     private static func toolOutcome(
@@ -235,8 +354,10 @@ final class ConversationQualityLog: @unchecked Sendable {
         } else {
             object = nil
         }
-        let succeeded = object?["ok"] as? Bool ?? true
+        let legacyError = (result as? String)?.trimmingCharacters(
+            in: .whitespacesAndNewlines).lowercased().hasPrefix("error:") == true
+        let succeeded = object?["ok"] as? Bool ?? !legacyError
         let errorCode = (object?["error"] as? [String: Any])?["code"] as? String
-        return (succeeded, errorCode)
+        return (succeeded, errorCode ?? (legacyError ? "tool_rejected" : nil))
     }
 }
