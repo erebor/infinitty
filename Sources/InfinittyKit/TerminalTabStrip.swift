@@ -956,6 +956,8 @@ final class TerminalChromeView: NSView {
 
     private let backingBlur = NSVisualEffectView()
     private let backingTint = NSView()
+    private var lastAdjustedRoot: ObjectIdentifier?
+    private var lastAdjustedContentBounds: NSRect = .null
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -1030,14 +1032,27 @@ final class TerminalChromeView: NSView {
                     + "tree=\(PaneLog.describe(body))")
             return
         }
-        if let root = layoutRoots.first {
-            // The host owns one complete tree. NSSplitView remains responsible
-            // for its descendants, including user-selected divider ratios.
-            PaneLayoutController.prepareFrameManaged(root, filling: contentBounds)
-            if let split = root as? NSSplitView,
-               contentBounds.height > 1, contentBounds.width > 1 {
-                split.adjustSubviews()
-            }
+        guard let root = layoutRoots.first else {
+            lastAdjustedRoot = nil
+            lastAdjustedContentBounds = .null
+            return
+        }
+
+        // The host owns one complete tree. NSSplitView remains responsible
+        // for its descendants, including user-selected divider ratios.
+        let rootID = ObjectIdentifier(root)
+        let needsSplitAdjustment = rootID != lastAdjustedRoot
+            || contentBounds != lastAdjustedContentBounds
+        PaneLayoutController.prepareFrameManaged(root, filling: contentBounds)
+        if needsSplitAdjustment,
+           let split = root as? NSSplitView,
+           contentBounds.height > 1, contentBounds.width > 1 {
+            split.adjustSubviews()
+            lastAdjustedRoot = rootID
+            lastAdjustedContentBounds = contentBounds
+        } else if !(root is NSSplitView) {
+            lastAdjustedRoot = nil
+            lastAdjustedContentBounds = .null
         }
     }
 }

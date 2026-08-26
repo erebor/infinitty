@@ -710,9 +710,13 @@ enum PaneLayoutController {
     /// Make `view` the frame-managed child of a plain pane host.
     /// Internal constraints belong to the pane and must never be stripped.
     static func prepareFrameManaged(_ view: NSView, filling bounds: NSRect) {
-        view.translatesAutoresizingMaskIntoConstraints = true
-        view.autoresizingMask = [.width, .height]
-        if bounds.width > 1, bounds.height > 1 {
+        if !view.translatesAutoresizingMaskIntoConstraints {
+            view.translatesAutoresizingMaskIntoConstraints = true
+        }
+        if view.autoresizingMask != [.width, .height] {
+            view.autoresizingMask = [.width, .height]
+        }
+        if bounds.width > 1, bounds.height > 1, view.frame != bounds {
             view.frame = bounds
         }
     }
