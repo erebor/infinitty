@@ -8,13 +8,16 @@ import SwiftUI
 /// so the two are interchangeable — same `AppConfig` in, same `onSave` out.
 struct ShadcnSettingsView: View {
     @State private var config: AppConfig
-    @ObservedObject private var voiceSettings = VoiceSettingsStore.shared
-    // Typing edits local state and persists on change; binding a text field
-    // straight at the store made every keystroke republish mid-update.
+    // Voice settings are edited as plain local state and written through on
+    // change. An @ObservedObject store read from this body pegged the main
+    // thread in a SwiftUI layout loop, so nothing here observes it.
     @State private var openAIKeyDraft = VoiceSettingsStore.shared.openAIKey
     @State private var xaiKeyDraft = VoiceSettingsStore.shared.xaiKey
     @State private var openAIModelDraft = VoiceSettingsStore.shared.openAIModel
     @State private var xaiModelDraft = VoiceSettingsStore.shared.xaiModel
+    @State private var providerDraft = VoiceSettingsStore.shared.provider.rawValue
+    @State private var activationDraft = VoiceSettingsStore.shared.activation.rawValue
+    @State private var cursorDraft = VoiceSettingsStore.shared.cursorEnabled
     // QA hook: lets a screenshot pass open straight onto a panel.
     @State private var panel: SettingsPanel = SettingsPanel(
         rawValue: ProcessInfo.processInfo.environment["INFINITTY_SETTINGS_PANEL"] ?? ""
@@ -349,11 +352,8 @@ struct ShadcnSettingsView: View {
                     ShadcnSelect(
                         "Provider",
                         selection: Binding(
-                            get: { Optional(voiceSettings.provider.rawValue) },
-                            set: {
-                                voiceSettings.provider =
-                                    VoiceProvider(rawValue: $0 ?? "openai") ?? .openai
-                            }
+                            get: { Optional(providerDraft) },
+                            set: { providerDraft = $0 ?? "openai" }
                         ),
                         width: 200,
                         options: [("openai", "OpenAI Realtime"), ("xai", "Grok Voice")]
@@ -363,97 +363,58 @@ struct ShadcnSettingsView: View {
                     ShadcnSelect(
                         "Activation",
                         selection: Binding(
-                            get: { Optional(voiceSettings.activation.rawValue) },
-                            set: {
-                                voiceSettings.activation =
-                                    VoiceSettingsStore.Activation(rawValue: $0 ?? "")
-                                    ?? .controlOption
-                            }
+                            get: { Optional(activationDraft) },
+                            set: { activationDraft = $0 ?? "controlOption" }
                         ),
                         width: 220,
-                        options: VoiceSettingsStore.Activation.allCases.map {
-                            ($0.rawValue, $0.label)
-                        }
+                        options: Self.activationOptions
                     )
                 }
-                Text(
-                    voiceSettings.activation == .controlOption
-                        ? "Hold control + option anywhere to talk; let go to stop. "
-                            + "Outside Infinitty this needs Accessibility permission."
-                        : "Window ▸ Voice, or ⌘⇧V, starts and stops the session."
-                )
-                .font(theme.typography.sans(theme.typography.xs))
-                .foregroundStyle(mutedForeground)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 420, alignment: .leading)
             }
 
             SettingsSection("API keys") {
-                SettingsRow("OpenAI") {
+                SettingsRow("OpenAI key") {
+                    ShadcnTextField("sk-…", text: $openAIKeyDraft)
+                        .frame(width: 260)
+                }
+                SettingsRow("OpenAI model") {
                     ShadcnTextField(
-                        "sk-…",
-                        text: $openAIKeyDraft,
-                        isSecure: true
+                        VoiceSettingsStore.defaultOpenAIModel, text: $openAIModelDraft
                     )
                     .frame(width: 260)
                 }
-                SettingsRow("Model") {
+                SettingsRow("xAI key") {
+                    ShadcnTextField("xai-…", text: $xaiKeyDraft)
+                        .frame(width: 260)
+                }
+                SettingsRow("xAI model") {
                     ShadcnTextField(
-                        VoiceSettingsStore.defaultOpenAIModel,
-                        text: $openAIModelDraft
+                        VoiceSettingsStore.defaultXaiModel, text: $xaiModelDraft
                     )
                     .frame(width: 260)
                 }
-                SettingsRow("xAI") {
-                    ShadcnTextField(
-                        "xai-…",
-                        text: $xaiKeyDraft,
-                        isSecure: true
-                    )
-                    .frame(width: 260)
-                }
-                SettingsRow("Model") {
-                    ShadcnTextField(
-                        VoiceSettingsStore.defaultXaiModel,
-                        text: $xaiModelDraft
-                    )
-                    .frame(width: 260)
-                }
-                Text(
-                    voiceSettings.activeProviderHasKey
-                        ? "Key found for the selected provider."
-                        : "No key for the selected provider — voice will not start. "
-                            + "$OPENAI_API_KEY / $XAI_API_KEY also work when Infinitty is "
-                            + "launched from a shell."
-                )
-                .font(theme.typography.sans(theme.typography.xs))
-                .foregroundStyle(mutedForeground)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 420, alignment: .leading)
             }
-            .onChange(of: openAIKeyDraft) { voiceSettings.openAIKey = $1 }
-            .onChange(of: xaiKeyDraft) { voiceSettings.xaiKey = $1 }
-            .onChange(of: openAIModelDraft) { voiceSettings.openAIModel = $1 }
-            .onChange(of: xaiModelDraft) { voiceSettings.xaiModel = $1 }
 
             SettingsSection("Cursor companion") {
-                SettingsToggleRow(
-                    "Show the floating cursor",
-                    isOn: Binding(
-                        get: { voiceSettings.cursorEnabled },
-                        set: { voiceSettings.cursorEnabled = $0 }
-                    ))
-                Text(
-                    "A screen-wide avatar that follows the mouse and is what voice points, "
-                        + "draws and clicks with."
-                )
-                .font(theme.typography.sans(theme.typography.xs))
-                .foregroundStyle(mutedForeground)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 420, alignment: .leading)
+                SettingsToggleRow("Show the floating cursor", isOn: $cursorDraft)
             }
         }
+        .onChange(of: openAIKeyDraft) { VoiceSettingsStore.shared.openAIKey = $1 }
+        .onChange(of: xaiKeyDraft) { VoiceSettingsStore.shared.xaiKey = $1 }
+        .onChange(of: openAIModelDraft) { VoiceSettingsStore.shared.openAIModel = $1 }
+        .onChange(of: xaiModelDraft) { VoiceSettingsStore.shared.xaiModel = $1 }
+        .onChange(of: providerDraft) {
+            VoiceSettingsStore.shared.provider = VoiceProvider(rawValue: $1) ?? .openai
+        }
+        .onChange(of: activationDraft) {
+            VoiceSettingsStore.shared.activation =
+                VoiceSettingsStore.Activation(rawValue: $1) ?? .controlOption
+        }
+        .onChange(of: cursorDraft) { VoiceSettingsStore.shared.cursorEnabled = $1 }
     }
+
+    private static let activationOptions: [(String, String)] =
+        VoiceSettingsStore.Activation.allCases.map { ($0.rawValue, $0.label) }
 
     private var agentsPanel: some View {
         Group {
