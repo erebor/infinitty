@@ -144,6 +144,42 @@ final class VoicePermissionAndCursorTests: XCTestCase {
             [.fullDiskAccess])
     }
 
+    @MainActor
+    func testAllPermissionToolUsesSerializedPlanAndReturnsEveryStatus() async throws {
+        var order: [VoicePermissionCapability] = []
+        var camera = false
+        var microphone = false
+        let access = VoiceComputerPermissionAccess(
+            screenGranted: { false },
+            requestScreen: { order.append(.screenRecording); return false },
+            accessibilityTrusted: { _ in false },
+            cameraGranted: { camera },
+            requestCamera: {
+                order.append(.camera)
+                camera = true
+                return true
+            },
+            microphoneGranted: { microphone },
+            requestMicrophone: {
+                order.append(.microphone)
+                microphone = true
+                return true
+            },
+            fullDiskAccessGranted: { false },
+            requestFullDiskAccess: { order.append(.fullDiskAccess); return false },
+            appIdentity: { self.stableIdentity })
+        let handler = FloatingCursorToolHandler(
+            computerUse: VoiceComputerUseController(permissionAccess: access))
+
+        let raw = try await handler.permission_request(["capability": "all"])
+        let json = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+        XCTAssertEqual(order, [.camera, .microphone, .screenRecording])
+        XCTAssertEqual(
+            (json["permissions"] as? [[String: Any]])?.count,
+            VoicePermissionCapability.allCases.count)
+    }
+
     func testPermissionErrorHasStructuredRemediation() throws {
         let access = VoiceComputerPermissionAccess(
             screenGranted: { false }, requestScreen: { false },
@@ -171,6 +207,109 @@ final class VoicePermissionAndCursorTests: XCTestCase {
         XCTAssertThrowsError(try FloatingCursorSemanticRequest(arguments: [
             "action": "move", "x": 12,
         ]))
+    }
+
+    @MainActor
+    func testCaptionCursorLabelsBlueCursorWithoutScreenOrAccessibilityPermission() async throws {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 100, height: 100),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        FloatingCursorIntegration.installIn(window)
+        let cursor = FloatingCursorManager.shared.userCursor
+        defer {
+            cursor.showLabel = false
+            cursor.label = "Cursor"
+            FloatingCursorIntegration.uninstall()
+        }
+        let access = VoiceComputerPermissionAccess(
+            screenGranted: { false }, requestScreen: { false },
+            accessibilityTrusted: { _ in false },
+            appIdentity: { self.stableIdentity })
+        let handler = FloatingCursorToolHandler(
+            computerUse: VoiceComputerUseController(permissionAccess: access))
+
+        let raw = try await handler.caption_cursor(["caption": "Build failed here"])
+        let json = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+        XCTAssertEqual(json["ok"] as? Bool, true)
+        XCTAssertEqual(cursor.label, "Build failed here")
+        XCTAssertTrue(cursor.showLabel)
+    }
+
+    @MainActor
+    func testCoordinateAnnotationDoesNotRequireScreenOrAccessibilityPermission() async throws {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 100, height: 100),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        FloatingCursorIntegration.installIn(window)
+        let cursor = FloatingCursorManager.shared.userCursor
+        defer {
+            cursor.clearAnnotations()
+            FloatingCursorIntegration.uninstall()
+        }
+        let access = VoiceComputerPermissionAccess(
+            screenGranted: { false }, requestScreen: { false },
+            accessibilityTrusted: { _ in false },
+            appIdentity: { self.stableIdentity })
+        let handler = FloatingCursorToolHandler(
+            computerUse: VoiceComputerUseController(permissionAccess: access))
+        let frame = try XCTUnwrap(NSScreen.main?.visibleFrame)
+
+        let result = try await handler.annotate_screen([
+            "shape": "rectangle", "x": frame.midX, "y": frame.midY,
+            "width": 80, "height": 50, "caption": "This area",
+        ])
+        XCTAssertTrue(result.contains("Drew"))
+        XCTAssertEqual(cursor.activeAnnotations.count, 1)
+    }
+
+    @MainActor
+    func testClipboardToolWritesReadsAndClearsDirectly() async throws {
+        let pasteboard = NSPasteboard.general
+        let previous = pasteboard.string(forType: .string)
+        defer {
+            pasteboard.clearContents()
+            if let previous { pasteboard.setString(previous, forType: .string) }
+        }
+        let handler = FloatingCursorToolHandler()
+        let value = "Infinitty clipboard \(UUID().uuidString)"
+
+        let writeRaw = try await handler.clipboard_action([
+            "operation": "write", "text": value,
+        ])
+        let write = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(writeRaw.utf8)) as? [String: Any])
+        XCTAssertEqual(write["ok"] as? Bool, true)
+        XCTAssertEqual(write["characters"] as? Int, value.count)
+
+        let readRaw = try await handler.clipboard_action(["operation": "read"])
+        let read = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(readRaw.utf8)) as? [String: Any])
+        XCTAssertEqual(read["text"] as? String, value)
+
+        _ = try await handler.clipboard_action(["operation": "clear"])
+        XCTAssertNil(pasteboard.string(forType: .string))
+    }
+
+    @MainActor
+    func testMenuToolReturnsAccessibilityRemediationInsteadOfClaimingItCannotFindMenu() async throws {
+        let access = VoiceComputerPermissionAccess(
+            screenGranted: { true }, requestScreen: { true },
+            accessibilityTrusted: { _ in false },
+            appIdentity: { self.stableIdentity })
+        let handler = FloatingCursorToolHandler(
+            computerUse: VoiceComputerUseController(permissionAccess: access))
+
+        let dispatched = try await handler.dispatchTool(
+            name: "menu_action", args: ["target": "Apple menu"])
+        let raw = try XCTUnwrap(dispatched as? String)
+        let json = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+        let error = try XCTUnwrap(json["error"] as? [String: Any])
+        XCTAssertEqual(error["code"] as? String, "permission_required")
+        XCTAssertEqual(error["capability"] as? String, "accessibility")
     }
 
     @MainActor

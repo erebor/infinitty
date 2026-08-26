@@ -9,6 +9,7 @@ final class FloatingCursorToolHandler: NSObject {
   weak var elementDetector: ElementDetector?
   weak var agentStore: VoiceAgentDockStore?
   let computerUse: VoiceComputerUseController
+  let conversationQualityLog: ConversationQualityLog
 
   // Callbacks for app-level actions
   var onScheduleWork: ((String, String) -> Void)?
@@ -21,10 +22,12 @@ final class FloatingCursorToolHandler: NSObject {
 
   init(
     cursorManager: FloatingCursorManager? = nil,
-    computerUse: VoiceComputerUseController? = nil
+    computerUse: VoiceComputerUseController? = nil,
+    conversationQualityLog: ConversationQualityLog = .shared
   ) {
     self.cursorManager = cursorManager ?? FloatingCursorManager.shared
     self.computerUse = computerUse ?? VoiceComputerUseController()
+    self.conversationQualityLog = conversationQualityLog
     super.init()
   }
 
@@ -68,22 +71,43 @@ final class FloatingCursorToolHandler: NSObject {
   func annotate_screen(_ args: [String: Any]) async throws -> String {
     let shapeStr = args["shape"] as? String ?? "circle"
     let target = args["target"] as? String ?? ""
+    let caption = args["caption"] as? String
 
     print("[VoiceTools] annotate_screen: \(shapeStr) on \(target)")
 
+    if let x = number(args["x"]), let y = number(args["y"]),
+       let width = number(args["width"]), let height = number(args["height"]),
+       width > 0, height > 0 {
+      try FloatingCursorIntegration.annotate(
+        appKitScreenRect: CGRect(x: x, y: y, width: width, height: height),
+        shape: shapeStr, caption: caption)
+      return "Drew the requested \(shapeStr) annotation"
+    }
+    if let rawPoints = args["points"] as? [[String: Any]] {
+      let points = rawPoints.compactMap { value -> CGPoint? in
+        guard let x = number(value["x"]), let y = number(value["y"]) else { return nil }
+        return CGPoint(x: x, y: y)
+      }
+      guard points.count == rawPoints.count, points.count >= 2 else {
+        return "Error: Annotation points require at least two valid x and y coordinates"
+      }
+      try FloatingCursorIntegration.annotate(
+        appKitScreenPoints: points, shape: shapeStr, caption: caption)
+      return "Drew the requested \(shapeStr) annotation"
+    }
     guard !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-      return "Error: A visible target is required"
+      return "Error: A visible target, rectangle, or at least two points are required"
     }
     if NSApp.isActive,
        let element = elementDetector?.detectElementByDescription(target) {
       try FloatingCursorIntegration.annotate(
-        overlayRect: element.bounds, shape: shapeStr, caption: args["caption"] as? String)
+        overlayRect: element.bounds, shape: shapeStr, caption: caption)
       return "Marked \(target) with a \(shapeStr)"
     }
     let resolved = try await computerUse.resolveTarget(target)
     try Task.checkCancellation()
     try FloatingCursorIntegration.annotate(
-      target: resolved, shape: shapeStr, caption: args["caption"] as? String)
+      target: resolved, shape: shapeStr, caption: caption)
     return "Marked \(resolved.label) with a \(shapeStr)"
   }
 
@@ -109,10 +133,14 @@ final class FloatingCursorToolHandler: NSObject {
         userInfo: [NSLocalizedDescriptionKey: "Requesting permission requires a capability"])
     }
     let requested = try permissionCapabilities(from: args)
-    var statuses: [[String: Any]] = []
-    for capability in requested {
-      statuses.append(await computerUse.permissionAccess.request(capability).dictionary)
+    let access = computerUse.permissionAccess
+    let plan = VoiceComputerPermissionAccess.serializedRequestPlan(
+      requested,
+      isGranted: { access.status($0).granted })
+    for capability in plan {
+      _ = await access.request(capability)
     }
+    let statuses = requested.map { access.status($0).dictionary }
     return try jsonString(["ok": true, "permissions": statuses])
   }
 
@@ -136,6 +164,76 @@ final class FloatingCursorToolHandler: NSObject {
   func cursor_action(_ args: [String: Any]) async throws -> String {
     try jsonString(FloatingCursorIntegration.perform(
       try FloatingCursorSemanticRequest(arguments: args)))
+  }
+
+  func caption_cursor(_ args: [String: Any]) async throws -> String {
+    guard let caption = args["caption"] as? String,
+          !caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      return "Error: A cursor caption is required"
+    }
+    var request: [String: Any] = ["action": "show", "caption": caption]
+    if let x = number(args["x"]), let y = number(args["y"]) {
+      request["action"] = "move"
+      request["x"] = x
+      request["y"] = y
+    }
+    return try await cursor_action(request)
+  }
+
+  func menu_action(_ args: [String: Any]) async throws -> String {
+    guard let target = args["target"] as? String,
+          !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      return "Error: A menu or menu item is required"
+    }
+    guard let candidate = try VoiceAccessibilityScanner.bestMenuMatch(
+      target, permissionAccess: computerUse.permissionAccess) else {
+      return "Error: Could not find the requested menu or menu item"
+    }
+    _ = FloatingCursorIntegration.point(at: candidate.target, caption: candidate.label)
+    guard VoiceAccessibilityScanner.performDefaultAction(candidate) else {
+      return "Error: Found the requested menu but macOS would not activate it"
+    }
+    return "Opened \(candidate.label.isEmpty ? target : candidate.label)"
+  }
+
+  func clipboard_action(_ args: [String: Any]) async throws -> String {
+    let operation = (args["operation"] as? String ?? "").lowercased()
+    let pasteboard = NSPasteboard.general
+    switch operation {
+    case "read":
+      return try jsonString([
+        "ok": true, "operation": "read",
+        "text": pasteboard.string(forType: .string) ?? "",
+      ])
+    case "write":
+      guard let value = args["text"] as? String else {
+        return "Error: Clipboard text is required for write"
+      }
+      pasteboard.clearContents()
+      let wrote = pasteboard.setString(value, forType: .string)
+      return try jsonString([
+        "ok": wrote, "operation": "write", "characters": value.count,
+      ])
+    case "clear":
+      pasteboard.clearContents()
+      return try jsonString(["ok": true, "operation": "clear"])
+    default:
+      return "Error: Clipboard operation must be read, write, or clear"
+    }
+  }
+
+  func conversation_quality(_ args: [String: Any]) async throws -> String {
+    let summary = conversationQualityLog.summary()
+    return try jsonString([
+      "ok": true,
+      "log_directory": conversationQualityLog.directoryURL.path,
+      "events": summary.eventCount,
+      "messages": summary.messageCount,
+      "tool_calls": summary.toolCallCount,
+      "failed_tool_calls": summary.failedToolCallCount,
+      "signals": summary.signalCounts,
+      "tool_failures": summary.toolFailureCounts,
+    ])
   }
 
   func clear_annotations(_ args: [String: Any]) async throws -> String {
@@ -394,6 +492,8 @@ final class FloatingCursorToolHandler: NSObject {
       return try await permission_settings(args)
     case "cursor_action":
       return try await cursor_action(args)
+    case "caption_cursor":
+      return try await caption_cursor(args)
     case "screen_context":
       return try await screen_context(args)
     case "point_at":
@@ -402,6 +502,12 @@ final class FloatingCursorToolHandler: NSObject {
       return try await annotate_screen(args)
     case "clear_annotations":
       return try await clear_annotations(args)
+    case "menu_action":
+      return try await menu_action(args)
+    case "clipboard_action":
+      return try await clipboard_action(args)
+    case "conversation_quality":
+      return try await conversation_quality(args)
     case "click_element":
       return try await click_element(args)
     case "click_at":

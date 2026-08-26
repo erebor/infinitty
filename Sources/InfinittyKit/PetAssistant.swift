@@ -2574,6 +2574,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
     /// Publishes the provider/model selected for this turn before Channel
     /// context is resolved, so peers see the live agent provenance.
     private var collaborationIdentityPublisher: ((String?, String?) -> Void)?
+    private let conversationQualityLog: ConversationQualityLog?
 
     private var sidebarMessages: [AssistantChatMessage] {
         get { activeThread?.messages ?? [] }
@@ -2630,10 +2631,12 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         backendWorkScheduler: BackendWorkScheduler? = nil,
         backendStartBoundaryObserver: (() -> Void)? = nil,
         conversationRegistrar: ConversationRegistrar? = nil,
-        conversationReleaser: ((String) -> Void)? = nil
+        conversationReleaser: ((String) -> Void)? = nil,
+        conversationQualityLog: ConversationQualityLog? = nil
     ) {
         self.config = config
         let injected = availableChoices != nil
+        self.conversationQualityLog = conversationQualityLog
         self.seedsDefaultAgent = !injected
         self.requestRunner = requestRunner
         self.backendRunner = backendRunner
@@ -3237,6 +3240,10 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         guard let idx = threadIndex(threadId) else { return }
         threads[idx].messages.append(message)
         threads[idx].updatedAt = Date()
+        conversationQualityLog?.recordMessage(
+            conversationID: threadId.uuidString.lowercased(),
+            surface: "chat", role: message.role, text: message.text,
+            timestamp: message.createdAt)
         if titleFromUser, threads[idx].title == "New chat", message.role == "You" {
             threads[idx].title = ChatThread.title(fromFirstUserMessage: message.text)
         }

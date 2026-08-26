@@ -142,9 +142,20 @@ final class TitermAgentAvatarTests: XCTestCase {
         var state = VoiceAgentDockExpansionState()
         state.togglePin(pinned)
         XCTAssertEqual(state.visibleID, pinned)
-        state.setHovered(true, id: other)
+        state.beginHover(other)
         XCTAssertEqual(state.visibleID, other)
-        state.setHovered(false, id: other)
+        let generation = state.beginHoverExit()
+        state.completeHoverExit(other, generation: generation)
         XCTAssertEqual(state.visibleID, pinned)
+    }
+
+    func testEnteringCardCancelsStaleAvatarHoverExit() {
+        let agent = UUID()
+        var state = VoiceAgentDockExpansionState()
+        state.beginHover(agent)
+        let staleExit = state.beginHoverExit()
+        state.beginHover(agent)
+        state.completeHoverExit(agent, generation: staleExit)
+        XCTAssertEqual(state.visibleID, agent)
     }
 }

@@ -230,6 +230,7 @@ final class VoiceController: NSObject, ObservableObject {
   private var sessionHandle: VoiceSessionHandle?
   private var startTask: Task<Void, Error>?
   private var pendingFinishAfterStart = false
+  private let qualityConversationID = "voice-" + UUID().uuidString.lowercased()
 
   override init() {
     super.init()
@@ -577,22 +578,33 @@ final class VoiceController: NSObject, ObservableObject {
 
   private func handleTranscript(_ turn: VoiceTranscriptTurn) {
     DispatchQueue.main.async { [weak self] in
-      self?.transcript.append(turn)
-      self?.onTranscript?(turn)
+      guard let self else { return }
+      ConversationQualityLog.shared.recordMessage(
+        conversationID: self.qualityConversationID,
+        surface: "voice", role: turn.role, text: turn.text,
+        timestamp: turn.timestamp)
+      self.transcript.append(turn)
+      self.onTranscript?(turn)
     }
   }
 
   private func handleToolEvent(_ event: VoiceToolEvent) {
     DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      ConversationQualityLog.shared.recordTool(
+        conversationID: self.qualityConversationID,
+        surface: "voice", tool: event.name, phase: event.phase.rawValue,
+        argumentKeys: event.args.map { Array($0.keys) } ?? [],
+        result: event.result, errorMessage: event.errorMessage)
       switch event.phase {
       case .start:
-        self?.updateActivity("Tool: \(event.name)")
+        self.updateActivity("Tool: \(event.name)")
       case .done:
-        self?.updateActivity(nil)
+        self.updateActivity(nil)
       case .error:
-        self?.updateActivity("Error in \(event.name): \(event.errorMessage ?? "unknown")")
+        self.updateActivity("Error in \(event.name): \(event.errorMessage ?? "unknown")")
       }
-      self?.onToolEvent?(event)
+      self.onToolEvent?(event)
     }
   }
 

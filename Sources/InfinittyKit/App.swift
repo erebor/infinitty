@@ -547,6 +547,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         // whatever you're doing — infinitty runs and is socket-drivable without
         // ever coming to the foreground.
         let environment = ProcessInfo.processInfo.environment
+        let requestedPermissionProbes = VoiceComputerPermissionAccess
+            .requestedCapabilities(arguments: CommandLine.arguments)
         if FullDiskAccessAssistant.launchAction(environment: environment) == .showExplicitly {
             DispatchQueue.main.async {
                 FullDiskAccessAssistant.shared.show()
@@ -558,14 +560,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 ScreenRecordingPermissionAssistant.shared.show()
             }
         case .showAutomatically:
-            NSApp.activate(ignoringOtherApps: true)
-            DispatchQueue.main.async {
-                // At most one assistant per launch — the panels share a screen
-                // position, so stacking them would hide one behind the other.
-                // Full Disk Access leads: it gates the terminal's whole reason
-                // for existing, screen recording only gates pane capture.
-                if !FullDiskAccessAssistant.shared.showAutomaticallyIfNeeded() {
-                    ScreenRecordingPermissionAssistant.shared.showAutomaticallyIfNeeded()
+            if requestedPermissionProbes.isEmpty {
+                NSApp.activate(ignoringOtherApps: true)
+                DispatchQueue.main.async {
+                    // At most one assistant per launch — the panels share a screen
+                    // position, so stacking them would hide one behind the other.
+                    // Full Disk Access leads: it gates the terminal's whole reason
+                    // for existing, screen recording only gates pane capture.
+                    if !FullDiskAccessAssistant.shared.showAutomaticallyIfNeeded() {
+                        ScreenRecordingPermissionAssistant.shared.showAutomaticallyIfNeeded()
+                    }
                 }
             }
         case .none:
@@ -575,8 +579,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         // command-line opt-in so ordinary launches never produce a camera,
         // microphone, screen, or control prompt. Serialize requests so macOS
         // finishes one TCC sheet before the next one is presented.
-        let requestedPermissionProbes = VoiceComputerPermissionAccess
-            .requestedCapabilities(arguments: CommandLine.arguments)
         let permissionRequestPlan = VoiceComputerPermissionAccess.serializedRequestPlan(
             requestedPermissionProbes,
             isGranted: { VoiceComputerPermissionAccess.live.status($0).granted })
@@ -5933,7 +5935,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                         config: chatConfiguration ?? config,
                         backendRunner: chatBackendRunner,
                         conversationReleaser:
-                            chatConversationReleaser)
+                            chatConversationReleaser,
+                        conversationQualityLog: .shared)
                     if let chatWorkspaceDirectory {
                         assistant.setWorkspaceDirectory(
                             chatWorkspaceDirectory)
@@ -5948,7 +5951,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                         config: chatConfiguration ?? config,
                         backendRunner: chatBackendRunner,
                         conversationReleaser:
-                            chatConversationReleaser)
+                            chatConversationReleaser,
+                        conversationQualityLog: .shared)
                 }
                 // This Chat surface owns the conversation — drop the pet bubble.
                 assistant.dismissPopover()
@@ -6399,7 +6403,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             .chat, in: win, relativeTo: source.view, vertical: true,
             forceNewInstance: true)
         else { return }
-        let assistant = record.assistant ?? PetAssistant(config: config)
+        let assistant = record.assistant ?? PetAssistant(
+            config: config, conversationQualityLog: .shared)
         if record.assistant == nil {
             bindAssistant(assistant, to: source)
             record.assistant = assistant
@@ -6436,7 +6441,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             // app-level browser tools without pretending terminal context is
             // present, and will rebind if a terminal is later added.
             guard let record = openUtilityPanel(.chat, in: win) else { return }
-            let assistant = record.assistant ?? PetAssistant(config: config)
+            let assistant = record.assistant ?? PetAssistant(
+                config: config, conversationQualityLog: .shared)
             record.assistant = assistant
             configureCollaboration(for: record, assistant: assistant)
             record.controller?.attachAssistant(assistant)
@@ -6482,7 +6488,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     private func petAssistant(for session: TerminalSession) -> PetAssistant {
         if let existing = petAssistants[session.id] { return existing }
-        let created = PetAssistant(config: config)
+        let created = PetAssistant(config: config, conversationQualityLog: .shared)
         bindAssistant(created, to: session)
         petAssistants[session.id] = created
         return created

@@ -676,6 +676,22 @@ enum VoiceAccessibilityScanner {
         .max { $0.1 < $1.1 }?.0
     }
 
+    @MainActor
+    static func bestMenuMatch(
+        _ query: String,
+        permissionAccess: VoiceComputerPermissionAccess = .live
+    ) throws -> VoiceAccessibilityCandidate? {
+        let needle = normalize(query)
+        guard !needle.isEmpty else { return nil }
+        return try candidates(permissionAccess: permissionAccess)
+            .filter { $0.role.localizedCaseInsensitiveContains("menu") }
+            .map { candidate in
+                (candidate, score(needle: needle, candidate: candidate))
+            }
+            .filter { $0.1 >= 0.42 }
+            .max { $0.1 < $1.1 }?.0
+    }
+
     static func performDefaultAction(_ candidate: VoiceAccessibilityCandidate) -> Bool {
         let preferred = [kAXPressAction, kAXPickAction, kAXConfirmAction]
         for action in preferred where candidate.actions.contains(action as String) {
@@ -736,7 +752,9 @@ enum VoiceAccessibilityScanner {
     }
 
     private static func normalize(_ value: String) -> String {
-        let stop = Set(["the", "a", "an", "please", "this", "that", "on", "button", "control"])
+        let stop = Set([
+            "the", "a", "an", "please", "this", "that", "on", "button", "control", "menu",
+        ])
         let cleaned = String(value.lowercased().map {
             $0.isLetter || $0.isNumber ? $0 : Character(" ")
         })

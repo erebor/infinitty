@@ -23,12 +23,47 @@ final class VoiceExperienceTests: XCTestCase {
             Set([
                 "infinitty_command",
                 "permission_status", "permission_request", "permission_settings", "cursor_action",
-                "screen_context", "point_at", "annotate_screen", "clear_annotations",
+                "caption_cursor", "screen_context", "point_at", "annotate_screen",
+                "clear_annotations", "menu_action", "clipboard_action",
+                "conversation_quality",
                 "click_element", "click_at", "type_text", "press_key", "scroll",
                 "open_app", "open_url", "browser_action", "open_folder", "create_file",
                 "list_panes", "get_context", "start_agent", "list_agents",
                 "agent_status", "message_agent", "stop_agent", "execute_command",
             ]))
+    }
+
+    func testVoiceCatalogRoutesInfinittySurfacesBeforeVisualFallbacks() throws {
+        let names = VoiceToolCatalog.definitions.compactMap { $0["name"] as? String }
+        let startAgent = try XCTUnwrap(names.firstIndex(of: "start_agent"))
+        let screenContext = try XCTUnwrap(names.firstIndex(of: "screen_context"))
+        let clickElement = try XCTUnwrap(names.firstIndex(of: "click_element"))
+        let openURL = try XCTUnwrap(names.firstIndex(of: "open_url"))
+        let openApp = try XCTUnwrap(names.firstIndex(of: "open_app"))
+        let captionCursor = try XCTUnwrap(names.firstIndex(of: "caption_cursor"))
+        let annotateScreen = try XCTUnwrap(names.firstIndex(of: "annotate_screen"))
+        let menuAction = try XCTUnwrap(names.firstIndex(of: "menu_action"))
+        let clipboardAction = try XCTUnwrap(names.firstIndex(of: "clipboard_action"))
+        let conversationQuality = try XCTUnwrap(names.firstIndex(of: "conversation_quality"))
+        XCTAssertLessThan(startAgent, screenContext)
+        XCTAssertLessThan(startAgent, clickElement)
+        XCTAssertLessThan(openURL, openApp)
+        XCTAssertLessThan(captionCursor, screenContext)
+        XCTAssertLessThan(annotateScreen, screenContext)
+        XCTAssertLessThan(menuAction, screenContext)
+        XCTAssertLessThan(clipboardAction, screenContext)
+        XCTAssertLessThan(conversationQuality, screenContext)
+
+        let instructions = VoiceToolCatalog.systemInstructions
+        XCTAssertTrue(instructions.contains("infinitty-first routing"))
+        XCTAssertTrue(instructions.contains("do not inspect the screen for an add-model button"))
+        XCTAssertTrue(instructions.contains("chat.model_set"))
+        XCTAssertTrue(instructions.contains("assume the Infinitty action first"))
+        XCTAssertTrue(instructions.contains("means caption_cursor"))
+        XCTAssertTrue(instructions.contains("means annotate_screen"))
+        XCTAssertTrue(instructions.contains("means menu_action"))
+        XCTAssertTrue(instructions.contains("means clipboard_action"))
+        XCTAssertTrue(instructions.contains("conversation_quality reports"))
     }
 
     func testAgentLaunchResolverAcceptsOnlyInstalledNamedProviders() throws {

@@ -85,16 +85,25 @@ enum VoiceAgentDockLayout {
 struct VoiceAgentDockExpansionState: Equatable {
     var pinnedID: UUID?
     var hoveredID: UUID?
+    private(set) var hoverGeneration = 0
     var visibleID: UUID? { hoveredID ?? pinnedID }
 
     mutating func togglePin(_ id: UUID) {
         pinnedID = pinnedID == id ? nil : id
     }
 
-    mutating func setHovered(_ hovering: Bool, id: UUID) {
-        if hovering {
-            hoveredID = id
-        } else if hoveredID == id {
+    mutating func beginHover(_ id: UUID) {
+        hoverGeneration += 1
+        hoveredID = id
+    }
+
+    mutating func beginHoverExit() -> Int {
+        hoverGeneration += 1
+        return hoverGeneration
+    }
+
+    mutating func completeHoverExit(_ id: UUID, generation: Int) {
+        if hoverGeneration == generation, hoveredID == id {
             hoveredID = nil
         }
     }
@@ -665,14 +674,14 @@ private struct VoiceAgentDockRootView: View {
     private func setHover(_ hovering: Bool, for itemID: UUID) {
         if hovering {
             withAnimation(.easeOut(duration: 0.16)) {
-                expansion.setHovered(true, id: itemID)
+                expansion.beginHover(itemID)
             }
             return
         }
+        let generation = expansion.beginHoverExit()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            guard expansion.hoveredID == itemID else { return }
             withAnimation(.easeOut(duration: 0.16)) {
-                expansion.setHovered(false, id: itemID)
+                expansion.completeHoverExit(itemID, generation: generation)
             }
         }
     }
