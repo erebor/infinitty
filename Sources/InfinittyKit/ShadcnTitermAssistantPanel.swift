@@ -90,6 +90,7 @@ struct TitermAssistantPanel: View {
             }
 
             ChatTodoDrawer(runState: runState, agents: rosterAliases)
+                .layoutPriority(0.5)
 
             composer
                 .padding(
