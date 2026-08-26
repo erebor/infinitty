@@ -434,7 +434,7 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
       let callId = event["call_id"] as? String ?? ""
       let name = event["name"] as? String ?? ""
       let argsJSON = event["arguments"] as? String ?? "{}"
-      runTool(callId: callId, name: name, argumentsJSON: argsJSON)
+      acceptToolCall(callId: callId, name: name, argumentsJSON: argsJSON)
 
     case "response.created":
       playbackDeltaCount = 0
@@ -454,7 +454,7 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
           let callId = item["call_id"] as? String ?? ""
           let name = item["name"] as? String ?? ""
           let argsJSON = item["arguments"] as? String ?? "{}"
-          runTool(callId: callId, name: name, argumentsJSON: argsJSON)
+          acceptToolCall(callId: callId, name: name, argumentsJSON: argsJSON)
         }
       }
       if !startedTool {
@@ -487,7 +487,7 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
 
   // MARK: - Tool calls
 
-  private func runTool(callId: String, name: String, argumentsJSON: String) {
+  func acceptToolCall(callId: String, name: String, argumentsJSON: String) {
     guard !name.isEmpty else { return }
     // Both response.function_call_arguments.done and response.done can carry
     // the same call; run it once.

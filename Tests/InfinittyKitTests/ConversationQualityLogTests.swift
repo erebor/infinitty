@@ -176,6 +176,89 @@ final class ConversationQualityLogTests: XCTestCase {
         XCTAssertEqual(summary.toolCallCount, 1)
     }
 
+    func testLegacySummaryMigrationPreservesRotatedHistoryWithoutRecountingRawFiles() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        let legacy = ConversationQualitySummary(
+            eventCount: 80, messageCount: 70, toolCallCount: 10,
+            failedToolCallCount: 3, signalCounts: ["confusion": 9],
+            toolFailureCounts: ["clipboard_action": 3])
+        try JSONEncoder().encode(legacy).write(
+            to: directory.appendingPathComponent("quality-summary.json"))
+        let retained = ConversationQualityEvent(
+            timestamp: Date(), conversationID: "chat", surface: "chat",
+            kind: "message", role: "You", text: "already counted",
+            tool: nil, toolPhase: nil, toolSucceeded: nil, toolErrorCode: nil,
+            argumentKeys: nil, signals: [])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var retainedData = try encoder.encode(retained)
+        retainedData.append(0x0A)
+        try retainedData.write(
+            to: directory.appendingPathComponent("2026-08-26-12.jsonl"))
+
+        let migrated = ConversationQualityLog(directoryURL: directory)
+        XCTAssertEqual(migrated.summary(), legacy)
+        migrated.recordMessage(
+            conversationID: "chat", surface: "chat", role: "You", text: "new")
+        XCTAssertEqual(migrated.summary().eventCount, 81)
+        XCTAssertEqual(
+            ConversationQualityLog(directoryURL: directory).summary().eventCount,
+            81)
+    }
+
+    func testOversizedToolMetadataIsBoundedWithinFileAndRetentionCaps() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let log = ConversationQualityLog(
+            directoryURL: directory,
+            maximumFileBytes: 1_024,
+            maximumTotalBytes: 4_096)
+        log.recordTool(
+            conversationID: String(repeating: "conversation", count: 5_000),
+            surface: String(repeating: "surface", count: 5_000),
+            tool: String(repeating: "tool", count: 10_000), phase: "done",
+            argumentKeys: (0..<1_000).map {
+                "key-\($0)-" + String(repeating: "x", count: 2_000)
+            }, result: "{\"ok\":true}")
+        XCTAssertEqual(log.summary().toolCallCount, 1)
+
+        let files = try FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.fileSizeKey])
+            .filter { $0.pathExtension == "jsonl" }
+        let sizes = try files.map {
+            try $0.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        }
+        XCTAssertTrue(sizes.allSatisfy { $0 <= 1_024 })
+        XCTAssertLessThanOrEqual(sizes.reduce(0, +), 4_096)
+    }
+
+    @MainActor
+    func testUnknownToolFailuresCollapseToOneBoundedAggregateEntry() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let log = ConversationQualityLog(directoryURL: directory)
+        for index in 0..<200 {
+            log.recordTool(
+                conversationID: "voice", surface: "voice",
+                tool: "invented_tool_\(index)", phase: "done", argumentKeys: [],
+                result: "{\"ok\":false,\"error\":{\"code\":\"unknown\"}}")
+        }
+        let summary = log.summary()
+        XCTAssertEqual(summary.toolFailureCounts, ["unknown_tool": 200])
+
+        let result = try await FloatingCursorToolHandler(
+            conversationQualityLog: log).conversation_quality([:])
+        XCTAssertLessThan(result.utf8.count, 8_192)
+        XCTAssertTrue(result.contains("unknown_tool"))
+        XCTAssertFalse(result.contains("invented_tool_199"))
+    }
+
     @MainActor
     func testEveryChatMessageAppendFlowsIntoLocalQualityLog() throws {
         let directory = FileManager.default.temporaryDirectory

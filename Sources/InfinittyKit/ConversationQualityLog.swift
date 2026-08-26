@@ -95,7 +95,11 @@ final class ConversationQualityLog: @unchecked Sendable {
     private let maximumFileBytes: Int
     private let maximumTotalBytes: Int
     private let maximumMessageBytes: Int
+    private let maximumMetadataBytes: Int
+    private let maximumArgumentKeys: Int
     private var previousAssistantText: [String: String] = [:]
+    private var conversationRecency: [String: UInt64] = [:]
+    private var conversationClock: UInt64 = 0
     private var aggregateLoaded = false
     private var aggregateEventCount = 0
     private var aggregateMessageCount = 0
@@ -119,6 +123,10 @@ final class ConversationQualityLog: @unchecked Sendable {
                 64 * 1_024,
                 self.maximumFileBytes / 2,
                 self.maximumTotalBytes / 2))
+        self.maximumMetadataBytes = max(
+            32, min(512, self.maximumFileBytes / 16))
+        self.maximumArgumentKeys = max(
+            1, min(16, self.maximumFileBytes / 256))
         self.ioQueue = DispatchQueue(
             label: "com.jasonkneen.infinitty.conversation-quality",
             qos: .utility)
@@ -142,18 +150,27 @@ final class ConversationQualityLog: @unchecked Sendable {
         text: String,
         timestamp: Date = Date()
     ) {
+        let boundedConversationID = Self.boundedUTF8(
+            conversationID, limit: maximumMetadataBytes)
         analysisLock.lock()
-        let prior = previousAssistantText[conversationID]
+        let prior = previousAssistantText[boundedConversationID]
         let signals = ConversationQualityAnalyzer.signals(
             role: role, text: text, previousAssistantText: prior)
         let normalizedRole = role.lowercased()
         if normalizedRole != "you" && normalizedRole != "user" {
-            previousAssistantText[conversationID] = text
+            previousAssistantText[boundedConversationID] = Self.boundedUTF8(
+                text, limit: min(4_096, maximumMessageBytes))
+            conversationClock &+= 1
+            conversationRecency[boundedConversationID] = conversationClock
+            evictInactiveConversationAnalysis()
         }
         analysisLock.unlock()
         enqueue(ConversationQualityEvent(
-            timestamp: timestamp, conversationID: conversationID,
-            surface: surface, kind: "message", role: role,
+            timestamp: timestamp,
+            conversationID: boundedConversationID,
+            surface: Self.boundedUTF8(surface, limit: maximumMetadataBytes),
+            kind: "message",
+            role: Self.boundedUTF8(role, limit: maximumMetadataBytes),
             text: Self.boundedUTF8(text, limit: maximumMessageBytes),
             tool: nil, toolPhase: nil, toolSucceeded: nil,
             toolErrorCode: nil, argumentKeys: nil, signals: signals))
@@ -173,11 +190,20 @@ final class ConversationQualityLog: @unchecked Sendable {
         let outcome = Self.toolOutcome(
             phase: phase, result: result, errorMessage: errorMessage)
         enqueue(ConversationQualityEvent(
-            timestamp: timestamp, conversationID: conversationID,
-            surface: surface, kind: "tool", role: nil, text: nil,
-            tool: tool, toolPhase: phase, toolSucceeded: outcome.succeeded,
-            toolErrorCode: outcome.errorCode,
-            argumentKeys: argumentKeys.sorted(),
+            timestamp: timestamp,
+            conversationID: Self.boundedUTF8(
+                conversationID, limit: maximumMetadataBytes),
+            surface: Self.boundedUTF8(surface, limit: maximumMetadataBytes),
+            kind: "tool", role: nil, text: nil,
+            tool: Self.canonicalToolName(tool),
+            toolPhase: Self.boundedUTF8(phase, limit: maximumMetadataBytes),
+            toolSucceeded: outcome.succeeded,
+            toolErrorCode: outcome.errorCode.map {
+                Self.boundedUTF8($0, limit: maximumMetadataBytes)
+            },
+            argumentKeys: argumentKeys.sorted().prefix(maximumArgumentKeys).map {
+                Self.boundedUTF8($0, limit: maximumMetadataBytes)
+            },
             signals: outcome.succeeded == false ? ["tool_failure"] : []))
     }
 
@@ -245,6 +271,11 @@ final class ConversationQualityLog: @unchecked Sendable {
             ConversationQualityCheckpoint.self, from: data) {
             setAggregate(checkpoint.summary)
             processedBytes = checkpoint.processedBytes
+        } else if let data = try? Data(contentsOf: summaryURL),
+                  let legacy = try? JSONDecoder().decode(
+                    ConversationQualitySummary.self, from: data) {
+            setAggregate(legacy)
+            processedBytes = currentLogFileSizes()
         }
         replayUncheckpointedEvents()
         persistCheckpoint()
@@ -293,6 +324,17 @@ final class ConversationQualityLog: @unchecked Sendable {
 
     private var summaryURL: URL {
         directoryURL.appendingPathComponent("quality-summary.json")
+    }
+
+    private func currentLogFileSizes() -> [String: Int] {
+        let files = (try? fileManager.contentsOfDirectory(
+            at: directoryURL, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+        return Dictionary(uniqueKeysWithValues: files.compactMap { url in
+            guard url.pathExtension == "jsonl" else { return nil }
+            let size = (try? url.resourceValues(
+                forKeys: [.fileSizeKey]).fileSize) ?? 0
+            return (url.lastPathComponent, size)
+        })
     }
 
     private func applyToAggregate(_ event: ConversationQualityEvent) {
@@ -378,15 +420,31 @@ final class ConversationQualityLog: @unchecked Sendable {
         return stem.count > 11 ? Int(stem.dropFirst(11)) : 0
     }
 
+    private func evictInactiveConversationAnalysis() {
+        while previousAssistantText.count > 128,
+              let oldest = conversationRecency.min(by: { $0.value < $1.value })?.key {
+            previousAssistantText.removeValue(forKey: oldest)
+            conversationRecency.removeValue(forKey: oldest)
+        }
+    }
+
+    private static func canonicalToolName(_ value: String) -> String {
+        VoiceToolCatalog.names.contains(value) ? value : "unknown_tool"
+    }
+
     private static func boundedUTF8(_ value: String, limit: Int) -> String {
-        let bytes = Array(value.utf8)
-        guard bytes.count > limit else { return value }
-        var end = min(limit, bytes.count)
+        let utf8 = value.utf8
+        guard utf8.count > limit else { return value }
+        let marker = "\n[truncated for local diagnostic retention]"
+        let markerBytes = Array(marker.utf8)
+        let prefixLimit = max(0, limit - markerBytes.count)
+        let bytes = Array(utf8.prefix(prefixLimit))
+        var end = bytes.count
         while end > 0, String(bytes: bytes[..<end], encoding: .utf8) == nil {
             end -= 1
         }
         return String(decoding: bytes[..<end], as: UTF8.self)
-            + "\n[truncated for local diagnostic retention]"
+            + String(decoding: markerBytes.prefix(limit), as: UTF8.self)
     }
 
     private static func toolOutcome(

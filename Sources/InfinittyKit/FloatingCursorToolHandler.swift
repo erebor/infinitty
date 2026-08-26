@@ -229,6 +229,8 @@ final class FloatingCursorToolHandler: NSObject {
 
   func conversation_quality(_ args: [String: Any]) async throws -> String {
     let summary = await conversationQualityLog.summaryAsync()
+    let toolFailures = Dictionary(uniqueKeysWithValues: Array(
+      summary.toolFailureCounts.sorted(by: { $0.key < $1.key }).prefix(64)))
     return try jsonString([
       "ok": true,
       "log_directory": conversationQualityLog.directoryURL.path,
@@ -237,7 +239,7 @@ final class FloatingCursorToolHandler: NSObject {
       "tool_calls": summary.toolCallCount,
       "failed_tool_calls": summary.failedToolCallCount,
       "signals": summary.signalCounts,
-      "tool_failures": summary.toolFailureCounts,
+      "tool_failures": toolFailures,
     ])
   }
 

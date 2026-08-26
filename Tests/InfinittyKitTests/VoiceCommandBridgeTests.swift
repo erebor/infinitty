@@ -201,20 +201,20 @@ final class VoiceCommandBridgeTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let log = ConversationQualityLog(directoryURL: directory)
         let controller = VoiceController(conversationQualityLog: log)
+        let session = RealtimeVoiceSession(config: .init(
+            provider: .openai,
+            url: try XCTUnwrap(URL(string: "wss://example.invalid/realtime")),
+            apiKey: "test", voice: "test", instructions: "test", tools: [],
+            inputDeviceID: nil))
+        session.toolDispatch = { _, _ in "{\"ok\":true}" }
+        session.onToolEvent = { event in controller.handleToolEvent(event) }
         let delivered = expectation(description: "completed tool event delivered")
         controller.onToolEvent = { event in
             if event.phase == .done { delivered.fulfill() }
         }
-        let started = VoiceToolEvent(
-            phase: .start, callId: "call-1", name: "clipboard_action",
-            args: ["operation": "write"], result: nil, errorMessage: nil)
-        let completed = VoiceToolEvent(
-            phase: .done, callId: "call-1", name: "clipboard_action",
-            args: ["operation": "write"],
-            result: "{\"ok\":true}", errorMessage: nil)
-
-        controller.handleToolEventForTesting(started)
-        controller.handleToolEventForTesting(completed)
+        session.acceptToolCall(
+            callId: "call-1", name: "clipboard_action",
+            argumentsJSON: "{\"operation\":\"write\"}")
         await fulfillment(of: [delivered], timeout: 1)
         let summary = await log.summaryAsync()
 

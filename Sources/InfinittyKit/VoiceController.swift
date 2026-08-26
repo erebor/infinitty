@@ -575,10 +575,6 @@ final class VoiceController: NSObject, ObservableObject {
     await runTool(name: name, args: args)
   }
 
-  func handleToolEventForTesting(_ event: VoiceToolEvent) {
-    handleToolEvent(event)
-  }
-
   private func requestMicrophoneAccess() async -> Bool {
     switch AVCaptureDevice.authorizationStatus(for: .audio) {
     case .authorized: return true
@@ -616,7 +612,7 @@ final class VoiceController: NSObject, ObservableObject {
     }
   }
 
-  private func handleToolEvent(_ event: VoiceToolEvent) {
+  func handleToolEvent(_ event: VoiceToolEvent) {
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
       if event.phase != .start {
