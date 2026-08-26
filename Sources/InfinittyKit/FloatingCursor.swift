@@ -45,7 +45,16 @@ enum AnnotationShape: Identifiable {
   case line(from: CGPoint, to: CGPoint, color: NSColor)
 
   var id: String {
-    UUID().uuidString
+    switch self {
+    case .circle(let center, let radius, _):
+      return "circle:\(center.x):\(center.y):\(radius)"
+    case .rectangle(let rect, _):
+      return "rectangle:\(rect.origin.x):\(rect.origin.y):\(rect.width):\(rect.height)"
+    case .scribble(let points, _):
+      return "scribble:" + points.map { "\($0.x):\($0.y)" }.joined(separator: ",")
+    case .line(let from, let to, _):
+      return "line:\(from.x):\(from.y):\(to.x):\(to.y)"
+    }
   }
 }
 
@@ -100,10 +109,8 @@ final class FloatingCursor: NSObject, ObservableObject, Identifiable {
   static let autoHideDelay: TimeInterval = 5.0
 
   // Animation tracking
-  private var flightAnimation: CABasicAnimation? = nil
-  private var flightStartTime: CFTimeInterval = 0
-  private var flightDuration: CFTimeInterval = 0
-  private var flightCompletion: (() -> Void)? = nil
+  private nonisolated(unsafe) var flightTimer: Timer?
+  private var flightCompletion: ((Bool) -> Void)?
 
   override init() {
     super.init()
@@ -128,16 +135,33 @@ final class FloatingCursor: NSObject, ObservableObject, Identifiable {
   func updatePosition(_ point: CGPoint) {
     position = point
     animationState = .idle
-    let offset = SystemPointerMetrics.companionOffset
-    if offset != pointerOffset { pointerOffset = offset }
+  }
+
+  /// A restrained idle orbit keeps the companion visibly alive around the
+  /// real pointer without covering its hotspot or making precise pointing
+  /// feel unstable.
+  func updateFollowingMotion(at time: TimeInterval) {
+    guard animationState == .idle else { return }
+    let base = SystemPointerMetrics.companionOffset
+    let phase = CGFloat(time * 1.45)
+    pointerOffset = CGSize(
+      width: base.width + cos(phase) * 3.5,
+      height: base.height + sin(phase) * 3.5)
+    rotationDegrees = sin(phase) * 7
   }
 
   /// Animate cursor flying to a target location (when voice points at something)
   func flyTo(
-    _ target: CGPoint, duration: TimeInterval = 0.6, completion: @MainActor @escaping () -> Void = {}
+    _ target: CGPoint, duration: TimeInterval = 0.6,
+    completion: @MainActor @escaping (Bool) -> Void = { _ in }
   ) {
     let scaledDuration = min(duration, 1.5)  // Cap at 1.5s for very far distances
 
+    flightTimer?.invalidate()
+    flightTimer = nil
+    flightCompletion?(false)
+    flightCompletion = completion
+    cancelPendingHide()
     animationState = .flying
 
     // Interpolate from a FIXED start point. Lerping from `position` each tick
@@ -170,16 +194,20 @@ final class FloatingCursor: NSObject, ObservableObject, Identifiable {
 
         if progress >= 1.0 {
           timer.invalidate()
+          self.flightTimer = nil
           self.position = target
           self.scale = 1.0
           self.rotationDegrees = 0
           self.animationState = .pointing
-          completion()
+          let completion = self.flightCompletion
+          self.flightCompletion = nil
+          completion?(true)
         }
       }
     }
 
     RunLoop.main.add(timer, forMode: .common)
+    flightTimer = timer
   }
 
   /// Point at a location with optional caption
@@ -188,6 +216,8 @@ final class FloatingCursor: NSObject, ObservableObject, Identifiable {
     animationState = .pointing
 
     if let note = note {
+      label = note
+      showLabel = true
       print("[FloatingCursor] Pointing at \(location) — \(note)")
     }
 
@@ -200,6 +230,20 @@ final class FloatingCursor: NSObject, ObservableObject, Identifiable {
     DispatchQueue.main.asyncAfter(
       deadline: .now() + Self.autoHideDelay, execute: work
     )
+  }
+
+  /// Resume ordinary mouse-following after a scripted point/annotation tour.
+  func resumeFollowing(at point: CGPoint) {
+    cancelPendingHide()
+    flightTimer?.invalidate()
+    flightTimer = nil
+    flightCompletion?(false)
+    flightCompletion = nil
+    position = point
+    animationState = .idle
+    scale = 1
+    rotationDegrees = 0
+    showLabel = false
   }
 
   /// Draw an annotation on screen (circle, rectangle, etc.)
@@ -245,6 +289,7 @@ final class FloatingCursor: NSObject, ObservableObject, Identifiable {
     // pendingHide is nonisolated(unsafe): deinit is not main-actor isolated,
     // and the object is already unreachable here so no one else can race it.
     pendingHide?.cancel()
+    flightTimer?.invalidate()
   }
 }
 

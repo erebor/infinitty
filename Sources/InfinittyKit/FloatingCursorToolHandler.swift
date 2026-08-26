@@ -7,15 +7,25 @@ import AppKit
 final class FloatingCursorToolHandler: NSObject {
   weak var cursorManager: FloatingCursorManager?
   weak var elementDetector: ElementDetector?
+  weak var agentStore: VoiceAgentDockStore?
+  let computerUse = VoiceComputerUseController()
 
   // Callbacks for app-level actions
   var onScheduleWork: ((String, String) -> Void)?
   var onExecuteCommand: ((String) -> Void)?
   var onGetContext: (() -> VoiceContextSnapshot?)?
+  var onStartAgent: ((String, String, String?) throws -> UUID)?
+  var onOpenURL: ((String) async throws -> String)?
+  var onBrowserAction: (([String: Any]) async throws -> String)?
+  var onOpenFolder: ((URL, String) throws -> String)?
 
   init(cursorManager: FloatingCursorManager? = nil) {
     self.cursorManager = cursorManager ?? FloatingCursorManager.shared
     super.init()
+  }
+
+  func cancelPendingActions() {
+    FloatingCursorIntegration.cancelActiveTour()
   }
 
   // MARK: - Tool Handlers (called by voice model)
@@ -27,24 +37,26 @@ final class FloatingCursorToolHandler: NSObject {
     let caption = args["caption"] as? String
 
     print("[VoiceTools] point_at: \(target)")
-
-    guard let detector = elementDetector else {
-      return "Error: Element detector not available"
+    guard !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      return "Error: A visible target is required"
     }
 
-    // Find element matching description
-    guard let element = detector.detectElementByDescription(target) else {
-      return "Could not find '\(target)' on screen"
+    if NSApp.isActive,
+       let element = elementDetector?.detectElementByDescription(target) {
+      guard FloatingCursorIntegration.point(
+        atOverlayRect: element.bounds, caption: caption ?? target) else {
+        return "Error: The floating cursor is disabled"
+      }
+      return "Pointing at \(target) in Infinitty"
     }
 
-    let center = CGPoint(x: element.bounds.midX, y: element.bounds.midY)
-
-    // Fly cursor there
-    cursorManager?.userCursor.flyTo(center, duration: 0.6) { [weak self] in
-      self?.cursorManager?.userCursor.pointAt(center, with: caption ?? target)
+    let resolved = try await computerUse.resolveTarget(target)
+    try Task.checkCancellation()
+    guard FloatingCursorIntegration.point(
+      at: resolved, caption: caption ?? resolved.label) else {
+      return "Error: The floating cursor is disabled"
     }
-
-    return "Pointing at \(target)"
+    return "Pointing at \(resolved.label)"
   }
 
   /// "Circle the error message" or "Draw a rectangle around the button"
@@ -55,46 +67,107 @@ final class FloatingCursorToolHandler: NSObject {
 
     print("[VoiceTools] annotate_screen: \(shapeStr) on \(target)")
 
-    guard let detector = elementDetector else {
-      return "Error: Element detector not available"
+    guard !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      return "Error: A visible target is required"
     }
-
-    guard let element = detector.detectElementByDescription(target) else {
-      return "Could not find '\(target)' on screen"
+    if NSApp.isActive,
+       let element = elementDetector?.detectElementByDescription(target) {
+      try FloatingCursorIntegration.annotate(
+        overlayRect: element.bounds, shape: shapeStr, caption: args["caption"] as? String)
+      return "Marked \(target) with a \(shapeStr)"
     }
+    let resolved = try await computerUse.resolveTarget(target)
+    try Task.checkCancellation()
+    try FloatingCursorIntegration.annotate(
+      target: resolved, shape: shapeStr, caption: args["caption"] as? String)
+    return "Marked \(resolved.label) with a \(shapeStr)"
+  }
 
-    let color = NSColor.systemRed
-    let cursor = cursorManager?.userCursor
+  func screen_context(_ args: [String: Any]) async throws -> String {
+    try await computerUse.screenContext(question: args["question"] as? String)
+  }
 
-    // Draw appropriate shape
-    switch shapeStr.lowercased() {
-    case "circle":
-      let radius = max(element.bounds.width, element.bounds.height) / 2 + 10
-      cursor?.annotate(with: .circle(
-        center: CGPoint(x: element.bounds.midX, y: element.bounds.midY),
-        radius: radius,
-        color: color
-      ))
+  func clear_annotations(_ args: [String: Any]) async throws -> String {
+    cursorManager?.userCursor.clearAnnotations()
+    return "Cleared the screen annotations"
+  }
 
-    case "rectangle":
-      let inset = NSRect(
-        x: element.bounds.minX - 8,
-        y: element.bounds.minY - 8,
-        width: element.bounds.width + 16,
-        height: element.bounds.height + 16
-      )
-      cursor?.annotate(with: .rectangle(inset, color: color))
-
-    case "line":
-      // Draw line from cursor to element
-      let cursorPos = cursor?.position ?? .zero
-      cursor?.annotate(with: .line(from: cursorPos, to: element.bounds.origin, color: color))
-
-    default:
-      return "Unknown shape: \(shapeStr)"
+  func click_at(_ args: [String: Any]) async throws -> String {
+    guard let x = number(args["x"]), let y = number(args["y"]) else {
+      return "Error: x and y coordinates are required"
     }
+    let point = CGPoint(x: x, y: y)
+    guard await FloatingCursorIntegration.pointBeforeAction(
+      atAppKitScreenPoint: point, caption: args["caption"] as? String ?? "Click") else {
+      return "Error: The floating cursor is disabled or the action was cancelled"
+    }
+    try Task.checkCancellation()
+    try computerUse.click(appKitPoint: point)
+    return "Clicked the requested screen location"
+  }
 
-    return "Annotated \(target) with \(shapeStr)"
+  func type_text(_ args: [String: Any]) async throws -> String {
+    guard let text = args["text"] as? String, !text.isEmpty else {
+      return "Error: Text is required"
+    }
+    try computerUse.typeText(text, submit: args["submit"] as? Bool ?? false)
+    return "Typed the requested text"
+  }
+
+  func press_key(_ args: [String: Any]) async throws -> String {
+    guard let key = args["key"] as? String, !key.isEmpty else {
+      return "Error: A key is required"
+    }
+    try computerUse.pressKey(key, modifiers: args["modifiers"] as? [String] ?? [])
+    return "Pressed \(key)"
+  }
+
+  func scroll(_ args: [String: Any]) async throws -> String {
+    let direction = args["direction"] as? String ?? "down"
+    try computerUse.scroll(direction: direction, amount: args["amount"] as? Int ?? 4)
+    return "Scrolled \(direction)"
+  }
+
+  func open_app(_ args: [String: Any]) async throws -> String {
+    guard let app = args["app"] as? String, !app.isEmpty else {
+      return "Error: An application name is required"
+    }
+    return try await computerUse.openApplication(app)
+  }
+
+  func open_url(_ args: [String: Any]) async throws -> String {
+    guard let rawURL = args["url"] as? String, !rawURL.isEmpty else {
+      return "Error: A URL is required"
+    }
+    guard let onOpenURL else { return "Error: Infinitty browser control is unavailable" }
+    return try await onOpenURL(rawURL)
+  }
+
+  func browser_action(_ args: [String: Any]) async throws -> String {
+    guard let onBrowserAction else { return "Error: Infinitty browser control is unavailable" }
+    return try await onBrowserAction(args)
+  }
+
+  func open_folder(_ args: [String: Any]) async throws -> String {
+    guard let path = args["path"] as? String else { return "Error: A folder path is required" }
+    let base = onGetContext?()?.currentDirectory.map(URL.init(fileURLWithPath:))
+    let folder = try VoiceFileOperations.existingDirectory(path: path, baseDirectory: base)
+    let destination = args["where"] as? String ?? "infinitty"
+    if let onOpenFolder { return try onOpenFolder(folder, destination) }
+    NSWorkspace.shared.open(folder)
+    return "Opened \(folder.path)"
+  }
+
+  func create_file(_ args: [String: Any]) async throws -> String {
+    guard let path = args["path"] as? String,
+          let content = args["content"] as? String else {
+      return "Error: A path and complete file content are required"
+    }
+    let base = onGetContext?()?.currentDirectory.map(URL.init(fileURLWithPath:))
+    let url = try VoiceFileOperations.createFile(
+      path: path, content: content, baseDirectory: base,
+      overwrite: args["overwrite"] as? Bool ?? false)
+    return "Created \(url.path)"
   }
 
   /// "What panes are open?" or "List the tabs"
@@ -158,6 +231,49 @@ final class FloatingCursorToolHandler: NSObject {
     return "Scheduled work for \(agentName): \(work)"
   }
 
+  func start_agent(_ args: [String: Any]) async throws -> String {
+    let agent = args["agent"] as? String ?? ""
+    let work = args["work"] as? String ?? ""
+    let folder = args["folder"] as? String
+    guard !agent.isEmpty, !work.isEmpty else {
+      return "Error: Agent and work description are required"
+    }
+    guard let onStartAgent else { return "Error: Agent launching is unavailable" }
+    let id = try onStartAgent(agent, work, folder)
+    return "Started and parked \(agent) agent \(id.uuidString.prefix(8)) for: \(work)"
+  }
+
+  func list_agents(_ args: [String: Any]) async throws -> String {
+    agentStore?.summary() ?? "No agents are parked."
+  }
+
+  func agent_status(_ args: [String: Any]) async throws -> String {
+    guard let query = args["agent"] as? String else { return "Error: Agent is required" }
+    guard let store = agentStore else { return "No agents are parked." }
+    let item = try store.requireItem(matching: query)
+    return store.summary(for: item.id.uuidString)
+  }
+
+  func message_agent(_ args: [String: Any]) async throws -> String {
+    guard let query = args["agent"] as? String,
+          let message = args["message"] as? String,
+          !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      return "Error: Agent and message are required"
+    }
+    guard let store = agentStore else { return "No agents are parked." }
+    let item = try store.requireItem(matching: query)
+    try store.send(message, to: item.id)
+    return "Sent the follow-up to \(item.agentName)"
+  }
+
+  func stop_agent(_ args: [String: Any]) async throws -> String {
+    guard let query = args["agent"] as? String else { return "Error: Agent is required" }
+    guard let store = agentStore else { return "No agents are parked." }
+    let item = try store.requireItem(matching: query)
+    try store.stop(item.id)
+    return "Stopped \(item.agentName) agent \(item.id.uuidString.prefix(8))"
+  }
+
   /// "Run npm test" or "ls -la"
   /// Executes a terminal command
   func execute_command(_ args: [String: Any]) async throws -> String {
@@ -179,24 +295,30 @@ final class FloatingCursorToolHandler: NSObject {
 
     print("[VoiceTools] click_element: \(target)")
 
-    guard let detector = elementDetector else {
-      return "Error: Element detector not available"
-    }
-    guard let element = detector.detectElementByDescription(target),
-      let view = detector.view(matching: target)
-    else {
-      return "Could not find '\(target)' on screen"
+    if NSApp.isActive,
+       let detector = elementDetector,
+       let element = detector.detectElementByDescription(target),
+       let view = detector.view(matching: target) {
+      guard await FloatingCursorIntegration.pointBeforeAction(
+        atOverlayRect: element.bounds, caption: target) else {
+        return "Error: The floating cursor is disabled or the action was cancelled"
+      }
+      try Task.checkCancellation()
+      guard CursorViewScanner.click(view) else {
+        return "Found '\(target)' but it would not accept a click"
+      }
+      return "Clicked \(target) in Infinitty"
     }
 
-    let center = CGPoint(x: element.bounds.midX, y: element.bounds.midY)
-    cursorManager?.userCursor.flyTo(center, duration: 0.35) { [weak self] in
-      self?.cursorManager?.userCursor.pointAt(center, with: target)
+    let resolved = try await computerUse.resolveTarget(target)
+    try Task.checkCancellation()
+    guard await FloatingCursorIntegration.pointBeforeAction(
+      at: resolved, caption: resolved.label) else {
+      return "Error: The floating cursor is disabled or the action was cancelled"
     }
-
-    guard CursorViewScanner.click(view) else {
-      return "Found '\(target)' but it would not accept a click"
-    }
-    return "Clicked \(target)"
+    try Task.checkCancellation()
+    try computerUse.click(resolved)
+    return "Clicked \(resolved.label)"
   }
 
   // MARK: - Dispatch Tool Call
@@ -204,18 +326,51 @@ final class FloatingCursorToolHandler: NSObject {
   /// Main entry point for voice model tool calls
   /// Called by VoiceController when model invokes a tool
   func dispatchTool(name: String, args: [String: Any]) async throws -> Any {
+    try Task.checkCancellation()
     switch name {
+    case "screen_context":
+      return try await screen_context(args)
     case "point_at":
       return try await point_at(args)
     case "annotate_screen":
       return try await annotate_screen(args)
+    case "clear_annotations":
+      return try await clear_annotations(args)
     case "click_element":
       return try await click_element(args)
+    case "click_at":
+      return try await click_at(args)
+    case "type_text":
+      return try await type_text(args)
+    case "press_key":
+      return try await press_key(args)
+    case "scroll":
+      return try await scroll(args)
+    case "open_app":
+      return try await open_app(args)
+    case "open_url":
+      return try await open_url(args)
+    case "browser_action":
+      return try await browser_action(args)
+    case "open_folder":
+      return try await open_folder(args)
+    case "create_file":
+      return try await create_file(args)
     case "list_panes":
       return try await list_panes(args)
     case "get_context":
       return try await get_context(args)
-    case "schedule_work":
+    case "start_agent":
+      return try await start_agent(args)
+    case "list_agents":
+      return try await list_agents(args)
+    case "agent_status":
+      return try await agent_status(args)
+    case "message_agent":
+      return try await message_agent(args)
+    case "stop_agent":
+      return try await stop_agent(args)
+    case "schedule_work": // compatibility with sessions started before this catalog
       return try await schedule_work(args)
     case "execute_command":
       return try await execute_command(args)
@@ -227,6 +382,14 @@ final class FloatingCursorToolHandler: NSObject {
       )
     }
   }
+
+  private func number(_ value: Any?) -> CGFloat? {
+    if let number = value as? NSNumber { return CGFloat(number.doubleValue) }
+    if let value = value as? Double { return CGFloat(value) }
+    if let value = value as? Int { return CGFloat(value) }
+    return nil
+  }
+
 }
 
 // MARK: - Element Detector Interface

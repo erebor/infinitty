@@ -1,0 +1,586 @@
+import AppKit
+import Combine
+import Foundation
+import SwiftUI
+
+enum VoiceAgentDockStatus: String, Codable, Equatable {
+    case starting
+    case running
+    case done
+    case failed
+    case stopped
+
+    var label: String {
+        switch self {
+        case .starting: return "Starting"
+        case .running: return "Working"
+        case .done: return "Completed"
+        case .failed: return "Failed"
+        case .stopped: return "Stopped"
+        }
+    }
+}
+
+struct VoiceAgentDockItem: Identifiable, Equatable {
+    let id: UUID
+    let agentName: String
+    let task: String
+    var status: VoiceAgentDockStatus
+    var detail: String?
+    var recentOutput: String?
+    let createdAt: Date
+}
+
+enum VoiceAgentDockError: LocalizedError {
+    case notFound(String)
+    case ambiguous(String)
+    case actionUnavailable(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .notFound(let query): return "No parked agent matches \(query)."
+        case .ambiguous(let query): return "More than one parked agent matches \(query); use its id or task."
+        case .actionUnavailable(let action): return "The parked agent cannot \(action)."
+        }
+    }
+}
+
+@MainActor
+final class VoiceAgentDockStore: ObservableObject {
+    struct Binding {
+        var open: (() -> Void)? = nil
+        var message: ((String) -> Void)? = nil
+        var stop: (() -> Void)? = nil
+    }
+
+    @Published private(set) var items: [VoiceAgentDockItem] = []
+    var onItemsChanged: (() -> Void)?
+    private var bindings: [UUID: Binding] = [:]
+
+    @discardableResult
+    func park(
+        agentName: String,
+        task: String,
+        binding: Binding = Binding()
+    ) -> UUID {
+        let id = UUID()
+        items.append(VoiceAgentDockItem(
+            id: id, agentName: agentName, task: task,
+            status: .starting, detail: "Preparing the agent", recentOutput: nil,
+            createdAt: Date()))
+        bindings[id] = binding
+        if items.count > 8 {
+            let removable = items.filter { [.done, .failed, .stopped].contains($0.status) }
+            for item in removable.prefix(items.count - 8) { dismiss(item.id) }
+        }
+        changed()
+        return id
+    }
+
+    func bind(_ id: UUID, binding: Binding) {
+        guard items.contains(where: { $0.id == id }) else { return }
+        bindings[id] = binding
+    }
+
+    func update(
+        _ id: UUID,
+        status: VoiceAgentDockStatus? = nil,
+        detail: String? = nil,
+        recentOutput: String? = nil
+    ) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        if let status { items[index].status = status }
+        if let detail { items[index].detail = detail }
+        if let recentOutput { items[index].recentOutput = recentOutput }
+        changed()
+    }
+
+    func item(matching query: String) -> VoiceAgentDockItem? {
+        try? requireItem(matching: query)
+    }
+
+    func requireItem(matching query: String) throws -> VoiceAgentDockItem {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { throw VoiceAgentDockError.notFound(query) }
+        let matches = items.filter { item in
+            item.id.uuidString.lowercased() == needle
+                || item.id.uuidString.lowercased().hasPrefix(needle)
+                || item.agentName.lowercased().contains(needle)
+                || item.task.lowercased().contains(needle)
+        }
+        guard !matches.isEmpty else { throw VoiceAgentDockError.notFound(query) }
+        guard matches.count == 1 else { throw VoiceAgentDockError.ambiguous(query) }
+        return matches[0]
+    }
+
+    func summary(for query: String? = nil) -> String {
+        let selected: [VoiceAgentDockItem]
+        if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            selected = item(matching: query).map { [$0] } ?? []
+        } else {
+            selected = items
+        }
+        guard !selected.isEmpty else { return "No agents are parked." }
+        return selected.map { item in
+            var line = "\(item.agentName) [\(item.id.uuidString.prefix(8))] — \(item.status.label) — \(item.task)"
+            if let detail = item.detail?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !detail.isEmpty { line += " — \(detail)" }
+            if let output = item.recentOutput?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !output.isEmpty { line += "\nRecent output: \(output.prefix(900))" }
+            return line
+        }.joined(separator: "\n")
+    }
+
+    func open(_ id: UUID) throws {
+        guard let action = bindings[id]?.open else {
+            throw VoiceAgentDockError.actionUnavailable("open")
+        }
+        action()
+    }
+
+    func send(_ message: String, to id: UUID) throws {
+        guard let item = items.first(where: { $0.id == id }),
+              item.status == .starting || item.status == .running else {
+            throw VoiceAgentDockError.actionUnavailable("accept messages after it finished")
+        }
+        guard let action = bindings[id]?.message else {
+            throw VoiceAgentDockError.actionUnavailable("accept messages")
+        }
+        action(message)
+        update(id, status: .running, detail: "Follow-up sent")
+    }
+
+    func stop(_ id: UUID) throws {
+        guard let item = items.first(where: { $0.id == id }),
+              item.status == .starting || item.status == .running else {
+            throw VoiceAgentDockError.actionUnavailable("stop after it finished")
+        }
+        guard let action = bindings[id]?.stop else {
+            throw VoiceAgentDockError.actionUnavailable("stop")
+        }
+        action()
+        update(id, status: .stopped, detail: "Stopped by user")
+    }
+
+    func dismiss(_ id: UUID) {
+        items.removeAll { $0.id == id }
+        bindings.removeValue(forKey: id)
+        changed()
+    }
+
+    private func changed() {
+        onItemsChanged?()
+    }
+}
+
+struct VoiceAgentLaunchSpec: Equatable {
+    let provider: InfinittyAIProvider
+    let executableURL: URL
+
+    func command(work: String) -> String {
+        let executable = Self.shellQuote(executableURL.path)
+        let prompt = Self.shellQuote(work)
+        switch provider {
+        case .codex, .claude:
+            return "\(executable) \(prompt)"
+        case .opencode:
+            return "\(executable) run --interactive \(prompt)"
+        default:
+            return "\(executable) \(prompt)"
+        }
+    }
+
+    private static func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+}
+
+enum VoiceAgentLaunchResolver {
+    enum ResolutionError: LocalizedError {
+        case unsupported(String)
+        case unavailable(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .unsupported(let value):
+                return "Unsupported interactive agent \(value). Use Codex, Claude, or OpenCode."
+            case .unavailable(let value):
+                return "\(value) is not installed or is unavailable."
+            }
+        }
+    }
+
+    static func resolve(
+        _ name: String,
+        availability: [ProviderAvailability] = ProviderDiscovery.availability()
+    ) throws -> VoiceAgentLaunchSpec {
+        let normalized = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let provider: InfinittyAIProvider
+        switch normalized {
+        case "codex", "openai": provider = .codex
+        case "claude", "anthropic": provider = .claude
+        case "opencode", "open code": provider = .opencode
+        default: throw ResolutionError.unsupported(name)
+        }
+        guard let match = availability.first(where: { $0.provider == provider }),
+              match.isAvailable, let executableURL = match.executableURL else {
+            throw ResolutionError.unavailable(provider.displayName)
+        }
+        return VoiceAgentLaunchSpec(provider: provider, executableURL: executableURL)
+    }
+}
+
+@MainActor
+final class VoiceAgentSessionMonitor {
+    private weak var session: TerminalSession?
+    private let itemID: UUID
+    private weak var store: VoiceAgentDockStore?
+    private var foregroundObserver: NSObjectProtocol?
+    private var timer: Timer?
+    private var sawAgentProcess = false
+    var onTerminalState: (() -> Void)?
+
+    init(session: TerminalSession, itemID: UUID, store: VoiceAgentDockStore) {
+        self.session = session
+        self.itemID = itemID
+        self.store = store
+    }
+
+    func startMonitoring() {
+        guard foregroundObserver == nil, timer == nil, let processTracker = session?.processTracker
+        else { return }
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: ForegroundProcessTracker.didChangeNotification,
+            object: processTracker, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
+        let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+        refresh()
+    }
+
+    func markExited() {
+        if store?.item(matching: itemID.uuidString)?.status == .stopped {
+            stopMonitoring()
+            onTerminalState?()
+            return
+        } else if sawAgentProcess {
+            store?.update(itemID, status: .done, detail: "Agent process finished")
+        } else {
+            store?.update(itemID, status: .failed, detail: "Agent terminal closed before starting")
+        }
+        stopMonitoring()
+        onTerminalState?()
+    }
+
+    private func refresh() {
+        guard let session else { stopMonitoring(); return }
+        if store?.item(matching: itemID.uuidString)?.status == .stopped {
+            stopMonitoring()
+            onTerminalState?()
+            return
+        }
+        let info = session.processTracker?.current
+        let isAgentProcess = info.map { $0.pid != session.pty.pid } ?? false
+        if isAgentProcess {
+            sawAgentProcess = true
+            store?.update(
+                itemID, status: .running,
+                detail: info.map { "\($0.displayName) is working" },
+                recentOutput: recentOutput(from: session))
+        } else if sawAgentProcess {
+            store?.update(
+                itemID, status: .done, detail: "Agent returned to the shell",
+                recentOutput: recentOutput(from: session))
+            stopMonitoring()
+            onTerminalState?()
+        } else {
+            store?.update(
+                itemID, status: .starting, detail: "Waiting for the agent process",
+                recentOutput: recentOutput(from: session))
+        }
+    }
+
+    private func recentOutput(from session: TerminalSession) -> String? {
+        let lines = session.terminal.historyText(lines: 18)
+            .split(separator: "\n").map(String.init)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return nil }
+        return Array(lines.suffix(8)).joined(separator: "\n")
+    }
+
+    private func stopMonitoring() {
+        if let foregroundObserver { NotificationCenter.default.removeObserver(foregroundObserver) }
+        foregroundObserver = nil
+        timer?.invalidate()
+        timer = nil
+    }
+
+    deinit {
+        if let foregroundObserver { NotificationCenter.default.removeObserver(foregroundObserver) }
+        timer?.invalidate()
+    }
+}
+
+private struct VoiceAgentDockRootView: View {
+    @ObservedObject var store: VoiceAgentDockStore
+    let onExpansionChanged: (UUID?) -> Void
+    @State private var expandedID: UUID?
+    @State private var pinnedID: UUID?
+    @State private var drafts: [UUID: String] = [:]
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 10) {
+            ForEach(store.items.reversed()) { item in
+                HStack(alignment: .top, spacing: 12) {
+                    if expandedID == item.id {
+                        card(item)
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
+                    dockButton(item)
+                }
+                .onHover { hovering in
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        if hovering { expandedID = item.id }
+                        else if expandedID == item.id, pinnedID != item.id { expandedID = nil }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .padding(18)
+        .onChange(of: expandedID) { _, value in onExpansionChanged(value) }
+    }
+
+    private func dockButton(_ item: VoiceAgentDockItem) -> some View {
+        Button {
+            withAnimation(.easeOut(duration: 0.16)) {
+                if pinnedID == item.id {
+                    pinnedID = nil
+                    expandedID = nil
+                } else {
+                    pinnedID = item.id
+                    expandedID = item.id
+                }
+            }
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Circle()
+                    .fill(.black.opacity(0.88))
+                    .overlay(Circle().stroke(statusColor(item.status).opacity(0.8), lineWidth: 1.5))
+                    .shadow(color: statusColor(item.status).opacity(0.45), radius: 10)
+                Image(systemName: "cursorarrow.rays")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.49, green: 0.23, blue: 0.93))
+                Circle()
+                    .fill(statusColor(item.status))
+                    .frame(width: 10, height: 10)
+                    .overlay(Circle().stroke(.black.opacity(0.8), lineWidth: 1))
+            }
+            .frame(width: 46, height: 46)
+        }
+        .buttonStyle(.plain)
+        .help("\(item.agentName): \(item.task)")
+    }
+
+    private func card(_ item: VoiceAgentDockItem) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(item.agentName).font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Text(item.status.label)
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(statusColor(item.status))
+                if item.status != .starting && item.status != .running {
+                    Button { store.dismiss(item.id) } label: {
+                        Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            Text(item.task)
+                .font(.system(size: 12, weight: .medium))
+                .lineLimit(3)
+            if let detail = item.detail {
+                Text(detail).font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            if let output = item.recentOutput, !output.isEmpty {
+                ScrollView {
+                    Text(output)
+                        .font(.system(size: 10, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+                .frame(maxHeight: 88)
+                .padding(8)
+                .background(.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 7))
+            }
+            if item.status == .starting || item.status == .running {
+                HStack(spacing: 8) {
+                    TextField("Message agent", text: draftBinding(for: item.id))
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { send(item) }
+                    Button("Send") { send(item) }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color(red: 0.49, green: 0.23, blue: 0.93))
+                }
+            }
+            HStack {
+                Button("Open") { try? store.open(item.id) }
+                Spacer()
+                if item.status == .starting || item.status == .running {
+                    Button("Stop") { try? store.stop(item.id) }
+                        .foregroundStyle(.red)
+                }
+            }
+            .buttonStyle(.borderless)
+            .font(.system(size: 11, weight: .semibold))
+        }
+        .padding(14)
+        .frame(width: 310, alignment: .leading)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(.white.opacity(0.14)))
+        .shadow(color: .black.opacity(0.42), radius: 18, y: 8)
+    }
+
+    private func send(_ item: VoiceAgentDockItem) {
+        let message = (drafts[item.id] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !message.isEmpty else { return }
+        try? store.send(message, to: item.id)
+        drafts[item.id] = ""
+    }
+
+    private func draftBinding(for id: UUID) -> Binding<String> {
+        Binding(
+            get: { drafts[id] ?? "" },
+            set: { drafts[id] = $0 })
+    }
+
+    private func statusColor(_ status: VoiceAgentDockStatus) -> Color {
+        switch status {
+        case .starting: return .orange
+        case .running: return .blue
+        case .done: return .green
+        case .failed: return .red
+        case .stopped: return .gray
+        }
+    }
+}
+
+private final class VoiceAgentDockPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+final class VoiceAgentDockWindowManager {
+    static let shared = VoiceAgentDockWindowManager()
+    private var panel: VoiceAgentDockPanel?
+    private weak var store: VoiceAgentDockStore?
+    private let size = NSSize(width: 410, height: 700)
+    private var localMouseMonitor: Any?
+    private var globalMouseMonitor: Any?
+    private var expandedID: UUID?
+
+    func install(store: VoiceAgentDockStore) {
+        self.store = store
+        store.onItemsChanged = { [weak self] in self?.refresh() }
+        installMouseMonitoring()
+        refresh()
+    }
+
+    func refresh() {
+        guard let store else { return }
+        guard !store.items.isEmpty else {
+            panel?.ignoresMouseEvents = true
+            panel?.orderOut(nil)
+            return
+        }
+        let panel = panel ?? makePanel(store: store)
+        self.panel = panel
+        position(panel)
+        panel.orderFrontRegardless()
+    }
+
+    func iconCenter(for itemID: UUID) -> CGPoint? {
+        guard let store, let panel,
+              let reversedIndex = Array(store.items.reversed()).firstIndex(where: { $0.id == itemID })
+        else { return nil }
+        return CGPoint(
+            x: panel.frame.maxX - 18 - 23,
+            y: panel.frame.maxY - 18 - 23 - CGFloat(reversedIndex) * 56)
+    }
+
+    private func makePanel(store: VoiceAgentDockStore) -> VoiceAgentDockPanel {
+        let panel = VoiceAgentDockPanel(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered, defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        panel.ignoresMouseEvents = true
+        let hosting = NSHostingView(rootView: VoiceAgentDockRootView(
+            store: store,
+            onExpansionChanged: { [weak self] expandedID in
+                self?.expandedID = expandedID
+                self?.updateInteractivity(at: NSEvent.mouseLocation)
+            }))
+        if #available(macOS 13.0, *) { hosting.sizingOptions = [] }
+        hosting.frame = NSRect(origin: .zero, size: size)
+        panel.contentView = hosting
+        return panel
+    }
+
+    private func position(_ panel: NSPanel) {
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main
+        guard let frame = screen?.visibleFrame else { return }
+        panel.setFrameOrigin(CGPoint(
+            x: frame.maxX - size.width - 12,
+            y: frame.maxY - size.height - 12))
+    }
+
+    private func installMouseMonitoring() {
+        guard localMouseMonitor == nil, globalMouseMonitor == nil else { return }
+        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) {
+            [weak self] event in
+            self?.updateInteractivity(at: NSEvent.mouseLocation)
+            return event
+        }
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) {
+            [weak self] _ in
+            self?.updateInteractivity(at: NSEvent.mouseLocation)
+        }
+    }
+
+    private func updateInteractivity(at point: CGPoint) {
+        guard let panel, panel.isVisible else { return }
+        let overIcon = store?.items.contains(where: { item in
+            guard let center = iconCenter(for: item.id) else { return false }
+            return hypot(point.x - center.x, point.y - center.y) <= 30
+        }) ?? false
+        let overExpandedCard: Bool
+        if let expandedID, let center = iconCenter(for: expandedID) {
+            let cardRect = CGRect(
+                x: panel.frame.maxX - 18 - 46 - 12 - 310,
+                y: center.y - 270,
+                width: 368,
+                height: 300)
+            overExpandedCard = cardRect.contains(point)
+        } else {
+            overExpandedCard = false
+        }
+        panel.ignoresMouseEvents = !(overIcon || overExpandedCard)
+    }
+}

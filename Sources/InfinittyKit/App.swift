@@ -187,6 +187,56 @@ private final class BrowserControlOperation {
     }
 }
 
+/// Bridges WebKit's callback automation into a cancellable voice task. It
+/// resumes exactly once even when cancellation wins before the callback is
+/// installed, and the same token prevents a late permission approval from
+/// executing an abandoned page action.
+private final class VoiceBrowserOperation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ended = false
+    private var continuation: CheckedContinuation<String, Never>?
+
+    func install(_ continuation: CheckedContinuation<String, Never>) {
+        lock.lock()
+        guard !ended else {
+            lock.unlock()
+            continuation.resume(returning: Self.cancelledResponse)
+            return
+        }
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    func complete(_ value: String) {
+        lock.lock()
+        guard !ended else { lock.unlock(); return }
+        ended = true
+        let continuation = continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.resume(returning: value)
+    }
+
+    func cancel() {
+        lock.lock()
+        guard !ended else { lock.unlock(); return }
+        ended = true
+        let continuation = continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.resume(returning: Self.cancelledResponse)
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return ended
+    }
+
+    private static let cancelledResponse = BrowserControlCodec.response(
+        error: "cancelled", message: "Browser operation was cancelled.")
+}
+
 /// Manages windows, native tabs, and split panes. Every pane is a
 /// self-contained TerminalSession; the delegate only does plumbing.
 public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
@@ -2315,6 +2365,42 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         if let launchCommand { queueLaunchCommand(launchCommand, for: session) }
         session.launch()
         updateRendererVisibility(in: host)
+        DispatchQueue.main.async {
+            self.refreshPets()
+            self.updateTitle(for: window)
+            self.refreshShortcutHints()
+            self.refreshTabStrips(in: window)
+        }
+        return session
+    }
+
+    /// Agent-created work should exist immediately without replacing the app
+    /// or text field the user is currently operating. The parked agent card is
+    /// the explicit affordance for selecting this tab later.
+    @discardableResult
+    private func openBackgroundTab(
+        cwd: String?, launchCommand: String? = nil,
+        beforeLaunch: (TerminalSession) -> Void = { _ in },
+        afterLaunch: (TerminalSession) -> Void = { _ in }
+    ) -> TerminalSession {
+        let host = NSApp.keyWindow.flatMap {
+            $0.tabbingIdentifier == "infinitty" ? $0 : nil
+        } ?? NSApp.windows.first(where: { $0.tabbingIdentifier == "infinitty" })
+        let (window, session) = makeTerminalWindow(cwd: cwd)
+        if canUseNativeWindowTabs, let host {
+            host.addTabbedWindow(window, ordered: .above)
+            recordPaneLedgerNote(
+                in: window, reason: "tab-joined", origin: "voice-agent-background-tab")
+            updateRendererVisibility(in: host)
+        } else {
+            recordPaneLedgerNote(
+                in: window, reason: "tab-presented", origin: "voice-agent-background-window")
+            window.orderFront(nil)
+        }
+        if let launchCommand { queueLaunchCommand(launchCommand, for: session) }
+        beforeLaunch(session)
+        session.launch()
+        afterLaunch(session)
         DispatchQueue.main.async {
             self.refreshPets()
             self.updateTitle(for: window)
@@ -8109,7 +8195,9 @@ final class VoiceHub: ObservableObject {
 
     let controller = VoiceController()
     let toolHandler = FloatingCursorToolHandler()
+    let agentStore = VoiceAgentDockStore()
     private var elementDetector: ElementDetector?
+    private var agentMonitors: [UUID: VoiceAgentSessionMonitor] = [:]
     private var wired = false
 
     private init() {}
@@ -8119,7 +8207,9 @@ final class VoiceHub: ObservableObject {
     func startFromShortcut() {
         guard let delegate = NSApp.delegate as? AppDelegate else { return }
         wire(to: delegate)
-        if let window = NSApp.keyWindow ?? NSApp.windows.first {
+        refreshComputerUseConfiguration()
+        if VoiceSettingsStore.shared.cursorEnabled,
+           let window = NSApp.keyWindow ?? NSApp.windows.first {
             FloatingCursorIntegration.installIn(window)
         }
         Task { @MainActor in
@@ -8145,9 +8235,15 @@ final class VoiceHub: ObservableObject {
         guard !wired else { return }
         wired = true
 
-        let detector = ElementDetector(window: NSApp.keyWindow)
+        let detector = ElementDetector()
         elementDetector = detector
         toolHandler.elementDetector = detector
+        toolHandler.agentStore = agentStore
+        toolHandler.computerUse.visionAPIKey = VoiceSettingsStore.shared.openAIKey
+            .nilIfBlank ?? ProcessInfo.processInfo.environment["OPENAI_API_KEY"]
+        toolHandler.computerUse.visionModel = UserDefaults.standard.string(
+            forKey: "VoiceVisionModel") ?? "gpt-5.4"
+        VoiceAgentDockWindowManager.shared.install(store: agentStore)
         toolHandler.onExecuteCommand = { [weak delegate] command in
             delegate?.voiceExecuteCommand(command)
         }
@@ -8156,6 +8252,24 @@ final class VoiceHub: ObservableObject {
         }
         toolHandler.onGetContext = { [weak delegate] in
             delegate?.voiceContextSnapshot()
+        }
+        toolHandler.onStartAgent = { [weak delegate] agent, work, folder in
+            guard let delegate else {
+                throw VoiceAgentDockError.actionUnavailable("start")
+            }
+            return try delegate.voiceStartAgent(agent: agent, work: work, folder: folder)
+        }
+        toolHandler.onOpenURL = { [weak delegate] url in
+            guard let delegate else { return "Infinitty is unavailable" }
+            return try await delegate.voiceOpenURL(url)
+        }
+        toolHandler.onBrowserAction = { [weak delegate] request in
+            guard let delegate else { return "Infinitty browser is unavailable" }
+            return try await delegate.voiceBrowserAction(request)
+        }
+        toolHandler.onOpenFolder = { [weak delegate] url, destination in
+            guard let delegate else { return "Infinitty is unavailable" }
+            return try delegate.voiceOpenFolder(url, destination: destination)
         }
 
         controller.toolHandler = toolHandler
@@ -8168,6 +8282,35 @@ final class VoiceHub: ObservableObject {
             print("[Voice] \(turn.role): \(turn.text)")
         }
     }
+
+    func refreshComputerUseConfiguration() {
+        toolHandler.computerUse.visionAPIKey = VoiceSettingsStore.shared.openAIKey
+            .nilIfBlank ?? ProcessInfo.processInfo.environment["OPENAI_API_KEY"]
+        toolHandler.computerUse.visionModel = UserDefaults.standard.string(
+            forKey: "VoiceVisionModel") ?? "gpt-5.4"
+    }
+
+    func monitor(session: TerminalSession, itemID: UUID) {
+        let monitor = VoiceAgentSessionMonitor(
+            session: session, itemID: itemID, store: agentStore)
+        monitor.onTerminalState = { [weak self] in
+            self?.agentMonitors.removeValue(forKey: itemID)
+        }
+        agentMonitors[itemID] = monitor
+        monitor.startMonitoring()
+    }
+
+    func terminalExited(for itemID: UUID) {
+        agentMonitors[itemID]?.markExited()
+        agentMonitors.removeValue(forKey: itemID)
+    }
+}
+
+private extension String {
+    var nilIfBlank: String? {
+        let value = trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
 }
 
 extension AppDelegate {
@@ -8176,9 +8319,10 @@ extension AppDelegate {
     @objc func toggleVoice(_ sender: Any?) {
         let hub = VoiceHub.shared
         hub.wire(to: self)
+        hub.refreshComputerUseConfiguration()
 
         // The cursor overlay is what the voice tools point and draw with.
-        if let window = NSApp.keyWindow {
+        if VoiceSettingsStore.shared.cursorEnabled, let window = NSApp.keyWindow {
             FloatingCursorIntegration.installIn(window)
         }
 
@@ -8204,9 +8348,140 @@ extension AppDelegate {
     }
 
     /// Tool: schedule_work — opens a tab running the named agent CLI on the work.
+    @MainActor
     func voiceScheduleWork(agent: String, work: String) {
-        let quoted = "'" + work.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        _ = openTab(cwd: nil, launchCommand: "\(agent) \(quoted)")
+        do {
+            _ = try voiceStartAgent(agent: agent, work: work, folder: nil)
+        } catch {
+            VoiceHub.shared.lastError = error.localizedDescription
+        }
+    }
+
+    /// Start a validated, installed agent CLI and retain a live parked status
+    /// object that can be opened, messaged, stopped, and queried by voice.
+    @MainActor
+    func voiceStartAgent(agent: String, work: String, folder: String?) throws -> UUID {
+        let launch = try VoiceAgentLaunchResolver.resolve(agent)
+        let currentDirectory = focusedSession()?.currentDirectory()
+        let cwd: String?
+        if let folder, !folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let base = currentDirectory.map(URL.init(fileURLWithPath:))
+            cwd = try VoiceFileOperations.existingDirectory(
+                path: folder, baseDirectory: base).path
+        } else {
+            cwd = currentDirectory
+        }
+
+        let store = VoiceHub.shared.agentStore
+        let hub = VoiceHub.shared
+        var parkedID: UUID?
+        let session = openBackgroundTab(
+            cwd: cwd, launchCommand: launch.command(work: work),
+            beforeLaunch: { session in
+                let itemID = store.park(agentName: launch.provider.displayName, task: work)
+                parkedID = itemID
+                store.bind(itemID, binding: .init(
+                    open: { [weak session] in
+                        guard let session, let window = session.view.window else { return }
+                        NSApp.activate(ignoringOtherApps: true)
+                        window.makeKeyAndOrderFront(nil)
+                        window.makeFirstResponder(session.view)
+                    },
+                    message: { [weak session] message in
+                        session?.view.showAgentGlow()
+                        session?.pty.write(Array(message.utf8) + [0x0D])
+                        session?.processTracker?.poke()
+                    },
+                    stop: { [weak session] in session?.terminate() }
+                ))
+
+                let previousExit = session.onExited
+                session.onExited = { [weak hub] exited in
+                    hub?.terminalExited(for: itemID)
+                    previousExit?(exited)
+                }
+            },
+            afterLaunch: { session in
+                guard let itemID = parkedID else { return }
+                hub.monitor(session: session, itemID: itemID)
+            })
+        guard let itemID = parkedID else {
+            throw VoiceAgentDockError.actionUnavailable("park")
+        }
+        session.processTracker?.poke()
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+            guard let center = VoiceAgentDockWindowManager.shared.iconCenter(for: itemID) else { return }
+            FloatingCursorIntegration.point(
+                atAppKitScreenPoint: center,
+                caption: "\(launch.provider.displayName) is working")
+        }
+        return itemID
+    }
+
+    @MainActor
+    func voiceOpenURL(_ rawURL: String) async throws -> String {
+        guard let url = Self.voiceNormalizedURL(rawURL) else {
+            return "The URL is invalid."
+        }
+
+        let window: NSWindow
+        if let existing = standardKeyWindow()
+            ?? NSApp.windows.first(where: { $0.tabbingIdentifier == "infinitty" }) {
+            window = existing
+        } else {
+            let created = makeTerminalWindow()
+            window = created.0
+            window.makeKeyAndOrderFront(nil)
+            created.1.launch()
+        }
+        guard let record = openUtilityPanel(.browser, in: window),
+              let browser = record.browser else {
+            return "Infinitty could not open a browser pane."
+        }
+        restorePaneZoom(revealing: record.pane)
+        let response = await voiceBrowserAutomation(
+            browser, request: ["op": "navigate", "url": url.absoluteString])
+        return response
+    }
+
+    @MainActor
+    func voiceBrowserAction(_ arguments: [String: Any]) async throws -> String {
+        let keyWindowBrowser = NSApp.keyWindow.flatMap { window in
+            utilityRecords(in: window).last(where: {
+                $0.browser != nil && !$0.pane.isHiddenOrHasHiddenAncestor
+            })?.browser
+        }
+        let visibleBrowser = utilityPanels.values
+            .flatMap { $0 }
+            .last(where: {
+                $0.browser != nil
+                    && ($0.pane.window?.isVisible ?? false)
+                    && !$0.pane.isHiddenOrHasHiddenAncestor
+            })?.browser
+        guard let browser = keyWindowBrowser ?? visibleBrowser else {
+            return "No Infinitty browser is open. Open a URL first."
+        }
+        var request: [String: Any] = arguments
+        request["op"] = arguments["operation"] as? String ?? "snapshot"
+        if let snapshotID = arguments["snapshot_id"] { request["snapshotId"] = snapshotID }
+        if let deltaX = arguments["delta_x"] { request["deltaX"] = deltaX }
+        if let deltaY = arguments["delta_y"] { request["deltaY"] = deltaY }
+        request.removeValue(forKey: "operation")
+        request.removeValue(forKey: "snapshot_id")
+        request.removeValue(forKey: "delta_x")
+        request.removeValue(forKey: "delta_y")
+        return await voiceBrowserAutomation(browser, request: request)
+    }
+
+    @MainActor
+    func voiceOpenFolder(_ url: URL, destination: String) throws -> String {
+        if destination.lowercased() == "finder" {
+            NSWorkspace.shared.open(url)
+            return "Opened \(url.path) in Finder"
+        }
+        _ = openTab(cwd: url.path)
+        return "Opened an Infinitty tab at \(url.path)"
     }
 
     /// What the model is told about the app when it asks.
@@ -8218,6 +8493,35 @@ extension AppDelegate {
             visiblePanes: activeSessions(in: window).map { $0.title },
             selectedText: active?.terminal.selectedText(),
             recentTerminalOutput: active?.terminal.historyText(lines: 40),
+            currentDirectory: active?.currentDirectory(),
             timestamp: Date())
+    }
+
+    private static func voiceNormalizedURL(_ value: String) -> URL? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = URL(string: trimmed)?.scheme == nil ? "https://\(trimmed)" : trimmed
+        guard let url = URL(string: candidate),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              url.host != nil else { return nil }
+        return url
+    }
+
+    @MainActor
+    private func voiceBrowserAutomation(
+        _ browser: BrowserPaneController, request: [String: Any]
+    ) async -> String {
+        let operation = VoiceBrowserOperation()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                operation.install(continuation)
+                guard !operation.isCancelled else { return }
+                browser.performAutomation(
+                    request,
+                    isCancelled: { operation.isCancelled },
+                    completion: { operation.complete($0) })
+            }
+        } onCancel: {
+            operation.cancel()
+        }
     }
 }

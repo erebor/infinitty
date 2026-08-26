@@ -139,7 +139,11 @@ final class VoiceSettingsStore: ObservableObject {
     }
   }
 
-  private let defaults = UserDefaults.standard
+  private let defaults: UserDefaults
+
+  init(defaults: UserDefaults = .standard) {
+    self.defaults = defaults
+  }
 
   var provider: VoiceProvider {
     get { VoiceProvider(rawValue: defaults.string(forKey: Key.provider) ?? "") ?? .openai }
@@ -190,9 +194,12 @@ final class VoiceSettingsStore: ObservableObject {
     AudioInputDeviceCatalog.device(matchingUID: inputDeviceUID)
   }
 
-  /// The floating cursor companion. Off by default — it's a screen-wide overlay.
+  /// The floating cursor companion. On by default, with an explicit opt-out.
   var cursorEnabled: Bool {
-    get { defaults.bool(forKey: Key.cursorEnabled) }
+    get {
+      guard defaults.object(forKey: Key.cursorEnabled) != nil else { return true }
+      return defaults.bool(forKey: Key.cursorEnabled)
+    }
     set {
       defaults.set(newValue, forKey: Key.cursorEnabled)
       publishLater()

@@ -49,6 +49,11 @@ final class CursorMouseTracker: NSObject {
   private func updatePosition() {
     guard let cursor = cursor else { return }
 
+    // Scripted voice flights own the avatar until they point and return.
+    // Updating from the real mouse here used to cancel every flight on the
+    // next 60 Hz tick. Keep a screen annotation anchored while it is visible.
+    guard cursor.animationState == .idle, cursor.activeAnnotations.isEmpty else { return }
+
     let screenPoint = NSEvent.mouseLocation
     let screen =
       NSScreen.screens.first { $0.frame.contains(screenPoint) } ?? NSScreen.main
@@ -62,6 +67,7 @@ final class CursorMouseTracker: NSObject {
     let localPoint = CGPoint(
       x: screenPoint.x - frame.minX,
       y: frame.maxY - screenPoint.y)
+    cursor.updateFollowingMotion(at: ProcessInfo.processInfo.systemUptime)
 
     // Only update if position changed to avoid excessive redraws
     let delta = hypot(localPoint.x - lastPosition.x, localPoint.y - lastPosition.y)

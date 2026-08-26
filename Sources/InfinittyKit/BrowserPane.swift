@@ -1851,7 +1851,10 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
         isCancelled: @escaping () -> Bool,
         completion: @escaping AutomationCompletion
     ) {
-        guard !isCancelled() else { return }
+        guard !isCancelled() else {
+            completion(response(error: "cancelled", message: "Browser operation was cancelled."))
+            return
+        }
         let op = request["op"] as? String ?? ""
         switch op {
         case "state", "list":
@@ -1864,7 +1867,11 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
                 completion(response(error: "navigation_failed", message: "WebKit could not start navigation.")); return
             }
             navigationCompletions[ObjectIdentifier(navigation)] = { value in
-                guard !isCancelled() else { return }
+                guard !isCancelled() else {
+                    completion(BrowserControlCodec.response(
+                        error: "cancelled", message: "Browser operation was cancelled."))
+                    return
+                }
                 completion(value)
             }
         case "snapshot":
@@ -2009,7 +2016,11 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
             alert.addButton(withTitle: "Deny")
             alert.beginSheetModal(for: window) { [weak self] answer in
                 guard let self else { return }
-                guard !isCancelled() else { return }
+                guard !isCancelled() else {
+                    completion(self.response(
+                        error: "cancelled", message: "Browser operation was cancelled."))
+                    return
+                }
                 let access: BrowserSiteSettingsStore.AgentAccess = answer == .alertFirstButtonReturn ? .allow : .deny
                 BrowserSiteSettingsStore.setAgentAccess(access, for: authorizedOrigin)
                 guard self.origin == authorizedOrigin, self.documentID == authorizedDocumentID else {

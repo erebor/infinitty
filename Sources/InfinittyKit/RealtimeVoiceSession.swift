@@ -2,6 +2,32 @@ import AVFoundation
 import AudioToolbox
 import Foundation
 
+private final class VoiceToolTaskBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var task: Task<Void, Never>?
+  private var cancelled = false
+
+  func install(_ task: Task<Void, Never>) {
+    lock.lock()
+    if cancelled {
+      lock.unlock()
+      task.cancel()
+      return
+    }
+    self.task = task
+    lock.unlock()
+  }
+
+  func cancel() {
+    lock.lock()
+    cancelled = true
+    let task = task
+    self.task = nil
+    lock.unlock()
+    task?.cancel()
+  }
+}
+
 /// A live speech-to-speech session over the OpenAI Realtime wire protocol.
 ///
 /// Both providers we support speak the same protocol, so this one client drives
@@ -59,6 +85,9 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
   private var isFinishingInput = false
   private var shouldStopAfterResponse = false
   private var handledCallIds = Set<String>()
+  private let toolTasksLock = NSLock()
+  private var toolTasks: [String: VoiceToolTaskBox] = [:]
+  private var acceptsToolTasks = true
 
   // Audio
   private let engine = AVAudioEngine()
@@ -102,6 +131,7 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
   }
 
   func stop() {
+    cancelToolTasks()
     queue.async { [self] in
       stopLocked(stopAudioEngine: true)
     }
@@ -110,6 +140,7 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
   private func stopLocked(stopAudioEngine: Bool) {
     guard !isStopped else { return }
     isStopped = true
+    cancelToolTasks()
     socket?.cancel(with: .goingAway, reason: nil)
     socket = nil
     urlSession?.invalidateAndCancel()
@@ -475,9 +506,12 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
       VoiceToolEvent(
         phase: .start, callId: callId, name: name, args: args, result: nil, errorMessage: nil))
 
-    Task { [weak self] in
+    guard let taskBox = registerToolTask(callId: callId) else { return }
+    let task = Task { [weak self] in
       guard let self else { return }
+      defer { self.removeToolTask(callId: callId) }
       let output = await self.toolDispatch?(name, args) ?? "Tool \(name) is not available"
+      guard !Task.isCancelled else { return }
 
       self.onToolEvent?(
         VoiceToolEvent(
@@ -496,6 +530,33 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
       ])
       self.sendJSON(["type": "response.create"])
     }
+    taskBox.install(task)
+  }
+
+  private func registerToolTask(callId: String) -> VoiceToolTaskBox? {
+    toolTasksLock.lock()
+    defer { toolTasksLock.unlock() }
+    if !acceptsToolTasks {
+      return nil
+    }
+    let box = VoiceToolTaskBox()
+    toolTasks[callId] = box
+    return box
+  }
+
+  private func removeToolTask(callId: String) {
+    toolTasksLock.lock()
+    toolTasks.removeValue(forKey: callId)
+    toolTasksLock.unlock()
+  }
+
+  private func cancelToolTasks() {
+    toolTasksLock.lock()
+    acceptsToolTasks = false
+    let tasks = Array(toolTasks.values)
+    toolTasks.removeAll()
+    toolTasksLock.unlock()
+    tasks.forEach { $0.cancel() }
   }
 
   // MARK: - Audio capture

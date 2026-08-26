@@ -15,6 +15,7 @@ final class FloatingCursorIntegration: NSObject {
     private nonisolated(unsafe) var tracker: CursorMouseTracker?
 
     private let cursor = FloatingCursorManager.shared.userCursor
+    private var tourGeneration = 0
 
     /// Idempotent: safe to call on every window creation and every voice start.
     static func installIn(_ window: NSWindow) {
@@ -29,10 +30,173 @@ final class FloatingCursorIntegration: NSObject {
 
     /// Tear the overlay down (cursor disabled in settings).
     static func uninstall() {
+        cancelActiveTour()
         shared?.overlay?.orderOut(nil)
         shared?.overlay?.close()
         shared?.tracker?.stopTracking()
         shared = nil
+    }
+
+    static func cancelActiveTour() {
+        guard let integration = shared else { return }
+        integration.tourGeneration += 1
+        let mouse = NSEvent.mouseLocation
+        integration.prepareOverlay(for: mouse)
+        integration.cursor.resumeFollowing(
+            at: CursorGeometry.overlayPoint(fromScreen: mouse))
+    }
+
+    /// Fly to a target expressed in Quartz global coordinates, pause with a
+    /// caption, then swoop back to the user's real pointer.
+    @discardableResult
+    static func point(
+        at target: VoiceScreenTarget, caption: String,
+        onArrival: ((Bool) -> Void)? = nil
+    ) -> Bool {
+        guard let appKitPoint = VoiceScreenCoordinateMapper.appKitPoint(
+            fromQuartz: target.quartzPoint) else { return false }
+        return point(
+            atAppKitScreenPoint: appKitPoint, caption: caption, onArrival: onArrival)
+    }
+
+    @discardableResult
+    static func point(
+        atAppKitScreenPoint point: CGPoint, caption: String,
+        onArrival: ((Bool) -> Void)? = nil
+    ) -> Bool {
+        guard let integration = shared else { return false }
+        integration.prepareOverlay(for: point)
+        let overlayPoint = CursorGeometry.overlayPoint(fromScreen: point)
+        let cursor = integration.cursor
+        let tour = integration.beginTour()
+        cursor.show()
+        cursor.flyTo(overlayPoint, duration: 0.62) { arrived in
+            guard arrived else { onArrival?(false); return }
+            cursor.pointAt(overlayPoint, with: caption)
+            onArrival?(true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+                integration.returnToUserPointer(ifCurrent: tour)
+            }
+        }
+        return true
+    }
+
+    /// Point at a rect that is already local to the active overlay (the
+    /// in-process NSView detector returns this coordinate space).
+    @discardableResult
+    static func point(
+        atOverlayRect rect: CGRect, caption: String,
+        onArrival: ((Bool) -> Void)? = nil
+    ) -> Bool {
+        guard let integration = shared else { return false }
+        if let screen = NSApp.keyWindow?.screen { integration.overlay?.follow(screen) }
+        let target = CGPoint(x: rect.midX, y: rect.midY)
+        let cursor = integration.cursor
+        let tour = integration.beginTour()
+        cursor.show()
+        cursor.flyTo(target, duration: 0.55) { arrived in
+            guard arrived else { onArrival?(false); return }
+            cursor.pointAt(target, with: caption)
+            onArrival?(true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+                integration.returnToUserPointer(ifCurrent: tour)
+            }
+        }
+        return true
+    }
+
+    static func pointBeforeAction(at target: VoiceScreenTarget, caption: String) async -> Bool {
+        await withCheckedContinuation { continuation in
+            guard point(
+                at: target, caption: caption,
+                onArrival: { continuation.resume(returning: $0) }) else {
+                continuation.resume(returning: false)
+                return
+            }
+        }
+    }
+
+    static func pointBeforeAction(
+        atAppKitScreenPoint point: CGPoint, caption: String
+    ) async -> Bool {
+        await withCheckedContinuation { continuation in
+            guard Self.point(
+                atAppKitScreenPoint: point, caption: caption,
+                onArrival: { continuation.resume(returning: $0) }) else {
+                continuation.resume(returning: false)
+                return
+            }
+        }
+    }
+
+    static func pointBeforeAction(atOverlayRect rect: CGRect, caption: String) async -> Bool {
+        await withCheckedContinuation { continuation in
+            guard point(
+                atOverlayRect: rect, caption: caption,
+                onArrival: { continuation.resume(returning: $0) }) else {
+                continuation.resume(returning: false)
+                return
+            }
+        }
+    }
+
+    static func annotate(
+        target: VoiceScreenTarget, shape: String, caption: String?
+    ) throws {
+        guard let appKitRect = VoiceScreenCoordinateMapper.appKitRect(
+            fromQuartz: target.quartzRect), let integration = shared else {
+            throw NSError(
+                domain: "FloatingCursorIntegration", code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "The floating cursor is disabled"])
+        }
+        integration.prepareOverlay(for: CGPoint(x: appKitRect.midX, y: appKitRect.midY))
+        try annotate(
+            overlayRect: CursorGeometry.overlayRect(fromScreen: appKitRect),
+            shape: shape, caption: caption ?? target.label)
+    }
+
+    static func annotate(
+        overlayRect rect: CGRect, shape: String, caption: String?
+    ) throws {
+        guard let integration = shared else {
+            throw NSError(
+                domain: "FloatingCursorIntegration", code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "The floating cursor is disabled"])
+        }
+        let cursor = integration.cursor
+        let tour = integration.beginTour()
+        let expanded = rect.insetBy(dx: -8, dy: -8)
+        let color = NSColor(
+            calibratedRed: 0.49, green: 0.23, blue: 0.93, alpha: 1)
+        let annotation: AnnotationShape
+        switch shape.lowercased() {
+        case "circle":
+            annotation = .circle(
+                center: CGPoint(x: expanded.midX, y: expanded.midY),
+                radius: max(expanded.width, expanded.height) / 2, color: color)
+        case "rectangle":
+            annotation = .rectangle(expanded, color: color)
+        case "line":
+            annotation = .line(
+                from: cursor.position,
+                to: CGPoint(x: expanded.midX, y: expanded.midY), color: color)
+        case "scribble":
+            annotation = .scribble(scribblePoints(around: expanded), color: color)
+        default:
+            throw NSError(
+                domain: "FloatingCursorIntegration", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Unknown annotation shape: \(shape)"])
+        }
+        cursor.show()
+        cursor.annotate(with: annotation, autoFade: true)
+        let target = CGPoint(x: expanded.midX, y: expanded.midY)
+        cursor.flyTo(target, duration: 0.52) { arrived in
+            guard arrived else { return }
+            cursor.pointAt(target, with: caption)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+                integration.returnToUserPointer(ifCurrent: tour)
+            }
+        }
     }
 
     private func install() {
@@ -49,6 +213,39 @@ final class FloatingCursorIntegration: NSObject {
 
         FloatingCursorManager.shared.enable()
 
+    }
+
+    private func prepareOverlay(for appKitPoint: CGPoint) {
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(appKitPoint) }) {
+            overlay?.follow(screen)
+        }
+    }
+
+    private func beginTour() -> Int {
+        tourGeneration += 1
+        return tourGeneration
+    }
+
+    private func returnToUserPointer(ifCurrent generation: Int) {
+        guard generation == tourGeneration else { return }
+        let mouse = NSEvent.mouseLocation
+        prepareOverlay(for: mouse)
+        let target = CursorGeometry.overlayPoint(fromScreen: mouse)
+        cursor.flyTo(target, duration: 0.48) { [weak self] arrived in
+            guard arrived else { return }
+            self?.cursor.resumeFollowing(at: target)
+        }
+    }
+
+    private static func scribblePoints(around rect: CGRect) -> [CGPoint] {
+        let steps = 34
+        return (0...steps).map { index in
+            let angle = CGFloat(index) / CGFloat(steps) * .pi * 2
+            let wobble = CGFloat(index % 3 - 1) * 2
+            return CGPoint(
+                x: rect.midX + cos(angle) * (rect.width / 2 + wobble),
+                y: rect.midY + sin(angle) * (rect.height / 2 + wobble))
+        }
     }
 
     deinit {
@@ -74,8 +271,9 @@ extension FloatingCursorManager {
     _ element: DetectedElement, with caption: String? = nil
   ) {
     let center = CGPoint(x: element.bounds.midX, y: element.bounds.midY)
-    userCursor.flyTo(center, duration: 0.5) {
-      self.userCursor.pointAt(center, with: caption)
+    userCursor.flyTo(center, duration: 0.5) { arrived in
+      guard arrived else { return }
+      self.userCursor.pointAt(center, with: caption ?? element.content)
     }
   }
 
