@@ -84,6 +84,11 @@ final class ClaudeBridge: @unchecked Sendable {
     /// rather than a log line. Delivered on the main queue.
     var onToolEvent: ((AssistantToolEvent) -> Void)?
     private var lastPartialAt: Double = 0
+    /// Token-level text for the assistant message still being generated,
+    /// fed by `--include-partial-messages` frames. Display only: the
+    /// complete `assistant` message still arrives and is what lands in
+    /// `assistantAccumulator`, so this is cleared the moment it does.
+    private var liveDeltaText = ""
     /// Uptime when the current turn's message was written — for phase timing.
     private var turnStartUptime: Double = 0
     /// Uptime of the latest provider event that proves the turn is progressing.
@@ -278,6 +283,7 @@ final class ClaudeBridge: @unchecked Sendable {
                     self.lastTurnActivityUptime = self.turnStartUptime
                     self.sawFirstTextThisTurn = false
                     self.assistantAccumulator = ""
+                    self.liveDeltaText = ""
                     self.onPartial = onPartial
                     self.lastPartialAt = 0
                     self.pending[turnID] = cont
@@ -512,6 +518,11 @@ final class ClaudeBridge: @unchecked Sendable {
                 "--input-format", "stream-json",
                 "--output-format", "stream-json",
                 "--verbose",
+                // Token-level frames for the message being generated. Without
+                // this the CLI only emits whole `assistant` messages, so a
+                // plain answer (no tool calls) sat at "…is thinking" for the
+                // entire turn and then appeared all at once.
+                "--include-partial-messages",
                 "--model", resolvedModel,
                 "--system-prompt", system,
                 "--session-id", sessionID,
@@ -699,7 +710,8 @@ final class ClaudeBridge: @unchecked Sendable {
     private func handleEvent(_ event: [String: Any]) {
         let type = event["type"] as? String ?? ""
         if currentTurnID != nil,
-           type == "assistant" || type == "user" || type == "system" {
+           type == "assistant" || type == "user" || type == "system"
+            || type == "stream_event" {
             lastTurnActivityUptime = ProcessInfo.processInfo.systemUptime
         }
         switch type {
@@ -719,6 +731,8 @@ final class ClaudeBridge: @unchecked Sendable {
                         // it a Markdown paragraph instead of gluing segments.
                         assistantAccumulator += text
                         assistantAccumulator += "\n\n"
+                        // The complete block supersedes whatever streamed.
+                        liveDeltaText = ""
                         emitPartialThrottled()
                     } else if kind == "tool_use" {
                         let name = block["name"] as? String ?? "?"
@@ -744,6 +758,34 @@ final class ClaudeBridge: @unchecked Sendable {
                         AssistantToolEventBus.publish(event)
                     }
                 }
+            }
+        case "stream_event":
+            // `--include-partial-messages` frames: the raw Anthropic stream
+            // event for the message being generated. They exist purely so the
+            // answer appears as it is written; the complete `assistant`
+            // message still follows and stays the source of truth.
+            guard let raw = event["event"] as? [String: Any] else { break }
+            switch raw["type"] as? String {
+            case "message_start":
+                // Nothing from a previous message may bleed into this one.
+                liveDeltaText = ""
+            case "content_block_delta":
+                guard let delta = raw["delta"] as? [String: Any],
+                      delta["type"] as? String == "text_delta",
+                      let text = delta["text"] as? String, !text.isEmpty
+                else { break }
+                if !sawFirstTextThisTurn {
+                    sawFirstTextThisTurn = true
+                    let dt = ProcessInfo.processInfo.systemUptime - turnStartUptime
+                    PetLog.log(String(format: "ClaudeBridge.first-text at +%.1fs", dt))
+                }
+                liveDeltaText += text
+                emitPartialThrottled()
+            default:
+                // `thinking_delta` and friends are deliberately not streamed:
+                // reasoning has its own surface, and leaking it into the
+                // answer bubble would rewrite the reply as it went.
+                break
             }
         case "user":
             // Tool results come back as a synthetic user turn. Without this the
@@ -785,7 +827,7 @@ final class ClaudeBridge: @unchecked Sendable {
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lastPartialAt > 0.1, let onPartial else { return }
         lastPartialAt = now
-        let snapshot = assistantAccumulator
+        let snapshot = assistantAccumulator + liveDeltaText
         DispatchQueue.main.async { onPartial(snapshot) }
     }
 

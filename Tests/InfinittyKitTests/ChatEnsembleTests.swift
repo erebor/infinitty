@@ -285,8 +285,12 @@ final class ChatEnsembleTests: XCTestCase {
         panel.handoffQueuedPromptForTesting(queued.id)
 
         XCTAssertEqual(starts, ["Claude · Sonnet", "Codex · GPT-5"])
-        XCTAssertTrue(
-            assistant.configuredAgentsForTesting.contains { $0.alias == "handoff" })
+        // The spawned agent gets a fun colour-city codename, not "handoff-N".
+        let spawned = try XCTUnwrap(
+            assistant.configuredAgentsForTesting.first { $0.provider == "codex" })
+        XCTAssertFalse(spawned.alias.hasPrefix("handoff"))
+        XCTAssertTrue(FunAgentNames.colours.contains(
+            String(spawned.alias.split(separator: "-").first ?? "")))
     }
 
     func testHandoffCanSpawnASecondAgentOnTheOnlyLoadedModel() throws {
@@ -306,8 +310,13 @@ final class ChatEnsembleTests: XCTestCase {
         panel.handoffQueuedPromptForTesting(queued.id)
 
         XCTAssertEqual(starts, ["Claude · Sonnet", "Claude · Sonnet"])
-        XCTAssertTrue(
-            assistant.configuredAgentsForTesting.contains { $0.alias == "handoff" })
+        // A second agent on the same model is spawned under a fun codename.
+        let aliases = assistant.configuredAgentsForTesting.map(\.alias)
+        XCTAssertEqual(aliases.count, 2)
+        XCTAssertTrue(aliases.contains { alias in
+            FunAgentNames.colours.contains(
+                String(alias.split(separator: "-").first ?? ""))
+        })
     }
 
     func testAFanoutTurnStaysSequentialAcrossItsOwnAgents() {

@@ -358,37 +358,37 @@ struct TitermToolCallDeck: View {
         groupKey: String?
     ) -> some View {
         if !tools.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: Space.x1) {
-                    ForEach(Array(tools.enumerated()), id: \.element.id) { index, tool in
-                        VStack(alignment: .leading, spacing: Space.x1) {
-                            toolChip(
-                                title: Self.chipTitle(for: tool, index: index),
-                                state: tool.state,
-                                systemImage: ToolCallGroupProjection.icon(for: tool.name),
-                                isSelected: expandedTools.contains(tool.id),
-                                hint: expandedTools.contains(tool.id)
-                                    ? "Hide call details"
-                                    : "Show call details"
-                            ) {
-                                withAnimation(.easeOut(duration: 0.16)) {
-                                    if expandedTools.contains(tool.id) {
-                                        expandedTools.remove(tool.id)
-                                    } else {
-                                        expandedTools.insert(tool.id)
-                                    }
+            VStack(alignment: .leading, spacing: Space.x1) {
+                ForEach(Array(tools.enumerated()), id: \.element.id) { index, tool in
+                    VStack(alignment: .leading, spacing: Space.x1) {
+                        toolChip(
+                            title: Self.chipTitle(for: tool, index: index),
+                            state: tool.state,
+                            systemImage: ToolCallGroupProjection.icon(for: tool.name),
+                            isSelected: expandedTools.contains(tool.id),
+                            hint: expandedTools.contains(tool.id)
+                                ? "Hide call details"
+                                : "Show call details"
+                        ) {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                if expandedTools.contains(tool.id) {
+                                    expandedTools.remove(tool.id)
+                                } else {
+                                    expandedTools.insert(tool.id)
                                 }
                             }
+                        }
 
-                            if expandedTools.contains(tool.id) {
-                                ToolCallDetail(tool: tool, ordinal: index + 1)
-                                    .frame(minWidth: 260, maxWidth: 420, alignment: .leading)
-                            }
+                        if expandedTools.contains(tool.id) {
+                            ToolCallDetail(tool: tool, ordinal: index + 1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.vertical, 1)
             }
+            .padding(.vertical, 1)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityLabel(
                 groupKey.map { "\($0) tool calls" } ?? "Individual tool calls")
         }

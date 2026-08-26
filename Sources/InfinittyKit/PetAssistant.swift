@@ -3497,12 +3497,11 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             })
         }) ?? supported.first
         guard let choice else { return nil }
-        var suffix = 1
-        var alias = "handoff"
-        while roster.contains(where: { $0.alias == alias }) {
-            suffix += 1
-            alias = "handoff-\(suffix)"
-        }
+        // Give the spawned agent a fun codename (amber-lisbon) instead of a
+        // numbered "handoff-N". Seed the scan with the roster size so names vary
+        // as the ensemble grows, and skip any already in use.
+        let taken = Set(roster.map(\.alias))
+        let alias = FunAgentNames.uniqueName(notIn: taken, startingAt: roster.count)
         let agent = ConfiguredChatAgent(
             provider: choice.kind.providerLabel,
             modelID: choice.modelID,

@@ -138,9 +138,11 @@ struct ChatTodoDrawer: View {
     }
 
     var body: some View {
-        // Only render when there are todos. Discovery happens naturally when
-        // users add their first task with the composer's TASK icon or queued
-        // message menu.
+        // The bar is the plan, so it only exists when there is one. The
+        // composer keeps an always-visible "Add to todo list" control, which
+        // is the discoverable way in; an empty card here only spent composer
+        // height on a button that could not add anything (`addTodo("")` is a
+        // no-op).
         if !runState.todos.isEmpty {
             VStack(alignment: .leading, spacing: 0) {
                 summaryBar

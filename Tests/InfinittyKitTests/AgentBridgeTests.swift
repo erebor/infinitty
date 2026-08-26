@@ -33,6 +33,76 @@ for line in sys.stdin:
         XCTAssertEqual(second, "reply:two")
     }
 
+    func testClaudeBridgeStreamsPartialMessageDeltas() async throws {
+        let executable = try makePythonExecutable(#"""
+import json
+import sys
+import time
+
+for line in sys.stdin:
+    json.loads(line)
+    if "--include-partial-messages" not in sys.argv:
+        sys.stdout.write(json.dumps({
+            "type": "result", "subtype": "success", "result": "no-partials-flag",
+        }) + "\n")
+        sys.stdout.flush()
+        continue
+    for chunk in ["Hel", "lo ", "world"]:
+        sys.stdout.write(json.dumps({
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": chunk},
+            },
+        }) + "\n")
+        sys.stdout.flush()
+        # Outrun the bridge's ~10/s partial throttle so every chunk lands.
+        time.sleep(0.15)
+    sys.stdout.write(json.dumps({
+        "type": "assistant",
+        "message": {"content": [{"type": "text", "text": "Hello world"}]},
+    }) + "\n")
+    sys.stdout.flush()
+    time.sleep(0.15)
+    sys.stdout.write(json.dumps({
+        "type": "result", "subtype": "success", "result": "Hello world",
+    }) + "\n")
+    sys.stdout.flush()
+"""#)
+        defer { try? FileManager.default.removeItem(at: executable.deletingLastPathComponent()) }
+
+        let bridge = ClaudeBridge(executableURL: executable)
+        defer { bridge.stop() }
+        let partials = AgentBridgeStringLog()
+        // Partials hop to the main queue, so the turn can resolve before the
+        // last of them has been delivered. Wait for the deliveries, not the
+        // reply, before reading the log.
+        let delivered = expectation(description: "partials delivered")
+        delivered.expectedFulfillmentCount = 4
+        delivered.assertForOverFulfill = false
+
+        let reply = try await bridge.turn(
+            prompt: "hello", system: "test", model: "test-model", timeout: 5,
+            onPartial: { partials.append($0); delivered.fulfill() })
+
+        XCTAssertEqual(reply, "Hello world")
+        await fulfillment(of: [delivered], timeout: 5)
+        let seen = partials.values
+        // Token-level frames must reach the UI before the complete message.
+        XCTAssertEqual(seen.first, "Hel")
+        XCTAssertTrue(
+            seen.contains("Hello "), "growing prefixes missing: \(seen)")
+        // The complete `assistant` message repeats the streamed text; it must
+        // replace the deltas, never append to them.
+        XCTAssertFalse(
+            seen.contains { $0.contains("Hello worldHello") },
+            "streamed text was double-counted: \(seen)")
+        XCTAssertEqual(
+            seen.last?.trimmingCharacters(in: .whitespacesAndNewlines),
+            "Hello world")
+    }
+
     func testClaudeBridgeLaunchesInWorkspaceWithModeSpecificToolPolicy() async throws {
         let executable = try makePythonExecutable(#"""
 import json
@@ -2054,6 +2124,25 @@ private final class AgentBridgeStringValue: @unchecked Sendable {
     func set(_ value: String) {
         lock.lock()
         stored = value
+        lock.unlock()
+    }
+}
+
+/// Records every partial a bridge emits, in order, across the bridge's
+/// callback queue and the test thread.
+private final class AgentBridgeStringLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [String] = []
+
+    var values: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+
+    func append(_ value: String) {
+        lock.lock()
+        stored.append(value)
         lock.unlock()
     }
 }
