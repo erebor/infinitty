@@ -352,23 +352,33 @@ final class ConversationQualityLog: @unchecked Sendable {
         })
     }
 
-    /// The bare legacy summary stored no byte offsets. If a segment changed at
-    /// or after that summary, replay the entire segment once, favoring complete
-    /// diagnostics over silently dropping a crash tail. The new checkpoint
-    /// written immediately afterward makes all subsequent recovery exact.
+    /// The bare legacy summary stored no byte offsets. A segment created after
+    /// the summary is wholly new; an older segment modified afterward has an
+    /// already-counted prefix, so recover only its final crash-tail record. The
+    /// checkpoint written immediately afterward makes later recovery exact.
     private func replayLegacyModifiedSegments(after checkpointDate: Date) {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let files = sortedLogFiles((try? fileManager.contentsOfDirectory(
             at: directoryURL,
-            includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
+            includingPropertiesForKeys: [
+                .creationDateKey, .contentModificationDateKey,
+            ])) ?? [])
         for url in files {
-            let modified = (try? url.resourceValues(
-                forKeys: [.contentModificationDateKey]).contentModificationDate)
-                ?? .distantPast
+            let values = try? url.resourceValues(forKeys: [
+                .creationDateKey, .contentModificationDateKey,
+            ])
+            let modified = values?.contentModificationDate ?? .distantPast
             guard modified >= checkpointDate else { continue }
             guard let data = try? Data(contentsOf: url) else { continue }
-            for line in data.split(separator: 0x0A) {
+            let lines = data.split(separator: 0x0A)
+            let createdAfterCheckpoint = values?.creationDate.map {
+                $0 >= checkpointDate
+            } ?? false
+            let linesToReplay = createdAfterCheckpoint
+                ? Array(lines)
+                : Array(lines.suffix(1))
+            for line in linesToReplay {
                 guard let event = try? decoder.decode(
                     ConversationQualityEvent.self, from: Data(line)) else { continue }
                 applyToAggregate(event)

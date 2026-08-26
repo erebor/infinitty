@@ -231,8 +231,6 @@ final class ConversationQualityLogTests: XCTestCase {
             failedToolCallCount: 0, signalCounts: [:], toolFailureCounts: [:])
         let summaryURL = directory.appendingPathComponent("quality-summary.json")
         try JSONEncoder().encode(legacy).write(to: summaryURL)
-        let checkpointDate = try XCTUnwrap(summaryURL.resourceValues(
-            forKeys: [.contentModificationDateKey]).contentModificationDate)
         let tail = ConversationQualityEvent(
             timestamp: Date(timeIntervalSince1970: 1),
             conversationID: "chat", surface: "chat", kind: "message",
@@ -244,8 +242,54 @@ final class ConversationQualityLogTests: XCTestCase {
         data.append(0x0A)
         let tailURL = directory.appendingPathComponent("2026-08-26.jsonl")
         try data.write(to: tailURL)
+        let sameFilesystemSecond = Date(timeIntervalSince1970: 100)
         try FileManager.default.setAttributes(
-            [.modificationDate: checkpointDate], ofItemAtPath: tailURL.path)
+            [.modificationDate: sameFilesystemSecond], ofItemAtPath: tailURL.path)
+        try FileManager.default.setAttributes(
+            [.modificationDate: sameFilesystemSecond], ofItemAtPath: summaryURL.path)
+
+        let migrated = ConversationQualityLog(directoryURL: directory).summary()
+        XCTAssertEqual(migrated.eventCount, 13)
+        XCTAssertEqual(migrated.messageCount, 13)
+    }
+
+    func testLegacyMigrationReplaysOnlyCrashTailFromExistingSegment() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        let segmentURL = directory.appendingPathComponent("2026-08-26.jsonl")
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        func encodedLine(_ text: String) throws -> Data {
+            var data = try encoder.encode(ConversationQualityEvent(
+                timestamp: Date(timeIntervalSince1970: 1),
+                conversationID: "chat", surface: "chat", kind: "message",
+                role: "You", text: text, tool: nil, toolPhase: nil,
+                toolSucceeded: nil, toolErrorCode: nil, argumentKeys: nil,
+                signals: []))
+            data.append(0x0A)
+            return data
+        }
+        try encodedLine("already counted").write(to: segmentURL)
+        try FileManager.default.setAttributes(
+            [.creationDate: Date(timeIntervalSince1970: 1)],
+            ofItemAtPath: segmentURL.path)
+        let legacy = ConversationQualitySummary(
+            eventCount: 12, messageCount: 12, toolCallCount: 0,
+            failedToolCallCount: 0, signalCounts: [:], toolFailureCounts: [:])
+        let summaryURL = directory.appendingPathComponent("quality-summary.json")
+        try JSONEncoder().encode(legacy).write(to: summaryURL)
+        let handle = try FileHandle(forWritingTo: segmentURL)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: encodedLine("crash tail"))
+        try handle.close()
+        let summaryDate = try XCTUnwrap(summaryURL.resourceValues(
+            forKeys: [.contentModificationDateKey]).contentModificationDate)
+        try FileManager.default.setAttributes(
+            [.modificationDate: summaryDate.addingTimeInterval(1)],
+            ofItemAtPath: segmentURL.path)
 
         let migrated = ConversationQualityLog(directoryURL: directory).summary()
         XCTAssertEqual(migrated.eventCount, 13)
