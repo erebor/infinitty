@@ -8123,7 +8123,10 @@ final class VoiceHub: ObservableObject {
             FloatingCursorIntegration.installIn(window)
         }
         Task { @MainActor in
-            do { try await controller.startSession() } catch {
+            do {
+                try await controller.startSession()
+                controller.syncContext()
+            } catch {
                 NSLog("[Voice] start failed: %@", error.localizedDescription)
                 VoiceHub.shared.lastError = error.localizedDescription
             }

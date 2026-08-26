@@ -34,6 +34,7 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
 
   /// Audio the model produces and consumes, in both directions.
   static let sampleRate: Double = 24000
+  private static let minimumInputBytes = Int(sampleRate * 0.10) * MemoryLayout<Int16>.size
 
   // MARK: - Callbacks (invoked off the main thread)
 
@@ -126,14 +127,39 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
     }
   }
 
+  /// Push-to-talk pressed again: keep the same realtime conversation, but start
+  /// filling a fresh input audio buffer for the next turn.
+  func beginInput() throws {
+    guard !isStopped else {
+      throw NSError(
+        domain: "RealtimeVoiceSession", code: 20,
+        userInfo: [NSLocalizedDescriptionKey: "Voice session is closed"])
+    }
+    isFinishingInput = false
+    shouldStopAfterResponse = false
+    micAppendCount = 0
+    micByteCount = 0
+    sendJSON(["type": "input_audio_buffer.clear"])
+    flushPlayback()
+    try startRecordingInput()
+    print("[Voice] push-to-talk begin existing session")
+  }
+
   /// Push-to-talk release: stop capturing, commit the buffered audio, and ask
-  /// the server to respond before closing the websocket.
+  /// the server to respond while keeping the conversation alive.
   func finishInput() {
     stopRecordingInput()
     queue.async { [self] in
       guard !isStopped, !isFinishingInput else { return }
+      guard micByteCount >= Self.minimumInputBytes else {
+        print("[Voice] push-to-talk release ignored: captured audio too short micAppends=\(micAppendCount) micBytes=\(micByteCount)")
+        isFinishingInput = false
+        sendJSONLocked(["type": "input_audio_buffer.clear"])
+        onActivity?(nil)
+        return
+      }
       isFinishingInput = true
-      shouldStopAfterResponse = true
+      shouldStopAfterResponse = false
       print("[Voice] push-to-talk release commit micAppends=\(micAppendCount) micBytes=\(micByteCount)")
       sendJSONLocked(["type": "input_audio_buffer.commit"])
       sendJSONLocked(["type": "response.create"])
@@ -400,8 +426,10 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
           runTool(callId: callId, name: name, argumentsJSON: argsJSON)
         }
       }
-      if shouldStopAfterResponse, !startedTool {
-        closeAfterPlaybackDrains()
+      if !startedTool {
+        isFinishingInput = false
+        shouldStopAfterResponse = false
+        print("[Voice] turn complete; realtime conversation stays open")
       }
 
     default:
@@ -488,6 +516,22 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
     engine.attach(player)
     engine.connect(player, to: engine.mainMixerNode, format: playback)
 
+    try startRecordingInput(startEngineIfNeeded: false)
+
+    engine.prepare()
+    try engine.start()
+    player.play()
+    print("[Voice] audio engine started inputTap=\(micTapInstalled)")
+  }
+
+  private func startRecordingInput(startEngineIfNeeded: Bool = true) throws {
+    guard !micTapInstalled else { return }
+    guard let capture = captureFormat else {
+      throw NSError(
+        domain: "RealtimeVoiceSession", code: 12,
+        userInfo: [NSLocalizedDescriptionKey: "Voice capture format is not configured"])
+    }
+
     // Capture path: tap the input in its own format (asking for another
     // crashes on macOS), then convert to what the model expects.
     let input = engine.inputNode
@@ -512,10 +556,11 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
     }
     micTapInstalled = true
 
-    engine.prepare()
-    try engine.start()
-    player.play()
-    print("[Voice] audio engine started inputTap=\(micTapInstalled)")
+    if startEngineIfNeeded, !engine.isRunning {
+      try engine.start()
+      player.play()
+      print("[Voice] audio engine restarted for input")
+    }
   }
 
   private func stopAudio() {

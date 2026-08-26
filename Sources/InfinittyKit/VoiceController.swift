@@ -72,6 +72,7 @@ struct VoiceAudioStreams {
 
 protocol VoiceSessionHandle {
   func stop()
+  func beginInput() throws
   func finishInput()
   func syncContext(_ context: VoiceContextSnapshot)
   func notify(_ text: String)
@@ -146,6 +147,8 @@ final class VoiceController: NSObject, ObservableObject {
 
   // Session handle (kept alive while voice is active)
   private var sessionHandle: VoiceSessionHandle?
+  private var startTask: Task<Void, Error>?
+  private var pendingFinishAfterStart = false
 
   override init() {
     super.init()
@@ -153,14 +156,40 @@ final class VoiceController: NSObject, ObservableObject {
 
   // MARK: - Public API
 
-  /// Start voice session
+  /// Start voice session, or begin another push-to-talk turn on the existing session.
   func startSession() async throws {
-    guard sessionHandle == nil else { return }
+    if let sessionHandle {
+      do {
+        try sessionHandle.beginInput()
+        isListening = true
+        updateStatus(.listening)
+        updateActivity("Listening…")
+      } catch {
+        updateStatus(.error(error.localizedDescription))
+        throw error
+      }
+      return
+    }
+
+    if let startTask {
+      try await startTask.value
+      return
+    }
 
     updateStatus(.connecting)
 
+    let task = Task { @MainActor [weak self] in
+      guard let self else { return }
+      try await self.startRealtimeSession(provider: self.voiceProvider)
+    }
+    startTask = task
+    defer { startTask = nil }
     do {
-      try await startRealtimeSession(provider: voiceProvider)
+      try await task.value
+      if pendingFinishAfterStart {
+        pendingFinishAfterStart = false
+        finishInput()
+      }
     } catch {
       updateStatus(.error(error.localizedDescription))
       throw error
@@ -169,6 +198,9 @@ final class VoiceController: NSObject, ObservableObject {
 
   /// Stop voice session immediately.
   func stopSession() {
+    pendingFinishAfterStart = false
+    startTask?.cancel()
+    startTask = nil
     sessionHandle?.stop()
     sessionHandle = nil
     isListening = false
@@ -182,7 +214,16 @@ final class VoiceController: NSObject, ObservableObject {
   /// Finish a push-to-talk turn: stop recording, submit the buffered audio,
   /// and let the realtime session close itself after the response completes.
   func finishInput() {
-    guard let sessionHandle else { return }
+    guard let sessionHandle else {
+      if startTask != nil {
+        pendingFinishAfterStart = true
+        isListening = false
+        audioLevel = 0
+        updateStatus(.processing)
+        updateActivity("Finishing…")
+      }
+      return
+    }
     isListening = false
     audioLevel = 0
     updateStatus(.processing)
@@ -371,21 +412,35 @@ final class VoiceController: NSObject, ObservableObject {
 
   private func buildSystemInstructions() -> String {
     """
-    You are a voice assistant integrated into the Infinitty terminal application.
-    You have access to tools to:
-    - Point the cursor at UI elements ("point at the login button")
-    - Click buttons, tabs and controls ("click the settings button")
-    - Draw annotations (circles, rectangles) to highlight things
-    - Detect and describe what's on screen
-    - Schedule and manage work for agents
-    - Execute terminal commands
-    - Navigate between panes
+    you're infinitty's realtime voice assistant. the user is speaking through push-to-talk. this is one ongoing conversation, not isolated turns: remember prior turns in this realtime session, use the app state updates you receive, and do not say you cannot remember what was said earlier in the same voice session.
 
-    Be direct and concise. Speak in short sentences. Use tools actively — when the user
-    mentions a UI element, point at it. When they ask about something visual, describe it.
+    your job is narrow:
+    1. answer questions and explain things conversationally.
+    2. guide the user around the visible app or terminal using the cursor and annotation tools.
+    3. route real work to agents when the user asks you to actually do file, code, research, build, settings, or multi-step work.
+    4. use the terminal command tool only when the user explicitly asks you to run or type a command in the active pane.
 
-    Available tools: point_at, annotate_screen, click_element, list_panes, get_context,
-    schedule_work, execute_command
+    tool rules:
+    - use get_context when the user refers to this, that, here, the current pane, recent output, selected text, an error, or what is on screen.
+    - use point_at for a named visible target that would help the user find the next thing.
+    - use annotate_screen when they ask you to show, highlight, box, circle, mark, or draw attention to something visible.
+    - use click_element only when they clearly ask you to click or operate a visible control.
+    - use list_panes when they ask what panes are open or where something is running.
+    - use schedule_work when they ask for an agent, background work, code changes, debugging, research, builds, installs, refactors, file edits, logs, settings changes, or anything longer-running.
+    - use execute_command only for explicit terminal command execution. do not run commands just because you could.
+
+    do not claim work has started unless you actually called schedule_work, execute_command, click_element, point_at, or annotate_screen. if tool work is needed, call the tool instead of talking around it.
+
+    response style:
+    - speak like a capable coworker over the user's shoulder.
+    - default to one or two short sentences.
+    - no markdown, no bullets, no headings, no code blocks, no hidden tags, no coordinates.
+    - never read out tool names unless the user is asking about the implementation.
+    - if you used a visual tool, describe the result naturally, for example "i've marked the error block".
+    - if you routed an agent, keep the spoken acknowledgement brief, for example "on it, starting an agent for that."
+
+    app context:
+    Infinitty is a terminal-first macOS app with panes, tabs, shell output, agents, floating cursor guidance, and background agent scheduling. Current app state may arrive as system-side "App state update" messages. Treat those as fresh context for the next spoken turn.
     """
   }
 
