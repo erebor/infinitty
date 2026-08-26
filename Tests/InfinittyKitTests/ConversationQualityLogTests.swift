@@ -742,7 +742,8 @@ final class ConversationQualityLogTests: XCTestCase {
                     return
                 }
                 try? externalPrefix.write(to: url)
-            })
+            },
+            readFileIdentity: { _ in nil })
         XCTAssertEqual(log.legacyUnresolvedSegmentCount(), 2)
         try FileManager.default.removeItem(at: otherURL)
         log.recordMessage(
@@ -753,6 +754,54 @@ final class ConversationQualityLogTests: XCTestCase {
         XCTAssertEqual(log.legacyUnresolvedSegmentCount(), 2)
         XCTAssertEqual(log.legacyDiscardedSegmentCountValue(), 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: segmentURL.path))
+    }
+
+    func testConcurrentLogInstancesAppendCompleteDistinctJSONLines() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let first = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024 * 1_024,
+            maximumTotalBytes: 2 * 1_024 * 1_024)
+        let second = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024 * 1_024,
+            maximumTotalBytes: 2 * 1_024 * 1_024)
+        let group = DispatchGroup()
+        let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
+        for index in 0..<100 {
+            group.enter()
+            DispatchQueue.global().async {
+                first.recordMessage(
+                    conversationID: "first", surface: "chat", role: "You",
+                    text: "first-\(index)", timestamp: timestamp)
+                group.leave()
+            }
+            group.enter()
+            DispatchQueue.global().async {
+                second.recordMessage(
+                    conversationID: "second", surface: "chat", role: "You",
+                    text: "second-\(index)", timestamp: timestamp)
+                group.leave()
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 10), .success)
+        _ = first.summary()
+        _ = second.summary()
+
+        let logFiles = try FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil).filter {
+                $0.pathExtension == "jsonl"
+            }
+        let lines = try logFiles.flatMap { url in
+            try Data(contentsOf: url).split(separator: 0x0A)
+        }
+        XCTAssertEqual(lines.count, 200)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let events = try lines.map {
+            try decoder.decode(ConversationQualityEvent.self, from: Data($0))
+        }
+        XCTAssertEqual(Set(events.compactMap(\.text)).count, 200)
     }
 
     func testLegacyScalarReceiptCoverageIgnoresPendingOriginals() throws {

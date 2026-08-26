@@ -112,6 +112,7 @@ final class ConversationQualityLog: @unchecked Sendable {
     private let persistData: (Data, URL) throws -> Void
     private let removeMarkerData: (URL) throws -> Void
     private let beforeDataFileOpen: ((URL) -> Void)?
+    private let readFileIdentity: ((URL) -> String?)?
     private var previousAssistantText: [String: String] = [:]
     private var conversationRecency: [String: UInt64] = [:]
     private var conversationClock: UInt64 = 0
@@ -140,7 +141,8 @@ final class ConversationQualityLog: @unchecked Sendable {
         moveData: ((URL, URL) throws -> Void)? = nil,
         persistData: ((Data, URL) throws -> Void)? = nil,
         removeMarkerData: ((URL) throws -> Void)? = nil,
-        beforeDataFileOpen: ((URL) -> Void)? = nil
+        beforeDataFileOpen: ((URL) -> Void)? = nil,
+        readFileIdentity: ((URL) -> String?)? = nil
     ) {
         self.fileManager = fileManager
         self.maximumFileBytes = max(1_024, maximumFileBytes)
@@ -163,6 +165,7 @@ final class ConversationQualityLog: @unchecked Sendable {
         self.removeMarkerData = removeMarkerData
             ?? { try fileManager.removeItem(at: $0) }
         self.beforeDataFileOpen = beforeDataFileOpen
+        self.readFileIdentity = readFileIdentity
         self.ioQueue = DispatchQueue(
             label: "com.jasonkneen.infinitty.conversation-quality",
             qos: .utility)
@@ -834,6 +837,7 @@ final class ConversationQualityLog: @unchecked Sendable {
     }
 
     private func fileIdentity(at url: URL) -> String? {
+        if let readFileIdentity { return readFileIdentity(url) }
         var info = stat()
         guard lstat(url.path, &info) == 0 else { return nil }
         return fileIdentity(from: info)
@@ -842,7 +846,7 @@ final class ConversationQualityLog: @unchecked Sendable {
     private func openLogFile(
         at url: URL
     ) throws -> (handle: FileHandle, createdIdentity: String?) {
-        let flags = O_WRONLY | O_CLOEXEC | O_NOFOLLOW
+        let flags = O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW
         var descriptor = Darwin.open(
             url.path, flags | O_CREAT | O_EXCL, mode_t(0o600))
         let created = descriptor >= 0
