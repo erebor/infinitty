@@ -101,12 +101,16 @@ final class FloatingCursorIntegration: NSObject {
         switch request.action {
         case .show:
             if let point = request.point {
-                _ = Self.point(
+                guard Self.point(
                     atAppKitScreenPoint: point,
-                    caption: request.caption ?? "Here")
+                    caption: request.caption ?? "Here") else {
+                    return coordinateFailure()
+                }
             } else {
                 let mouse = NSEvent.mouseLocation
-                integration.prepareOverlay(for: mouse)
+                guard integration.prepareOverlay(for: mouse) else {
+                    return coordinateFailure()
+                }
                 let overlayPoint = CursorGeometry.overlayPoint(fromScreen: mouse)
                 integration.cursor.resumeFollowing(at: overlayPoint)
                 integration.cursor.show()
@@ -118,9 +122,11 @@ final class FloatingCursorIntegration: NSObject {
             guard let point = request.point else {
                 return ["ok": false, "error": "Moving the cursor requires x and y"]
             }
-            _ = Self.point(
+            guard Self.point(
                 atAppKitScreenPoint: point,
-                caption: request.caption ?? "Here")
+                caption: request.caption ?? "Here") else {
+                return coordinateFailure()
+            }
         case .hide:
             cancelActiveTour()
             integration.cursor.hide()
@@ -141,6 +147,10 @@ final class FloatingCursorIntegration: NSObject {
         return result
     }
 
+    private static func coordinateFailure() -> [String: Any] {
+        ["ok": false, "error": "Cursor coordinate is outside every display"]
+    }
+
     /// Fly to a target expressed in Quartz global coordinates, pause with a
     /// caption, then swoop back to the user's real pointer.
     @discardableResult
@@ -159,8 +169,8 @@ final class FloatingCursorIntegration: NSObject {
         atAppKitScreenPoint point: CGPoint, caption: String,
         onArrival: ((Bool) -> Void)? = nil
     ) -> Bool {
-        guard let integration = shared else { return false }
-        integration.prepareOverlay(for: point)
+        guard let integration = shared,
+              integration.prepareOverlay(for: point) else { return false }
         let overlayPoint = CursorGeometry.overlayPoint(fromScreen: point)
         let cursor = integration.cursor
         let tour = integration.beginTour()
@@ -324,10 +334,14 @@ final class FloatingCursorIntegration: NSObject {
 
     }
 
-    private func prepareOverlay(for appKitPoint: CGPoint) {
-        if let screen = NSScreen.screens.first(where: { $0.frame.contains(appKitPoint) }) {
-            overlay?.follow(screen)
-        }
+    @discardableResult
+    private func prepareOverlay(for appKitPoint: CGPoint) -> Bool {
+        guard appKitPoint.x.isFinite, appKitPoint.y.isFinite,
+              let screen = NSScreen.screens.first(where: {
+                  $0.frame.contains(appKitPoint)
+              }) else { return false }
+        overlay?.follow(screen)
+        return true
     }
 
     private func beginTour() -> Int {

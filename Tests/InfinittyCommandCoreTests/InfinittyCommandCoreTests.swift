@@ -113,6 +113,72 @@ final class InfinittyCommandCoreTests: XCTestCase {
         XCTAssertTrue(batch.requiresApproval)
     }
 
+    func testEveryOperationHasOneSelfDescribingArgumentGuide() throws {
+        let operations = InfinittyCommandOperationCatalog.all.map(\.name)
+        let guides = InfinittyCommandOperationGuideCatalog.all
+        XCTAssertEqual(Set(guides.map(\.operation)), Set(operations))
+        XCTAssertEqual(guides.count, operations.count)
+
+        for guide in guides {
+            XCTAssertFalse(guide.summary.isEmpty, guide.operation)
+            XCTAssertTrue(
+                guide.compactDescription.contains(guide.operation),
+                guide.operation)
+            let arguments = guide.requiredArguments + guide.optionalArguments
+            XCTAssertEqual(
+                Set(arguments.map(\.name)).count, arguments.count,
+                "duplicate argument in \(guide.operation)")
+            for argument in arguments {
+                XCTAssertFalse(argument.summary.isEmpty, guide.operation)
+                XCTAssertFalse(argument.constraint.isEmpty, guide.operation)
+            }
+            guard case .object(let schema) = guide.argumentsJSONSchema,
+                  schema["type"] == .string("object"),
+                  case .some(.object(let properties)) = schema["properties"] else {
+                return XCTFail("invalid argument schema for \(guide.operation)")
+            }
+            XCTAssertEqual(Set(properties.keys), Set(arguments.map(\.name)))
+            let required: Set<String>
+            if case .some(.array(let values)) = schema["required"] {
+                required = Set(values.compactMap {
+                    guard case .string(let value) = $0 else { return nil }
+                    return value
+                })
+            } else {
+                required = []
+            }
+            XCTAssertEqual(required, Set(guide.requiredArguments.map(\.name)))
+        }
+    }
+
+    func testSecuritySensitiveSettingsMutationRequiresApprovalMetadata() throws {
+        let operation = try XCTUnwrap(
+            InfinittyCommandOperationCatalog.operation(
+                named: "system.settings_set"))
+        XCTAssertFalse(operation.effects.readOnly)
+        XCTAssertTrue(operation.effects.destructive)
+        XCTAssertTrue(operation.effects.idempotent)
+        XCTAssertTrue(operation.effects.requiresApproval)
+
+        let request = InfinittyCommandRequest(
+            domain: .system,
+            requestId: "settings-security-1",
+            actions: [
+                InfinittyCommandAction(
+                    id: "settings", op: operation.name,
+                    arguments: [
+                        "values": .object([
+                            "ai_permission_mode": .string("allow_all"),
+                        ]),
+                    ]),
+            ])
+        XCTAssertThrowsError(try InfinittyCommandValidator.validate(request)) {
+            XCTAssertEqual(
+                $0 as? InfinittyCommandValidationError,
+                .idempotencyKeyRequired)
+        }
+    }
+
     func testBatchAllowsMixedDomainsAndCombinesActualEffects() throws {
         let request = InfinittyCommandRequest(
             domain: .batch, requestId: "mixed-1", idempotencyKey: "mixed-effect",

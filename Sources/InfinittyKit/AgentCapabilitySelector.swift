@@ -53,6 +53,81 @@ struct AgentCapabilityCandidate: Equatable {
     let effort: String?
     let score: Int
     let reasons: [String]
+
+    var chatQuery: String {
+        modelID ?? modelName ?? provider.rawValue
+    }
+}
+
+enum VoiceAgentCapabilitySelectionError: LocalizedError {
+    case noVerifiedCandidate(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .noVerifiedCandidate(let request):
+            return "No installed agent or discovered model matches \(request). Refresh provider/model discovery or name an available agent explicitly."
+        }
+    }
+}
+
+enum VoiceAgentCapabilityHandoff {
+    static func needsSelection(_ arguments: [String: Any]) -> Bool {
+        let agent = (arguments["agent"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return agent.isEmpty
+            || nonEmpty(arguments["capability"] as? String) != nil
+            || nonEmpty(arguments["provider"] as? String) != nil
+            || nonEmpty(arguments["model"] as? String) != nil
+    }
+
+    static func resolve(
+        arguments: [String: Any], catalog: AgentCapabilityCatalog
+    ) throws -> [String: Any] {
+        guard needsSelection(arguments) else { return arguments }
+        let explicitCapability = nonEmpty(arguments["capability"] as? String)
+        let providerOverride = nonEmpty(arguments["provider"] as? String)
+        let modelOverride = nonEmpty(arguments["model"] as? String)
+        let capability = explicitCapability
+            ?? nonEmpty(arguments["work"] as? String)
+            ?? "general assistance"
+        let rawEffort = nonEmpty(arguments["effort"] as? String)
+        let effort = rawEffort?.lowercased() == "auto" ? nil : rawEffort
+        let candidates = AgentCapabilitySelector.rankedCandidates(
+            for: AgentCapabilityRequest(
+                text: capability,
+                providerOverride: providerOverride,
+                modelOverride: modelOverride,
+                effortOverride: effort,
+                maximumResults: 1),
+            in: catalog)
+        let verifiedCandidates = (explicitCapability == nil || modelOverride != nil)
+            ? candidates
+            : candidates.filter { candidate in
+                candidate.modelID != nil && candidate.reasons.contains {
+                    $0.contains("Catalog metadata matches")
+                }
+            }
+        guard let candidate = verifiedCandidates.first else {
+            throw VoiceAgentCapabilitySelectionError.noVerifiedCandidate(capability)
+        }
+
+        var resolved = arguments
+        let destination = (arguments["destination"] as? String)?.lowercased()
+        resolved["agent"] = destination == "terminal"
+            ? candidate.provider.rawValue
+            : candidate.chatQuery
+        if let effort = candidate.effort { resolved["effort"] = effort }
+        resolved["selected_provider"] = candidate.provider.rawValue
+        if let modelID = candidate.modelID { resolved["selected_model"] = modelID }
+        resolved["selection_reasons"] = candidate.reasons
+        return resolved
+    }
+
+    private static func nonEmpty(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
 }
 
 enum AgentCapabilitySelector {

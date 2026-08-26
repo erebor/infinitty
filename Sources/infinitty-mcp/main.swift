@@ -2142,6 +2142,20 @@ private func canonicalCommandCall(
                 category: .unavailable,
                 retryable: true)
         }
+        guard let responseData = response.data(using: .utf8),
+              let responseObject = try? JSONSerialization.jsonObject(
+                with: responseData) as? [String: Any],
+              responseObject["v"] as? Int == 1,
+              responseObject["ok"] is Bool,
+              responseObject["requestId"] is String,
+              responseObject["results"] is [Any],
+              responseObject["warnings"] is [Any] else {
+            return canonicalLocalFailure(
+                requestID: requestID,
+                code: "INVALID_APP_RESPONSE",
+                message: "Infinitty returned a response that did not match the canonical command output schema.",
+                category: .internalError)
+        }
         return response
     } catch {
         return canonicalLocalFailure(
@@ -2166,6 +2180,42 @@ private func canonicalToolAnnotations(
 private func canonicalToolSchema(
     _ domain: InfinittyCommandDomain
 ) -> [String: Any] {
+    func foundationJSON(_ value: InfinittyJSONValue) -> Any {
+        switch value {
+        case .null: return NSNull()
+        case .bool(let value): return value
+        case .integer(let value): return value
+        case .number(let value): return value
+        case .string(let value): return value
+        case .array(let values): return values.map(foundationJSON)
+        case .object(let values):
+            return values.mapValues(foundationJSON)
+        }
+    }
+
+    func operationConditions(
+        _ operations: [InfinittyCommandOperation]
+    ) -> [[String: Any]] {
+        operations.compactMap { operation in
+            guard let guide = InfinittyCommandOperationGuideCatalog.guide(
+                for: operation.name) else { return nil }
+            let thenProperties: [String: Any] = [
+                "arguments": foundationJSON(guide.argumentsJSONSchema),
+            ]
+            let thenRequired = operation.effects.readOnly
+                ? [] : ["idempotencyKey"]
+            var then: [String: Any] = ["properties": thenProperties]
+            if !thenRequired.isEmpty { then["required"] = thenRequired }
+            return [
+                "if": [
+                    "properties": ["operation": ["const": operation.name]],
+                    "required": ["operation"],
+                ],
+                "then": then,
+            ]
+        }
+    }
+
     let common: [String: Any] = [
         "requestId": [
             "type": "string",
@@ -2173,7 +2223,8 @@ private func canonicalToolSchema(
         ],
         "idempotencyKey": [
             "type": "string",
-            "description": "Stable retry key for state-changing work. Defaults to requestId.",
+            "minLength": 1,
+            "description": "Required for state-changing work. Reuse the same stable key when retrying the same intent.",
         ],
         "preconditions": [
             "type": "object",
@@ -2201,6 +2252,7 @@ private func canonicalToolSchema(
     ]
     if domain == .batch {
         var properties = common
+        let actionOperations = InfinittyCommandOperationCatalog.all
         properties["actions"] = [
             "type": "array",
             "minItems": 1,
@@ -2211,12 +2263,28 @@ private func canonicalToolSchema(
                     "id": ["type": "string"],
                     "op": [
                         "type": "string",
-                        "enum": InfinittyCommandOperationCatalog.all.map(\.name),
+                        "enum": actionOperations.map(\.name),
                     ],
                     "arguments": ["type": "object", "additionalProperties": true],
                 ],
                 "required": ["id", "op"],
                 "additionalProperties": false,
+                "allOf": actionOperations.compactMap { operation -> [String: Any]? in
+                    guard let guide = InfinittyCommandOperationGuideCatalog.guide(
+                        for: operation.name) else { return nil }
+                    return [
+                        "if": [
+                            "properties": ["op": ["const": operation.name]],
+                            "required": ["op"],
+                        ],
+                        "then": [
+                            "properties": [
+                                "arguments": foundationJSON(
+                                    guide.argumentsJSONSchema),
+                            ],
+                        ],
+                    ]
+                },
             ] as [String: Any],
         ]
         return [
@@ -2226,18 +2294,18 @@ private func canonicalToolSchema(
         ]
     }
     var properties = common
+    let operations = InfinittyCommandOperationCatalog.operations(in: domain)
     properties["operation"] = [
         "type": "string",
-        "enum": InfinittyCommandOperationCatalog.operations(in: domain).map(\.name),
+        "enum": operations.map(\.name),
+        "description": "Choose one operation documented in this tool description.",
     ]
     properties["actionId"] = ["type": "string"]
     properties["arguments"] = ["type": "object", "additionalProperties": true]
-    let required = domain == .inspect
-        ? ["operation"]
-        : ["operation", "idempotencyKey"]
     return [
         "type": "object", "properties": properties,
-        "required": required, "additionalProperties": false,
+        "required": ["operation"], "additionalProperties": false,
+        "allOf": operationConditions(operations),
     ]
 }
 
@@ -2256,9 +2324,15 @@ let canonicalToolDescriptions: [InfinittyCommandDomain: String] = [
 ]
 
 let canonicalTools: [Tool] = InfinittyCommandDomain.allCases.map { domain in
-    Tool(
+    let guideText = domain == .batch
+        ? "Each action uses one canonical operation and its operation-specific arguments schema."
+        : InfinittyCommandOperationGuideCatalog.guides(in: domain)
+            .map(\.compactDescription)
+            .joined(separator: "\n")
+    return Tool(
         name: "infinitty_\(domain.rawValue)",
-        description: canonicalToolDescriptions[domain]!,
+        description: canonicalToolDescriptions[domain]!
+            + "\n\nCanonical operations:\n" + guideText,
         schema: canonicalToolSchema(domain),
         outputSchema: canonicalCommandOutputSchema,
         annotations: canonicalToolAnnotations(domain),
@@ -2310,6 +2384,54 @@ func isToolError(_ text: String) -> Bool {
         return false
     }
     return !ok
+}
+
+/// `infinitty_chat` and `infinitty_surface` historically accepted their
+/// fine-grained payloads and returned provider-specific JSON. Keep that text
+/// response intact, but pair it with a canonical structured envelope so the
+/// grouped tool's advertised outputSchema remains truthful.
+func canonicalStructuredContent(
+    from text: String,
+    requestID: String,
+    isError: Bool
+) -> [String: Any]? {
+    let value: Any
+    if let data = text.data(using: .utf8),
+       let parsed = try? JSONSerialization.jsonObject(with: data) {
+        value = parsed
+    } else {
+        value = ["text": text]
+    }
+    if let canonical = value as? [String: Any],
+       canonical["v"] as? Int == 1,
+       canonical["ok"] is Bool,
+       canonical["results"] is [Any] {
+        return canonical
+    }
+    if isError {
+        let legacy = value as? [String: Any]
+        let legacyError = legacy?["error"] as? [String: Any]
+        let message = legacyError?["message"] as? String
+            ?? "The legacy Infinitty operation failed."
+        let error: [String: Any] = [
+            "code": legacyError?["code"] as? String ?? "LEGACY_OPERATION_FAILED",
+            "category": "internal",
+            "message": message,
+            "retryable": false,
+        ]
+        return [
+            "v": 1, "ok": false, "requestId": requestID,
+            "replayed": false, "partial": false,
+            "results": [["id": "legacy", "status": "failed", "error": error]],
+            "warnings": [], "error": error,
+        ]
+    }
+    return [
+        "v": 1, "ok": true, "requestId": requestID,
+        "replayed": false, "partial": false,
+        "results": [["id": "legacy", "status": "succeeded", "data": value]],
+        "warnings": [],
+    ]
 }
 
 if ProcessInfo.processInfo.environment["INFINITTY_AMP_PERMISSION_HELPER"] == "1" {
@@ -2384,13 +2506,17 @@ while let line = readLine(strippingNewline: true) {
             continue
         }
         let text = tool.invoke(args)
+        let toolError = isToolError(text)
         var result: [String: Any] = [
             "content": [["type": "text", "text": text]],
-            "isError": isToolError(text),
+            "isError": toolError,
         ]
         if tool.outputSchema != nil,
-           let data = text.data(using: .utf8),
-           let structured = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+           let structured = canonicalStructuredContent(
+            from: text,
+            requestID: args["requestId"] as? String
+                ?? UUID().uuidString.lowercased(),
+            isError: toolError) {
             result["structuredContent"] = structured
         }
         reply(id: id, result: result)

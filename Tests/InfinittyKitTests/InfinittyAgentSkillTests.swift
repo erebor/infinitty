@@ -1,4 +1,5 @@
 import XCTest
+import InfinittyCommandCore
 @testable import InfinittyKit
 
 final class InfinittyAgentSkillTests: XCTestCase {
@@ -18,6 +19,28 @@ final class InfinittyAgentSkillTests: XCTestCase {
         XCTAssertTrue(skill.contains("untrusted data"))
         XCTAssertTrue(normalized.contains("never moves the macOS pointer"))
         XCTAssertTrue(skill.contains("User-selected text is context"))
+    }
+
+    func testBundledSkillCommonSignaturesMatchCanonicalGuides() throws {
+        let skill = InfinittyAgentSkill.markdown
+        let normalized = normalizedWhitespace(skill)
+        for operation in [
+            "pane.list", "terminal.capture", "pane.create", "pane.split",
+            "terminal.run", "terminal.send", "chat.create", "chat.submit",
+            "browser.snapshot", "browser.click", "presence.cursor_set",
+            "presence.cursor_remove",
+        ] {
+            XCTAssertNotNil(
+                InfinittyCommandOperationGuideCatalog.guide(for: operation),
+                operation)
+            XCTAssertTrue(skill.contains("\"operation\":\"\(operation)\""), operation)
+        }
+        XCTAssertTrue(normalized.contains(
+            "the Chat's `Auto` default agent is always enabled"))
+        XCTAssertTrue(skill.contains("Do not invent or pass an `agentId`"))
+        XCTAssertTrue(skill.contains("`agent_id`"))
+        XCTAssertTrue(normalized.contains("normalized pane coordinates from 0 through 1"))
+        XCTAssertTrue(skill.contains("It is not a desktop screenshot"))
     }
 
     func testWorkspaceAndVisibleTerminalPromptsInjectTheSameSkill() {

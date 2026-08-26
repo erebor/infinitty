@@ -60,6 +60,8 @@ public enum MCPConfiguration {
     static let ownershipIdentifier = "com.jasonkneen.infinitty"
     private static let codexOwnershipComment =
         "# Managed by Infinitty (com.jasonkneen.infinitty)"
+    private static let claudeHookOwnershipPrefix =
+        "\(ownershipEnvironmentKey)=\(shellQuoted(ownershipIdentifier)) "
     private static let mutationLock = NSLock()
     static let claudePermissionPromptToolName =
         "mcp__infinitty__infinitty_permission_prompt"
@@ -538,7 +540,7 @@ public enum MCPConfiguration {
             let hook: [String: Any] = [
                 "hooks": [[
                     "type": "command",
-                    "command": commandPath,
+                    "command": managedClaudeHookCommand(commandPath),
                 ] as [String: Any]],
             ]
             var entries: [Any]
@@ -555,6 +557,8 @@ public enum MCPConfiguration {
                         guard let command = (rawHook as? [String: Any])?["command"]
                                 as? String else { return true }
                         return !isOwnedClaudeHookCommand(command)
+                            && !isLegacyClaudeHookCommand(
+                                command, expectedPath: commandPath)
                     }
                     guard !retained.isEmpty else { return nil }
                     var updated = entry
@@ -666,13 +670,28 @@ public enum MCPConfiguration {
     }
 
     private static func isOwnedClaudeHookCommand(_ command: String) -> Bool {
-        let url = URL(fileURLWithPath: command)
-        guard url.deletingLastPathComponent().lastPathComponent
-                == "shell-integration" else { return false }
-        return url.lastPathComponent
-            == "infinitty-agent-context-session-start.sh"
-            || url.lastPathComponent
-                == "infinitty-agent-context-user-prompt-submit.sh"
+        guard command.hasPrefix(claudeHookOwnershipPrefix) else { return false }
+        let script = String(command.dropFirst(claudeHookOwnershipPrefix.count))
+        let path = unquotedShellPath(script)
+        return !path.isEmpty && script == shellQuoted(path)
+    }
+
+    private static func managedClaudeHookCommand(_ commandPath: String) -> String {
+        claudeHookOwnershipPrefix + shellQuoted(commandPath)
+    }
+
+    private static func isLegacyClaudeHookCommand(
+        _ command: String, expectedPath: String
+    ) -> Bool {
+        canonicalPath(command) == canonicalPath(expectedPath)
+    }
+
+    private static func unquotedShellPath(_ value: String) -> String {
+        guard value.count >= 2, value.first == "'", value.last == "'" else {
+            return ""
+        }
+        return String(value.dropFirst().dropLast())
+            .replacingOccurrences(of: "'\\''", with: "'")
     }
 
     static func mergedClaudeMCPJSON(
@@ -1035,20 +1054,41 @@ public enum MCPConfiguration {
             .standardizedFileURL.path
     }
 
-    private static func withConfigurationLock<T>(
+    private static func shellQuoted(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func withConfigurationLock(
         url: URL,
-        operation: () -> T
-    ) -> T {
+        operation: () -> Bool
+    ) -> Bool {
         mutationLock.lock()
         defer { mutationLock.unlock() }
         let lockPath = url.path + ".infinitty.lock"
-        let descriptor = open(lockPath, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
-        guard descriptor >= 0 else { return operation() }
-        defer {
-            _ = flock(descriptor, LOCK_UN)
-            close(descriptor)
+        return executeWithConfigurationLock(
+            openDescriptor: {
+                open(lockPath, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+            },
+            acquireLock: { flock($0, LOCK_EX) },
+            releaseDescriptor: {
+                _ = flock($0, LOCK_UN)
+                close($0)
+            },
+            operation: operation)
+    }
+
+    static func executeWithConfigurationLock(
+        openDescriptor: () -> Int32,
+        acquireLock: (Int32) -> Int32,
+        releaseDescriptor: (Int32) -> Void,
+        operation: () -> Bool
+    ) -> Bool {
+        let descriptor = openDescriptor()
+        guard descriptor >= 0 else { return false }
+        defer { releaseDescriptor(descriptor) }
+        guard acquireLock(descriptor) == 0 else {
+            return false
         }
-        _ = flock(descriptor, LOCK_EX)
         return operation()
     }
 }

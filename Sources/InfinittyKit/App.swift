@@ -652,8 +652,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         if settings == nil {
             let apply: (AppConfig) -> Void = { [weak self] newConfig in
                 guard let self else { return }
-                try? newConfig.saveAll() // writes infinitty.conf + settings.conf
-                self.reloadConfig() // instant apply; also re-arms the watcher
+                do {
+                    try newConfig.saveAll() // writes infinitty.conf + settings.conf
+                    self.reloadConfig() // instant apply; also re-arms the watcher
+                } catch {
+                    PaneLog.log("ERROR settings save failed; keeping active config: \(error)")
+                }
             }
             // The ShadKit settings are opt-in until they have been looked
             // at in the real window; both take the same config and callback.
@@ -7514,6 +7518,37 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
         let continueOnError = typedRequest.execution?.failureMode == .continue
         let dryRun = typedRequest.execution?.dryRun == true
+        if !dryRun {
+            let approvalBoundary = actions.lazy.compactMap { action -> String? in
+                let operation = (action["op"] as? String ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                var arguments = action["arguments"] as? [String: Any] ?? [:]
+                for (key, value) in action
+                where !["id", "op", "arguments"].contains(key) {
+                    arguments[key] = value
+                }
+                if operation == "system.settings_set",
+                   self.canonicalSensitiveSettingKeys(in: arguments).isEmpty == false {
+                    return "\(operation) changes authorization policy and requires a trusted user in Settings."
+                }
+                if InfinittyCommandOperationCatalog.operation(named: operation)?
+                    .effects.requiresApproval == true,
+                   ProviderPermissionPolicy.mode.automaticDecision == nil {
+                    return "\(operation) requires explicit user approval."
+                }
+                return nil
+            }.first
+            if let approvalBoundary {
+                return canonicalCommandResponse(
+                    requestID: requestID, revision: currentAppCommandRevision(),
+                    results: [], partial: false,
+                    error: canonicalError(
+                        code: "APPROVAL_REQUIRED", category: "permission",
+                        message: approvalBoundary,
+                        remediation: "Approve the action through a trusted Infinitty user interface, then retry."))
+            }
+        }
         var results: [[String: Any]] = []
         var topError: [String: Any]?
         var changed = false
@@ -7533,14 +7568,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             if dryRun {
                 execution = validateCanonicalAction(
                     operation: operation, arguments: arguments)
-            } else if InfinittyCommandOperationCatalog.operation(named: operation)?
-                .effects.requiresApproval == true,
-                ProviderPermissionPolicy.mode.automaticDecision == nil
-            {
-                execution = (nil, canonicalError(
-                    code: "APPROVAL_REQUIRED", category: "permission",
-                    message: "\(operation) requires explicit user approval.",
-                    remediation: "Approve this action in an Infinitty Chat or use an auto-approved permission mode."), false)
             } else {
                 execution = executeCanonicalAction(
                     operation: operation, arguments: arguments)
@@ -7568,7 +7595,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             requestID: requestID, revision: revision, results: results,
             partial: partial, error: topError)
         if let idempotencyKey = request["idempotencyKey"] as? String,
-           !idempotencyKey.isEmpty {
+           !idempotencyKey.isEmpty,
+           topError?["code"] as? String != "APPROVAL_REQUIRED" {
             cacheCanonicalResponse(
                 response, fingerprint: fingerprint, key: idempotencyKey)
         }
@@ -7596,6 +7624,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 code: "MISSING_FIELD", category: "validation",
                 message: "\(field) is required for \(operation).", field: field,
                 remediation: "Inspect current state and pass its stable identifier."), false)
+        }
+
+        if let reason = canonicalUnavailableOperationReasons[operation] {
+            return (nil, canonicalError(
+                code: "OPERATION_UNAVAILABLE", category: "state",
+                message: reason, field: "op",
+                remediation: "Use an advertised capability or the visible UI control."), false)
         }
 
         switch operation {
@@ -8064,6 +8099,142 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 return missing("paneId")
             }
             return legacy("exit-code \(pane)", changed: false)
+        case "browser.list", "browser.snapshot", "browser.screenshot",
+             "browser.open", "browser.navigate", "browser.click", "browser.type",
+             "browser.press", "browser.scroll":
+            let browserOperation: String
+            switch operation {
+            case "browser.list": browserOperation = "list"
+            case "browser.snapshot": browserOperation = "snapshot"
+            case "browser.screenshot": browserOperation = "screenshot"
+            default: browserOperation = String(operation.dropFirst("browser.".count))
+            }
+            return canonicalControllerExecution(
+                canonicalControllerRequest(
+                    arguments, operation: browserOperation,
+                    handler: handleBrowserControl),
+                changed: !["browser.list", "browser.snapshot", "browser.screenshot"]
+                    .contains(operation))
+        case "chat.list", "chat.snapshot", "chat.create", "chat.submit",
+             "chat.new_thread", "chat.focus", "chat.close", "chat.cancel",
+             "chat.select_thread", "chat.rename", "chat.workspace_set":
+            let chatOperation: String
+            switch operation {
+            case "chat.list": chatOperation = "list"
+            case "chat.snapshot": chatOperation = "snapshot"
+            case "chat.workspace_set": chatOperation = "set_workspace"
+            default: chatOperation = String(operation.dropFirst("chat.".count))
+            }
+            return canonicalControllerExecution(
+                canonicalControllerRequest(
+                    arguments, operation: chatOperation,
+                    handler: handleChatControl),
+                changed: !["chat.list", "chat.snapshot"].contains(operation))
+        case "chat.model_set", "chat.effort_set":
+            guard let chatID = requiredHandle(["chatId", "chat"]) else {
+                return missing("chatId")
+            }
+            let field = operation == "chat.effort_set" ? "effort" : "model"
+            guard let value = arguments[field] as? String, !value.isEmpty else {
+                return missing(field)
+            }
+            return onMain { () -> CanonicalActionExecution in
+                guard let record = self.chatRecord(withID: chatID),
+                      let controller = record.controller else {
+                    return self.canonicalResourceNotFound("chat", id: chatID)
+                }
+                let changed: Bool
+                if operation == "chat.effort_set" {
+                    changed = controller.setChatEffort(value)
+                } else {
+                    changed = controller.setChatModel(value)
+                }
+                guard changed else {
+                    return (nil, self.canonicalError(
+                        code: "CHAT_OPTION_NOT_FOUND", category: "validation",
+                        message: "No Chat \(field) matches \(value).", field: field), false)
+                }
+                record.configuredModel = operation == "chat.model_set"
+                    ? value : record.configuredModel
+                return (self.chatControlState(record), nil, true)
+            } ?? (nil, canonicalTimeoutError(), false)
+        case "channel.snapshot", "channel.context", "channel.register",
+             "channel.unregister", "channel.link", "channel.role_assign",
+             "channel.post", "channel.propose", "channel.apply",
+             "channel.audit_export", "channel.audit_query", "channel.audit_verify":
+            return canonicalChannelExecution(operation: operation, arguments: arguments)
+        case "workspace.snapshot":
+            return onMain {
+                self.canonicalWorkspaceSnapshot(arguments)
+            } ?? (nil, canonicalTimeoutError(), false)
+        case "workspace.todos_get":
+            guard let paneID = requiredHandle(["paneId", "pane"]) else {
+                return missing("paneId")
+            }
+            guard let session = onMain({ self.canonicalTerminalSession(withHandle: paneID) })
+                    ?? nil else {
+                return canonicalResourceNotFound("terminal pane", id: paneID)
+            }
+            return canonicalLegacyExecution(
+                handleAppRequest("todos \(session.id)"), changed: false)
+        case "workspace.todos_set":
+            guard let paneID = requiredHandle(["paneId", "pane"]) else {
+                return missing("paneId")
+            }
+            guard let todos = arguments["todos"],
+                  JSONSerialization.isValidJSONObject(todos),
+                  let data = try? JSONSerialization.data(withJSONObject: todos),
+                  let json = String(data: data, encoding: .utf8) else {
+                return missing("todos")
+            }
+            guard let session = onMain({ self.canonicalTerminalSession(withHandle: paneID) })
+                    ?? nil else {
+                return canonicalResourceNotFound("terminal pane", id: paneID)
+            }
+            return canonicalLegacyExecution(
+                handleAppRequest("todos \(session.id) \(json)"), changed: true)
+        case "workspace.sidebar_visibility_set", "workspace.page_select",
+             "workspace.folder_open", "workspace.diff_mode_set",
+             "workspace.stage", "workspace.unstage", "workspace.stage_all",
+             "workspace.commit", "workspace.branch_checkout",
+             "workspace.file_create":
+            return canonicalWorkspaceMutation(operation, arguments: arguments)
+        case "surface.list":
+            return (onMain { self.canonicalSurfaceSnapshot() } ?? [], nil, false)
+        case "surface.present":
+            guard let paneID = requiredHandle(["paneId", "pane", "anchorPaneId"]) else {
+                return missing("paneId")
+            }
+            guard let session = onMain({ self.canonicalTerminalSession(withHandle: paneID) })
+                    ?? nil else {
+                return canonicalResourceNotFound("terminal pane", id: paneID)
+            }
+            var payload = arguments
+            ["paneId", "pane", "anchorPaneId"].forEach { payload.removeValue(forKey: $0) }
+            guard let data = try? JSONSerialization.data(withJSONObject: payload),
+                  let json = String(data: data, encoding: .utf8) else {
+                return (nil, canonicalError(
+                    code: "INVALID_SURFACE", category: "validation",
+                    message: "Surface arguments could not be encoded."), false)
+            }
+            switch AgentSurfaceRequest.parse(json) {
+            case .failure(let error):
+                return (nil, canonicalError(
+                    code: "INVALID_SURFACE", category: "validation",
+                    message: error.message), false)
+            case .success(let request):
+                let result = onMain { self.openSurfacePanel(request, for: session) }
+                guard let result, !result.hasPrefix("error:") else {
+                    return canonicalLegacyExecution(result ?? "error: surface unavailable", changed: false)
+                }
+                return (["surfaceId": result], nil, true)
+            }
+        case "surface.close":
+            guard let surfaceID = requiredHandle(["surfaceId", "surface"]) else {
+                return missing("surfaceId")
+            }
+            return canonicalLegacyExecution(
+                handleAppRequest("surface-close \(surfaceID)"), changed: true)
         case "presence.activity", "presence.activity_show":
             guard let text = arguments["text"] as? String else { return missing("text") }
             return legacy("activity \(text)", changed: true)
@@ -8374,19 +8545,40 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     func handleCanonicalRequestForTesting(
         _ request: InfinittyCommandRequest
     ) throws -> [String: Any] {
-        let encoded = try InfinittyCommandCodec.encodeRequestBase64URL(request)
-        let response = handleCanonicalAppCommand(encoded)
+        let response = try dispatchCanonicalCommand(request)
         let data = Data(response.utf8)
         return try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
+    }
+
+    func dispatchCanonicalCommand(_ request: InfinittyCommandRequest) throws -> String {
+        let encoded = try InfinittyCommandCodec.encodeRequestBase64URL(request)
+        return handleCanonicalAppCommand(encoded)
     }
 
     func canonicalWindowIDForTesting(_ tokens: [NSObject]) -> String {
         canonicalWindowID(forTabKeys: tokens.map(ObjectIdentifier.init))
     }
 
+    func canonicalOperationClassificationForTesting(
+        _ operation: String
+    ) -> [String: Any] {
+        if canonicalHandledOperationNames.contains(operation) {
+            return ["classification": "handled"]
+        }
+        if let reason = canonicalUnavailableOperationReasons[operation] {
+            return ["classification": "unavailable", "reason": reason]
+        }
+        return ["classification": "unknown"]
+    }
+
     private func validateCanonicalAction(
         operation: String, arguments: [String: Any]
     ) -> CanonicalActionExecution {
+        if let reason = canonicalUnavailableOperationReasons[operation] {
+            return (nil, canonicalError(
+                code: "OPERATION_UNAVAILABLE", category: "state",
+                message: reason, field: "op"), false)
+        }
         guard canonicalHandledOperationNames.contains(operation) else {
             return (nil, canonicalError(
                 code: "UNKNOWN_OPERATION", category: "validation",
@@ -8492,6 +8684,102 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             }
             if operation == "terminal.send", arguments["text"] as? String == nil {
                 return missing("text")
+            }
+        case "browser.list": break
+        case "browser.open":
+            if let raw = arguments["url"] as? String,
+               URL(string: raw)?.scheme == nil {
+                return (nil, canonicalError(
+                    code: "INVALID_URL", category: "validation",
+                    message: "url must be absolute or browser-normalizable.", field: "url"), false)
+            }
+        case "browser.snapshot", "browser.screenshot", "browser.navigate",
+             "browser.click", "browser.type", "browser.press", "browser.scroll":
+            guard let browserID = string(["browserId", "browser"]) else {
+                return missing("browserId")
+            }
+            guard onMain({ self.browserRecord(withID: browserID) != nil }) == true else {
+                return canonicalResourceNotFound("browser", id: browserID)
+            }
+            if operation == "browser.navigate", arguments["url"] as? String == nil {
+                return missing("url")
+            }
+        case "chat.list": break
+        case "chat.create":
+            if let workspace = arguments["workspace"] as? String {
+                var directory: ObjCBool = false
+                guard FileManager.default.fileExists(
+                    atPath: workspace, isDirectory: &directory), directory.boolValue else {
+                    return (nil, canonicalError(
+                        code: "INVALID_WORKSPACE", category: "validation",
+                        message: "workspace must be an existing directory.",
+                        field: "workspace"), false)
+                }
+            }
+        case "chat.snapshot", "chat.submit", "chat.new_thread", "chat.focus",
+             "chat.close", "chat.cancel", "chat.select_thread", "chat.rename",
+             "chat.workspace_set", "chat.provider_set", "chat.model_set",
+             "chat.effort_set":
+            guard let chatID = string(["chatId", "chat"]) else { return missing("chatId") }
+            guard onMain({ self.chatRecord(withID: chatID) != nil }) == true else {
+                return canonicalResourceNotFound("chat", id: chatID)
+            }
+        case "channel.snapshot", "channel.context", "channel.register",
+             "channel.unregister", "channel.link", "channel.role_assign",
+             "channel.post", "channel.propose", "channel.apply",
+             "channel.audit_export", "channel.audit_query", "channel.audit_verify":
+            if operation == "channel.audit_verify",
+               string(["exportId", "exportID"]) == nil { return missing("exportId") }
+        case "workspace.snapshot":
+            guard (onMain({ self.canonicalWorkspaceRoot(arguments) }) ?? nil) != nil else {
+                return canonicalResourceNotFound("workspace", id: "current")
+            }
+        case "workspace.todos_get", "workspace.todos_set":
+            guard let paneID = string(["paneId", "pane"]) else { return missing("paneId") }
+            guard (onMain({ self.canonicalTerminalSession(withHandle: paneID) }) ?? nil) != nil else {
+                return canonicalResourceNotFound("terminal pane", id: paneID)
+            }
+            if operation == "workspace.todos_set", arguments["todos"] == nil {
+                return missing("todos")
+            }
+        case "workspace.sidebar_visibility_set":
+            guard let value = (arguments["visibility"] as? String)?.lowercased(),
+                  ["shown", "show", "hidden", "hide", "toggle"].contains(value) else {
+                return missing("visibility")
+            }
+        case "workspace.page_select", "workspace.folder_open",
+             "workspace.diff_mode_set", "workspace.stage", "workspace.unstage",
+             "workspace.stage_all", "workspace.commit", "workspace.branch_checkout",
+             "workspace.file_create":
+            guard (onMain({ self.canonicalWorkspaceRoot(arguments) }) ?? nil) != nil else {
+                return canonicalResourceNotFound("workspace", id: "current")
+            }
+        case "surface.list": break
+        case "surface.present":
+            guard let paneID = string(["paneId", "pane", "anchorPaneId"]) else {
+                return missing("paneId")
+            }
+            guard (onMain({ self.canonicalTerminalSession(withHandle: paneID) }) ?? nil) != nil else {
+                return canonicalResourceNotFound("terminal pane", id: paneID)
+            }
+            var payload = arguments
+            ["paneId", "pane", "anchorPaneId"].forEach { payload.removeValue(forKey: $0) }
+            guard let data = try? JSONSerialization.data(withJSONObject: payload),
+                  let json = String(data: data, encoding: .utf8),
+                  case .success = AgentSurfaceRequest.parse(json) else {
+                return (nil, canonicalError(
+                    code: "INVALID_SURFACE", category: "validation",
+                    message: "Surface arguments are invalid."), false)
+            }
+        case "surface.close":
+            guard let surfaceID = string(["surfaceId", "surface"]) else {
+                return missing("surfaceId")
+            }
+            guard onMain({ self.surfaceWindows[surfaceID] != nil
+                || self.utilityPanels.values.flatMap({ $0 }).contains(where: {
+                    $0.ledgerID == surfaceID && $0.surface != nil
+                }) }) == true else {
+                return canonicalResourceNotFound("surface", id: surfaceID)
             }
         case "quick_terminal.visibility_set":
             let value = (arguments["visibility"] as? String ?? "toggle").lowercased()
@@ -8612,6 +8900,335 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             return (value, nil, changed)
         }
         return (text, nil, changed)
+    }
+
+    private func canonicalControllerRequest(
+        _ arguments: [String: Any], operation: String,
+        handler: (String) -> String
+    ) -> String {
+        var payload = arguments
+        payload["v"] = 1
+        payload["op"] = operation
+        guard let encoded = BrowserControlCodec.encode(payload) else {
+            return BrowserControlCodec.response(
+                error: "invalid_request", message: "Arguments could not be encoded.")
+        }
+        return handler(encoded)
+    }
+
+    private func canonicalControllerExecution(
+        _ response: String, changed: Bool
+    ) -> CanonicalActionExecution {
+        guard let data = response.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return canonicalLegacyExecution(response, changed: changed) }
+        if object["ok"] as? Bool == false {
+            let error = object["error"] as? [String: Any] ?? [:]
+            return (nil, canonicalError(
+                code: (error["code"] as? String ?? "CONTROLLER_FAILED").uppercased(),
+                category: "state",
+                message: error["message"] as? String ?? "The controller operation failed."), false)
+        }
+        return (object["result"] ?? object, nil, changed)
+    }
+
+    private func canonicalChannelExecution(
+        operation: String, arguments: [String: Any]
+    ) -> CanonicalActionExecution {
+        if operation == "channel.audit_query" || operation == "channel.audit_verify"
+            || operation == "channel.audit_export" {
+            let request: CollaborationAuditControlRequest
+            if operation == "channel.audit_verify" {
+                guard let exportID = (arguments["exportId"] as? String)
+                    ?? (arguments["exportID"] as? String) else {
+                    return missingCanonicalField("exportId", operation: operation)
+                }
+                request = CollaborationAuditControlRequest(op: .verify, exportID: exportID)
+            } else if operation == "channel.audit_export" {
+                request = CollaborationAuditControlRequest(op: .export)
+            } else {
+                let parser = ISO8601DateFormatter()
+                let query = CollaborationAuditQuery(
+                    cursor: arguments["cursor"] as? String,
+                    channelID: arguments["channelId"] as? String,
+                    actorID: arguments["actorId"] as? String,
+                    eventKinds: arguments["eventKinds"] as? [String] ?? [],
+                    from: (arguments["from"] as? String).flatMap(parser.date),
+                    through: (arguments["through"] as? String).flatMap(parser.date),
+                    limit: arguments["limit"] as? Int ?? 100)
+                request = CollaborationAuditControlRequest(op: .query, query: query)
+            }
+            guard let encoded = CollaborationAuditControlCodec.encode(request) else {
+                return (nil, canonicalError(
+                    code: "AUDIT_ENCODE_FAILED", category: "validation",
+                    message: "Audit arguments could not be encoded."), false)
+            }
+            return canonicalControllerExecution(
+                collaborationCoordinator.executeAudit(encoded),
+                changed: operation == "channel.audit_export")
+        }
+
+        if operation == "channel.post" || operation == "channel.role_assign" {
+            let panelOperation = operation == "channel.post"
+                ? "post_message" : "assign_role"
+            return canonicalControllerExecution(
+                canonicalControllerRequest(
+                    arguments, operation: panelOperation,
+                    handler: handleChannelPanelControl), changed: true)
+        }
+
+        let mapped: CollaborationControlRequest.Operation
+        switch operation {
+        case "channel.snapshot", "channel.context": mapped = .snapshot
+        case "channel.register": mapped = .join
+        case "channel.unregister": mapped = .leave
+        case "channel.link": mapped = .link
+        case "channel.propose": mapped = .prepareProposal
+        case "channel.apply": mapped = .approveProposal
+        default:
+            return (nil, canonicalError(
+                code: "UNKNOWN_OPERATION", category: "validation",
+                message: "Unknown Channel operation \(operation)."), false)
+        }
+        var payload = arguments
+        payload["v"] = 1
+        payload["op"] = mapped.rawValue
+        if mapped != .snapshot, payload["actor"] == nil {
+            payload["actor"] = [
+                "id": "local-user:\(NSUserName())", "kind": "human",
+                "displayName": NSFullUserName().isEmpty ? NSUserName() : NSFullUserName(),
+            ]
+        }
+        if mapped != .snapshot, payload["idempotencyKey"] == nil {
+            payload["idempotencyKey"] = "canonical:\(UUID().uuidString.lowercased())"
+        }
+        do {
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            let request = try CollaborationJSON.decoder.decode(
+                CollaborationControlRequest.self, from: data)
+            guard let encoded = CollaborationControlCodec.encode(request) else {
+                throw NSError(domain: "InfinittyChannel", code: 1)
+            }
+            return canonicalControllerExecution(
+                handleCollaborationControl(encoded), changed: mapped != .snapshot)
+        } catch {
+            return (nil, canonicalError(
+                code: "INVALID_CHANNEL_ARGUMENTS", category: "validation",
+                message: error.localizedDescription), false)
+        }
+    }
+
+    private func canonicalWorkspaceController(
+        _ arguments: [String: Any]
+    ) -> CodeViewController? {
+        if let paneID = (arguments["paneId"] as? String)
+            ?? (arguments["workspacePaneId"] as? String),
+           let pane = controlPane(withHandle: paneID) as? UtilityPaneView {
+            return utilityRecord(forPane: pane)?.controller
+        }
+        guard let window = standardKeyWindow()
+                ?? NSApplication.shared.windows.first(where: {
+                    $0.tabbingIdentifier == "infinitty" && $0 !== quickTerminal.window
+                }) else { return nil }
+        return utilityRecord(.files, in: window)?.controller
+    }
+
+    private func canonicalWorkspaceRoot(
+        _ arguments: [String: Any]
+    ) -> (root: String, controller: CodeViewController?)? {
+        let controller = canonicalWorkspaceController(arguments)
+        let raw = (arguments["workspace"] as? String)
+            ?? (arguments["root"] as? String)
+            ?? controller?.connectedRootPath
+        guard let raw else { return nil }
+        let root = URL(fileURLWithPath: raw, isDirectory: true)
+            .resolvingSymlinksInPath().standardizedFileURL.path
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(
+            atPath: root, isDirectory: &isDirectory), isDirectory.boolValue else {
+            return nil
+        }
+        return (root, controller)
+    }
+
+    private func canonicalWorkspaceSnapshot(
+        _ arguments: [String: Any]
+    ) -> CanonicalActionExecution {
+        guard let resolved = canonicalWorkspaceRoot(arguments) else {
+            return (nil, canonicalError(
+                code: "WORKSPACE_NOT_FOUND", category: "not_found",
+                message: "No live Files workspace or valid workspace path was supplied."), false)
+        }
+        let repo = CodeGit.repoRoot(of: resolved.root)
+        var result: [String: Any] = [
+            "root": resolved.root,
+            "paneId": arguments["paneId"] ?? NSNull(),
+            "repository": repo ?? NSNull(),
+        ]
+        if let repo {
+            let status = CodeGit.status(in: repo)
+            result["git"] = [
+                "branch": status.branch as Any? ?? NSNull(),
+                "error": status.error as Any? ?? NSNull(),
+                "changes": status.changes.map {
+                    ["path": $0.path, "status": $0.label, "staged": $0.isStaged]
+                },
+            ] as [String: Any]
+        }
+        return (result, nil, false)
+    }
+
+    private func canonicalWorkspaceMutation(
+        _ operation: String, arguments: [String: Any]
+    ) -> CanonicalActionExecution {
+        if operation == "workspace.sidebar_visibility_set" {
+            guard let visibility = (arguments["visibility"] as? String)?.lowercased(),
+                  ["shown", "show", "hidden", "hide", "toggle"].contains(visibility)
+            else { return missingCanonicalField("visibility", operation: operation) }
+            let action = visibility == "shown" ? "show"
+                : (visibility == "hidden" ? "hide" : visibility)
+            return canonicalLegacyExecution(
+                handleAppRequest("sidebar \(action)"), changed: true)
+        }
+        guard let resolved = onMain({ self.canonicalWorkspaceRoot(arguments) }) ?? nil else {
+            return (nil, canonicalError(
+                code: "WORKSPACE_NOT_FOUND", category: "not_found",
+                message: "No live Files workspace or valid workspace path was supplied."), false)
+        }
+        let root = resolved.root
+        let controller = resolved.controller
+        switch operation {
+        case "workspace.page_select":
+            guard let page = arguments["page"] as? String else {
+                return missingCanonicalField("page", operation: operation)
+            }
+            let changed = onMain { controller?.selectPage(named: page) == true } ?? false
+            return changed
+                ? (["root": root, "page": page.lowercased()], nil, true)
+                : (nil, canonicalError(
+                    code: "INVALID_WORKSPACE_PAGE", category: "validation",
+                    message: "page must be files or changes.", field: "page"), false)
+        case "workspace.folder_open":
+            guard let path = arguments["path"] as? String else {
+                return missingCanonicalField("path", operation: operation)
+            }
+            let targetURL = path.hasPrefix("/")
+                ? URL(fileURLWithPath: path, isDirectory: true)
+                : URL(fileURLWithPath: root, isDirectory: true)
+                    .appendingPathComponent(path, isDirectory: true)
+            let target = targetURL
+                .resolvingSymlinksInPath().standardizedFileURL.path
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(
+                atPath: target, isDirectory: &isDirectory), isDirectory.boolValue else {
+                return (nil, canonicalError(
+                    code: "INVALID_DIRECTORY", category: "validation",
+                    message: "path must be an existing directory.", field: "path"), false)
+            }
+            _ = onMain { controller?.navigateToConnectedPath(target) }
+            return (["root": target], nil, target != root)
+        case "workspace.diff_mode_set":
+            guard let mode = (arguments["mode"] as? String)?.lowercased(),
+                  ["combined", "split", "side_by_side"].contains(mode) else {
+                return missingCanonicalField("mode", operation: operation)
+            }
+            _ = onMain { controller?.setDiffModeForTesting(mode == "combined" ? 0 : 1) }
+            return (["root": root, "mode": mode], nil, true)
+        default: break
+        }
+
+        if operation == "workspace.file_create" {
+            guard let relative = (arguments["path"] as? String)?.nilIfBlank else {
+                return missingCanonicalField("path", operation: operation)
+            }
+            let target = URL(fileURLWithPath: root, isDirectory: true)
+                .appendingPathComponent(relative).standardizedFileURL
+            let rootPrefix = root.hasSuffix("/") ? root : root + "/"
+            guard target.path.hasPrefix(rootPrefix),
+                  !FileManager.default.fileExists(atPath: target.path) else {
+                return (nil, canonicalError(
+                    code: "INVALID_FILE_PATH", category: "validation",
+                    message: "path must name a new file inside the workspace.",
+                    field: "path"), false)
+            }
+            do {
+                try FileManager.default.createDirectory(
+                    at: target.deletingLastPathComponent(),
+                    withIntermediateDirectories: true)
+                try (arguments["content"] as? String ?? "").write(
+                    to: target, atomically: true, encoding: .utf8)
+                _ = onMain { controller?.selectPage(named: "changes") }
+                return (["root": root, "path": target.path], nil, true)
+            } catch {
+                return (nil, canonicalError(
+                    code: "WORKSPACE_MUTATION_FAILED", category: "state",
+                    message: error.localizedDescription), false)
+            }
+        }
+
+        guard let repo = CodeGit.repoRoot(of: root) else {
+            return (nil, canonicalError(
+                code: "NOT_A_REPOSITORY", category: "state",
+                message: "The workspace is not inside a Git repository."), false)
+        }
+        let error: String?
+        switch operation {
+        case "workspace.stage", "workspace.unstage":
+            guard let path = arguments["path"] as? String, !path.isEmpty else {
+                return missingCanonicalField("path", operation: operation)
+            }
+            error = operation == "workspace.stage"
+                ? CodeGit.stage(in: repo, path: path)
+                : CodeGit.unstage(in: repo, path: path)
+        case "workspace.stage_all": error = CodeGit.stageAll(in: repo)
+        case "workspace.commit":
+            guard let message = (arguments["message"] as? String)?.nilIfBlank else {
+                return missingCanonicalField("message", operation: operation)
+            }
+            error = CodeGit.commit(in: repo, message: message)
+        case "workspace.branch_checkout":
+            guard let branch = (arguments["branch"] as? String)?.nilIfBlank else {
+                return missingCanonicalField("branch", operation: operation)
+            }
+            guard CodeGit.branches(in: repo).contains(branch) else {
+                return (nil, canonicalError(
+                    code: "BRANCH_NOT_FOUND", category: "not_found",
+                    message: "No local branch is named \(branch).", field: "branch"), false)
+            }
+            error = CodeGit.checkout(in: repo, branch: branch)
+        default:
+            return (nil, canonicalError(
+                code: "UNKNOWN_OPERATION", category: "validation",
+                message: "Unknown workspace operation \(operation)."), false)
+        }
+        guard let error else {
+            _ = onMain { controller?.selectPage(named: "changes") }
+            return (canonicalWorkspaceSnapshot(["workspace": root]).value, nil, true)
+        }
+        return (nil, canonicalError(
+            code: "WORKSPACE_MUTATION_FAILED", category: "state",
+            message: error), false)
+    }
+
+    private func canonicalSurfaceSnapshot() -> [[String: Any]] {
+        var values = surfaceWindows.map { id, window in
+            ["surfaceId": id, "title": window.title, "target": "window",
+             "visible": window.isVisible] as [String: Any]
+        }
+        for records in utilityPanels.values {
+            for record in records where record.surface != nil {
+                values.append([
+                    "surfaceId": record.ledgerID,
+                    "title": record.pane.paneHeader.title,
+                    "target": "split",
+                    "paneId": collaborationEndpoint(for: record.pane).id,
+                    "visible": record.pane.window?.isVisible == true,
+                ])
+            }
+        }
+        return values.sorted {
+            ($0["surfaceId"] as? String ?? "") < ($1["surfaceId"] as? String ?? "")
+        }
     }
 
     private func canonicalSemanticExecution(
@@ -8743,6 +9360,22 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         ]
     }
 
+    /// These settings define the authority available to model-driven callers.
+    /// The v1 command envelope has no trusted-user principal or signed approval
+    /// receipt, so canonical app-control must never change them directly.
+    private func canonicalSensitiveSettingKeys(
+        in arguments: [String: Any]
+    ) -> Set<String> {
+        let values = (arguments["values"] as? [String: Any])
+            ?? (arguments["settings"] as? [String: Any]) ?? [:]
+        let protected: Set<String> = [
+            "ai_permission_mode",
+            "ai_approval_timeout_action",
+            "mcp_auto_register",
+        ]
+        return protected.intersection(values.keys)
+    }
+
     private func applyCanonicalSettings(
         _ values: [String: Any], persist: Bool = true
     ) -> CanonicalActionExecution {
@@ -8855,6 +9488,23 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             "terminal.capture", "terminal.history", "terminal.last_output",
             "terminal.last_command", "terminal.exit_code", "terminal.send",
             "terminal.run", "terminal.cancel", "terminal.reset",
+            "browser.list", "browser.snapshot", "browser.screenshot",
+            "browser.open", "browser.navigate", "browser.click", "browser.type",
+            "browser.press", "browser.scroll",
+            "chat.list", "chat.snapshot", "chat.create", "chat.submit",
+            "chat.new_thread", "chat.focus", "chat.close", "chat.cancel",
+            "chat.select_thread", "chat.rename", "chat.workspace_set",
+            "chat.model_set", "chat.effort_set",
+            "channel.snapshot", "channel.audit_query", "channel.audit_verify",
+            "channel.context", "channel.register", "channel.unregister",
+            "channel.link", "channel.role_assign", "channel.post",
+            "channel.propose", "channel.apply", "channel.audit_export",
+            "workspace.snapshot", "workspace.todos_get", "workspace.todos_set",
+            "workspace.sidebar_visibility_set", "workspace.page_select",
+            "workspace.folder_open", "workspace.diff_mode_set",
+            "workspace.stage", "workspace.unstage", "workspace.stage_all",
+            "workspace.commit", "workspace.branch_checkout", "workspace.file_create",
+            "surface.list", "surface.present", "surface.close",
             "presence.cursor_set", "presence.cursor_remove",
             "presence.annotation_add", "presence.annotation_clear",
             "presence.activity_show",
@@ -8864,6 +9514,26 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             "system.app_quit", "system.settings_get", "system.settings_set",
             "system.pet_list", "system.pet_select", "system.pet_visibility_set",
             "system.pet_mode_set", "system.pet_scale_set",
+        ]
+    }
+
+    private var canonicalUnavailableOperationReasons: [String: String] {
+        [
+            "browser.back": "Browser history navigation has no versioned automation seam.",
+            "browser.forward": "Browser history navigation has no versioned automation seam.",
+            "browser.reload": "Browser reload has no versioned automation seam.",
+            "browser.stop": "Browser load cancellation has no versioned automation seam.",
+            "browser.viewport_set": "Browser viewport selection is currently UI-only.",
+            "browser.annotation_add": "Browser annotation editing is currently UI-only.",
+            "browser.annotation_update": "Browser annotation editing is currently UI-only.",
+            "browser.annotation_delete": "Browser annotation editing is currently UI-only.",
+            "browser.annotation_clear": "Browser annotation editing is currently UI-only.",
+            "browser.annotation_send": "Browser annotation handoff is currently UI-only.",
+            "browser.site_access_set": "Browser site-access mutation is currently UI-only.",
+            "chat.provider_set": "A live Chat cannot switch provider in place; provider selection is authoritative only when creating a new Chat.",
+            "workspace.refresh": "Files refresh has no non-interactive controller seam.",
+            "surface.update": "Agent surfaces are immutable after presentation.",
+            "event.poll": "App events are stream-only; the server has no bounded replay buffer.",
         ]
     }
 
@@ -9056,7 +9726,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             "v": 1, "ok": error == nil, "requestId": requestID,
             "replayed": false, "partial": partial,
             "revision": NSNumber(value: revision), "results": results,
-            "warnings": [] as [Any],
+            "warnings": [[
+                "code": "CANONICAL_REVISION_SCOPE",
+                "message": "revision advances for mutations completed through the canonical command dispatcher; unrelated UI changes are outside this counter.",
+            ]],
         ]
         if let error { object["error"] = error }
         let data = (try? JSONSerialization.data(
@@ -10092,6 +10765,20 @@ final class VoiceHub: ObservableObject {
         }
 
         controller.toolHandler = toolHandler
+        controller.canonicalCommandDispatch = { [weak delegate] request in
+            guard let delegate else {
+                return VoiceToolResultEnvelope.failure(
+                    tool: "infinitty_command", code: "app_unavailable",
+                    message: "Infinitty is shutting down.", category: "unavailable")
+            }
+            do {
+                return try delegate.dispatchCanonicalCommand(request)
+            } catch {
+                return VoiceToolResultEnvelope.failure(
+                    tool: "infinitty_command", code: "command_encoding_failed",
+                    message: error.localizedDescription, category: "internal")
+            }
+        }
         controller.contextProvider = { [weak delegate] in delegate?.voiceContextSnapshot() }
         controller.onStateChange = { [weak self] state in
             FloatingCursorManager.shared.updateVoiceState(

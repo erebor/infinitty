@@ -1,6 +1,7 @@
 import AVFoundation
 import AppKit
 import Foundation
+import InfinittyCommandCore
 
 // MARK: - Types
 
@@ -98,6 +99,78 @@ struct VoiceContextSnapshot: Codable {
   }
 }
 
+enum VoiceCanonicalCommandBridge {
+  static func request(from arguments: [String: Any]) throws -> InfinittyCommandRequest {
+    var payload = arguments
+    payload["v"] = payload["v"] ?? InfinittyCommandRequest.currentVersion
+    payload["requestId"] = payload["requestId"] ?? UUID().uuidString.lowercased()
+
+    if var actions = payload["actions"] as? [[String: Any]] {
+      for index in actions.indices {
+        actions[index]["id"] = actions[index]["id"] ?? "voice-action-\(index + 1)"
+        actions[index]["arguments"] = actions[index]["arguments"] ?? [String: Any]()
+      }
+      payload["actions"] = actions
+      let operations = actions.compactMap { action in
+        (action["op"] as? String).flatMap(InfinittyCommandOperationCatalog.operation(named:))
+      }
+      if operations.count == actions.count,
+         operations.contains(where: { !$0.effects.readOnly }),
+         payload["idempotencyKey"] == nil,
+         (payload["execution"] as? [String: Any])?["dryRun"] as? Bool != true {
+        payload["idempotencyKey"] = "voice-\(UUID().uuidString.lowercased())"
+      }
+    }
+
+    let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+    return try InfinittyCommandCodec.decodeRequest(data)
+  }
+}
+
+enum VoiceToolResultEnvelope {
+  static func normalizedSuccess(tool: String, raw: String) -> String {
+    if let data = raw.data(using: .utf8),
+       let object = try? JSONSerialization.jsonObject(with: data),
+       object is [String: Any] {
+      return raw
+    }
+    return json([
+      "ok": true,
+      "tool": tool,
+      "result": raw,
+    ])
+  }
+
+  static func failure(
+    tool: String, code: String, message: String,
+    category: String = "validation", remediation: String? = nil
+  ) -> String {
+    var error: [String: Any] = [
+      "code": code,
+      "category": category,
+      "message": message,
+    ]
+    if let remediation { error["remediation"] = remediation }
+    return json(["ok": false, "tool": tool, "error": error])
+  }
+
+  static func compoundAgentResults(_ results: [[String: Any]]) -> String {
+    json([
+      "ok": results.allSatisfy { $0["ok"] as? Bool == true },
+      "tool": "start_agent",
+      "agents": results,
+    ])
+  }
+
+  private static func json(_ object: Any) -> String {
+    guard let data = try? JSONSerialization.data(
+      withJSONObject: object, options: [.sortedKeys]) else {
+      return "{\"ok\":false,\"error\":{\"code\":\"encoding_failed\"}}"
+    }
+    return String(decoding: data, as: UTF8.self)
+  }
+}
+
 // MARK: - Main Voice Controller
 
 /// Manages realtime voice session (OpenAI Realtime + optional Grok voice 2).
@@ -145,6 +218,13 @@ final class VoiceController: NSObject, ObservableObject {
   weak var toolHandler: FloatingCursorToolHandler?
   /// Supplies a snapshot of app state for `syncContext()`.
   var contextProvider: (() -> VoiceContextSnapshot?)?
+  /// Executes the typed canonical request against the live App delegate.
+  /// App wiring intentionally owns the transport/execution boundary.
+  var canonicalCommandDispatch: ((InfinittyCommandRequest) async -> String)?
+  /// Injectable live-discovery seam used for capability-based agent selection.
+  var agentCapabilityCatalogProvider: () async -> AgentCapabilityCatalog = {
+    await AgentCapabilitySelector.liveCatalog()
+  }
 
   // Session handle (kept alive while voice is active)
   private var sessionHandle: VoiceSessionHandle?
@@ -377,15 +457,97 @@ final class VoiceController: NSObject, ObservableObject {
 
   /// Runs a model tool call against the cursor/agent tool handler.
   private func runTool(name: String, args: [String: Any]) async -> String {
+    if name == "infinitty_command" {
+      return await runCanonicalCommand(args)
+    }
+    if name == "start_agent" {
+      return await runAgentStart(args)
+    }
     guard let handler = toolHandler else {
-      return "Tool \(name) is unavailable: no tool handler is installed"
+      return VoiceToolResultEnvelope.failure(
+        tool: name, code: "tool_unavailable",
+        message: "No voice tool handler is installed.", category: "unavailable")
     }
     do {
       let result = try await handler.dispatchTool(name: name, args: args)
-      return String(describing: result)
+      return VoiceToolResultEnvelope.normalizedSuccess(
+        tool: name, raw: String(describing: result))
     } catch {
-      return "Tool \(name) failed: \(error.localizedDescription)"
+      return VoiceToolResultEnvelope.failure(
+        tool: name, code: "tool_failed", message: error.localizedDescription,
+        category: "internal")
     }
+  }
+
+  private func runCanonicalCommand(_ arguments: [String: Any]) async -> String {
+    let request: InfinittyCommandRequest
+    do {
+      request = try VoiceCanonicalCommandBridge.request(from: arguments)
+    } catch {
+      return VoiceToolResultEnvelope.failure(
+        tool: "infinitty_command", code: "invalid_request",
+        message: error.localizedDescription,
+        remediation: "Use an exact canonical domain, operation name, and actions schema.")
+    }
+    guard let canonicalCommandDispatch else {
+      return VoiceToolResultEnvelope.failure(
+        tool: "infinitty_command", code: "canonical_dispatch_unavailable",
+        message: "Infinitty app command dispatch is not wired.", category: "unavailable",
+        remediation: "Reconnect voice to the live Infinitty App delegate.")
+    }
+    return VoiceToolResultEnvelope.normalizedSuccess(
+      tool: "infinitty_command",
+      raw: await canonicalCommandDispatch(request))
+  }
+
+  private func runAgentStart(_ arguments: [String: Any]) async -> String {
+    guard let handler = toolHandler else {
+      return VoiceToolResultEnvelope.failure(
+        tool: "start_agent", code: "tool_unavailable",
+        message: "No voice agent launcher is installed.", category: "unavailable")
+    }
+    do {
+      let planned = try VoiceAgentCompoundPlanner.actionArguments(from: arguments)
+      let needsCatalog = planned.contains(where: VoiceAgentCapabilityHandoff.needsSelection)
+      let catalog = needsCatalog ? await agentCapabilityCatalogProvider() : nil
+      var results: [[String: Any]] = []
+      for (index, rawAction) in planned.enumerated() {
+        try Task.checkCancellation()
+        let action = try catalog.map {
+          try VoiceAgentCapabilityHandoff.resolve(arguments: rawAction, catalog: $0)
+        } ?? rawAction
+        do {
+          let result = try await handler.dispatchTool(name: "start_agent", args: action)
+          results.append([
+            "ok": true,
+            "index": index,
+            "agent": action["agent"] as? String ?? "",
+            "destination": action["destination"] as? String ?? "shared_chat",
+            "result": String(describing: result),
+          ])
+        } catch {
+          results.append([
+            "ok": false,
+            "index": index,
+            "agent": action["agent"] as? String ?? "",
+            "error": [
+              "code": "agent_start_failed",
+              "category": "internal",
+              "message": error.localizedDescription,
+            ],
+          ])
+        }
+      }
+      return VoiceToolResultEnvelope.compoundAgentResults(results)
+    } catch {
+      return VoiceToolResultEnvelope.failure(
+        tool: "start_agent", code: "invalid_agent_plan",
+        message: error.localizedDescription)
+    }
+  }
+
+  func dispatchToolForTesting(name: String, args: [String: Any]) async -> String {
+    await runTool(name: name, args: args)
   }
 
   private func requestMicrophoneAccess() async -> Bool {

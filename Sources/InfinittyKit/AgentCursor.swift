@@ -18,6 +18,10 @@ final class AgentCursor: NSObject, ObservableObject, Identifiable {
     @Published var isVisible: Bool = false
     /// Optional short caption shown under the name ("this button").
     @Published var note: String?
+    /// The window whose content coordinate space owns `position`.
+    /// Kept as identity rather than a retained NSWindow so parked cursors do
+    /// not extend a closed window's lifetime.
+    private(set) var ownerWindowID: ObjectIdentifier?
 
     /// Pending auto-hide. Held so a re-point cancels the previous one —
     /// otherwise a cursor moved twice still vanishes 3s after the *first* show,
@@ -49,6 +53,10 @@ final class AgentCursor: NSObject, ObservableObject, Identifiable {
         pendingHide = work
         DispatchQueue.main.asyncAfter(
             deadline: .now() + Self.autoHideDelay, execute: work)
+    }
+
+    func move(to window: NSWindow) {
+        ownerWindowID = ObjectIdentifier(window)
     }
 
     /// Hide the cursor.
@@ -88,11 +96,26 @@ final class AgentCursorManager: NSObject, ObservableObject {
     /// Show a cursor at a window-space position.
     func showCursor(
         for agentID: String,
+        in window: NSWindow,
         at position: CGPoint,
         note: String? = nil,
         sticky: Bool = false
     ) {
-        cursorsByID[agentID]?.show(at: position, note: note, sticky: sticky)
+        guard let cursor = cursorsByID[agentID] else { return }
+        let ownerChanged = cursor.ownerWindowID != ObjectIdentifier(window)
+        cursor.move(to: window)
+        if ownerChanged {
+            // Cursor layers filter by ownership. Notify every installed layer
+            // before publishing the new window-local position so the cursor
+            // cannot remain rendered in its previous window.
+            objectWillChange.send()
+        }
+        cursor.show(at: position, note: note, sticky: sticky)
+    }
+
+    func cursors(in window: NSWindow) -> [AgentCursor] {
+        let windowID = ObjectIdentifier(window)
+        return cursors.filter { $0.ownerWindowID == windowID }
     }
 
     func hideCursor(for agentID: String) { cursorsByID[agentID]?.hide() }
@@ -192,11 +215,12 @@ private struct AgentCursorView: View {
 /// Hosts every agent cursor for one window.
 private struct AgentCursorLayer: View {
     @ObservedObject var manager: AgentCursorManager
+    let windowID: ObjectIdentifier
 
     var body: some View {
         ZStack(alignment: .topLeading) {
             Color.clear
-            ForEach(manager.cursors) { cursor in
+            ForEach(manager.cursors.filter { $0.ownerWindowID == windowID }) { cursor in
                 AgentCursorView(cursor: cursor)
             }
         }
@@ -211,9 +235,12 @@ private struct AgentCursorLayer: View {
 /// move with it, and never float over other apps.
 final class AgentCursorOverlayView: NSView {
     private let hosting: NSHostingView<AgentCursorLayer>
+    let ownerWindowID: ObjectIdentifier
 
-    init(manager: AgentCursorManager) {
-        hosting = NSHostingView(rootView: AgentCursorLayer(manager: manager))
+    init(window: NSWindow, manager: AgentCursorManager) {
+        ownerWindowID = ObjectIdentifier(window)
+        hosting = NSHostingView(rootView: AgentCursorLayer(
+            manager: manager, windowID: ownerWindowID))
         super.init(frame: .zero)
         hosting.autoresizingMask = [.width, .height]
         // The layer paints only cursors; everything behind must show through.
@@ -247,7 +274,7 @@ final class AgentCursorOverlayView: NSView {
             content.addSubview(existing, positioned: .above, relativeTo: nil)
             return existing
         }
-        let overlay = AgentCursorOverlayView(manager: manager)
+        let overlay = AgentCursorOverlayView(window: window, manager: manager)
         overlay.frame = content.bounds
         content.addSubview(overlay, positioned: .above, relativeTo: nil)
         return overlay

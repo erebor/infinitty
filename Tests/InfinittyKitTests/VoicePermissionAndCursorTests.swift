@@ -84,6 +84,66 @@ final class VoicePermissionAndCursorTests: XCTestCase {
         ]))
     }
 
+    @MainActor
+    func testFloatingCursorSemanticMoveRejectsCoordinatesOutsideDisplays() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 100, height: 100),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        FloatingCursorIntegration.installIn(window)
+        defer { FloatingCursorIntegration.uninstall() }
+
+        let request = try FloatingCursorSemanticRequest(arguments: [
+            "action": "move", "x": CGFloat.greatestFiniteMagnitude,
+            "y": CGFloat.greatestFiniteMagnitude,
+        ])
+        let result = FloatingCursorIntegration.perform(request)
+
+        XCTAssertEqual(result["ok"] as? Bool, false)
+        XCTAssertEqual(
+            result["error"] as? String,
+            "Cursor coordinate is outside every display")
+    }
+
+    func testCloudVisionDefaultsToActiveWindowAndRequiresExplicitFullDisplayConsent() {
+        XCTAssertEqual(
+            VoiceScreenCapturePolicy.cloudAnalysisScope(
+                explicitFullDisplayConsent: false),
+            .activeWindow)
+        XCTAssertEqual(
+            VoiceScreenCapturePolicy.cloudAnalysisScope(
+                explicitFullDisplayConsent: true),
+            .fullDisplay)
+    }
+
+    func testActiveWindowCapturePrefersExactWindowAndFallsBackOnlyToSameProcess() {
+        let target = VoiceComputerUseWindowInfo(
+            id: 42, pid: 9001, owner: "Target", name: "Document",
+            quartzBounds: CGRect(x: 10, y: 20, width: 800, height: 600))
+        let candidates = [
+            VoiceScreenCaptureWindowCandidate(
+                id: 7, pid: 123, frame: CGRect(x: 0, y: 0, width: 1200, height: 900)),
+            VoiceScreenCaptureWindowCandidate(
+                id: 42, pid: 9001, frame: CGRect(x: 10, y: 20, width: 800, height: 600)),
+        ]
+
+        XCTAssertEqual(
+            VoiceScreenCaptureWindowSelector.index(for: target, candidates: candidates), 1)
+        XCTAssertEqual(
+            VoiceScreenCaptureWindowSelector.index(
+                for: target,
+                candidates: [
+                    .init(id: 8, pid: 9001, frame: CGRect(x: 10, y: 20, width: 800, height: 600)),
+                ]),
+            0)
+        XCTAssertNil(
+            VoiceScreenCaptureWindowSelector.index(
+                for: target,
+                candidates: [
+                    .init(id: 9, pid: 123, frame: CGRect(x: 0, y: 0, width: 1200, height: 900)),
+                ]))
+    }
+
     func testAgentCursorSemanticRequestAdaptsCanonicalFields() throws {
         let request = try AgentCursorSemanticRequest(arguments: [
             "agent_id": "agent-1", "agent_name": "Reviewer", "pane_id": "chat-2",

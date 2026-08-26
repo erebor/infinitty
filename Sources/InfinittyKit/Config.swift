@@ -540,13 +540,118 @@ struct AppConfig: Equatable {
     func saveAll() throws {
         let terminalPath = writePath
         let appPath = NSString(string: Self.appSettingsPath).expandingTildeInPath
-        for path in [terminalPath, appPath] {
-            let dir = (path as NSString).deletingLastPathComponent
-            try? FileManager.default.createDirectory(
-                atPath: dir, withIntermediateDirectories: true)
+        try Self.saveFilesAtomically([
+            URL(fileURLWithPath: terminalPath): serializeTerminal(),
+            URL(fileURLWithPath: appPath): serializeApp(),
+        ])
+    }
+
+    /// Stages every settings file before replacing any destination. If a
+    /// replacement fails, all destinations are restored to their prior bytes.
+    /// This prevents a terminal/app settings pair from being left half-updated.
+    static func saveFilesAtomically(
+        _ files: [URL: String],
+        fileManager: FileManager = .default,
+        moveItem: ((URL, URL) throws -> Void)? = nil
+    ) throws {
+        struct Entry {
+            let destination: URL
+            let staged: URL
+            let backup: URL
+            let existed: Bool
+            let permissions: Int
         }
-        try serializeTerminal().write(toFile: terminalPath, atomically: true, encoding: .utf8)
-        try serializeApp().write(toFile: appPath, atomically: true, encoding: .utf8)
+
+        let transactionID = UUID().uuidString
+        let entries = files.keys.sorted { $0.path < $1.path }.map { destination in
+            let existed = fileManager.fileExists(atPath: destination.path)
+            let existingPermissions = existed
+                ? ((try? fileManager.attributesOfItem(atPath: destination.path)[
+                    .posixPermissions]) as? NSNumber)?.intValue
+                : nil
+            return Entry(
+                destination: destination,
+                staged: destination.deletingLastPathComponent().appendingPathComponent(
+                    ".infinitty-stage-\(transactionID)-\(destination.lastPathComponent)"),
+                backup: destination.deletingLastPathComponent().appendingPathComponent(
+                    ".infinitty-backup-\(transactionID)-\(destination.lastPathComponent)"),
+                existed: existed,
+                permissions: existingPermissions ?? 0o600)
+        }
+        var backedUp: [Entry] = []
+        var installed: [Entry] = []
+        let move: (URL, URL) throws -> Void = moveItem ?? { source, destination in
+            try fileManager.moveItem(at: source, to: destination)
+        }
+
+        do {
+            for entry in entries {
+                try fileManager.createDirectory(
+                    at: entry.destination.deletingLastPathComponent(),
+                    withIntermediateDirectories: true)
+                guard let value = files[entry.destination],
+                      let data = value.data(using: .utf8) else {
+                    throw CocoaError(.fileWriteInapplicableStringEncoding)
+                }
+                try data.write(to: entry.staged, options: .atomic)
+                try fileManager.setAttributes(
+                    [.posixPermissions: entry.permissions],
+                    ofItemAtPath: entry.staged.path)
+            }
+            for entry in entries where entry.existed {
+                try move(entry.destination, entry.backup)
+                backedUp.append(entry)
+            }
+            for entry in entries {
+                try move(entry.staged, entry.destination)
+                installed.append(entry)
+            }
+            for entry in backedUp {
+                try? fileManager.removeItem(at: entry.backup)
+            }
+        } catch let transactionError {
+            var rollbackFailures: [String] = []
+            for entry in installed.reversed()
+            where fileManager.fileExists(atPath: entry.destination.path) {
+                do {
+                    try fileManager.removeItem(at: entry.destination)
+                } catch {
+                    rollbackFailures.append(
+                        "remove \(entry.destination.path): \(error.localizedDescription)")
+                }
+            }
+            for entry in backedUp.reversed()
+            where fileManager.fileExists(atPath: entry.backup.path) {
+                guard !fileManager.fileExists(atPath: entry.destination.path) else {
+                    rollbackFailures.append(
+                        "restore \(entry.destination.path): destination still exists")
+                    continue
+                }
+                do {
+                    try move(entry.backup, entry.destination)
+                } catch {
+                    rollbackFailures.append(
+                        "restore \(entry.destination.path): \(error.localizedDescription)")
+                }
+            }
+            for entry in entries {
+                if fileManager.fileExists(atPath: entry.staged.path) {
+                    try? fileManager.removeItem(at: entry.staged)
+                }
+            }
+            guard rollbackFailures.isEmpty else {
+                throw NSError(
+                    domain: "InfinittySettingsTransaction",
+                    code: 2,
+                    userInfo: [
+                        NSLocalizedDescriptionKey:
+                            "Settings save failed and rollback was incomplete: "
+                            + rollbackFailures.joined(separator: "; "),
+                        NSUnderlyingErrorKey: transactionError,
+                    ])
+            }
+            throw transactionError
+        }
     }
 
     /// Legacy single-file serialize (terminal + app combined) — kept for any

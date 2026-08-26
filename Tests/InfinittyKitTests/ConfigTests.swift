@@ -234,4 +234,68 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(savedConfig?.backgroundBlurRadius, 12)
     }
 
+    func testSettingsPairIsStagedAndCommittedTogether() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "infinitty-config-transaction-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let terminal = directory.appendingPathComponent("infinitty.conf")
+        let app = directory.appendingPathComponent("settings.conf")
+
+        try AppConfig.saveFilesAtomically([
+            terminal: "font-size = 14\n",
+            app: "pet = none\n",
+        ])
+
+        XCTAssertEqual(try String(contentsOf: terminal, encoding: .utf8), "font-size = 14\n")
+        XCTAssertEqual(try String(contentsOf: app, encoding: .utf8), "pet = none\n")
+        for file in [terminal, app] {
+            let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+            XCTAssertEqual(
+                (attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        }
+        let residue = try FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix(".infinitty-") }
+        XCTAssertTrue(residue.isEmpty)
+    }
+
+    func testSettingsPairRollsBackWhenSecondInstallFails() throws {
+        let fileManager = FileManager.default
+        let directory = fileManager.temporaryDirectory.appendingPathComponent(
+            "infinitty-config-rollback-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fileManager.removeItem(at: directory) }
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let terminal = directory.appendingPathComponent("infinitty.conf")
+        let app = directory.appendingPathComponent("settings.conf")
+        try Data("old terminal\n".utf8).write(to: terminal)
+        try Data("old app\n".utf8).write(to: app)
+        try fileManager.setAttributes(
+            [.posixPermissions: 0o640], ofItemAtPath: terminal.path)
+
+        enum InjectedFailure: Error { case secondInstall }
+        XCTAssertThrowsError(try AppConfig.saveFilesAtomically(
+            [terminal: "new terminal\n", app: "new app\n"],
+            fileManager: fileManager,
+            moveItem: { source, destination in
+                if source.lastPathComponent.hasPrefix(".infinitty-stage-"),
+                   destination == app {
+                    throw InjectedFailure.secondInstall
+                }
+                try fileManager.moveItem(at: source, to: destination)
+            })) { error in
+                XCTAssertTrue(error is InjectedFailure)
+            }
+
+        XCTAssertEqual(
+            try String(contentsOf: terminal, encoding: .utf8), "old terminal\n")
+        XCTAssertEqual(try String(contentsOf: app, encoding: .utf8), "old app\n")
+        let terminalAttributes = try fileManager.attributesOfItem(atPath: terminal.path)
+        XCTAssertEqual(
+            (terminalAttributes[.posixPermissions] as? NSNumber)?.intValue, 0o640)
+        let residue = try fileManager.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix(".infinitty-") }
+        XCTAssertTrue(residue.isEmpty)
+    }
+
 }

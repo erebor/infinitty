@@ -4,6 +4,7 @@ import Foundation
 /// on `ChatThread`; these values only describe routing and backend identity.
 struct ConfiguredChatAgent: Equatable, Sendable, Identifiable {
     let id: String
+    let backendID: String
     let alias: String
     let provider: String
     let modelID: String?
@@ -41,12 +42,13 @@ struct ConfiguredChatAgent: Equatable, Sendable, Identifiable {
             ? ChatEnsemble.normalizedAlias(generatedAlias)
             : requestedAlias
         self.enabledStorage = providerKey == "auto" ? true : isEnabled
-        // The alias is part of the identity so two agents on the same model can
+        self.backendID = "\(providerKey)|\(modelKey)|\(effort.lowercased())"
+        // The alias is part of the participant identity so two agents on the same model can
         // coexist under different names — @architect and @reviewer both on
         // Opus. Without it the second is rejected as a duplicate, which is the
         // whole point of naming. Auto-generated aliases are deterministic from
         // provider+model, so unnamed agents keep exactly the id they had.
-        self.id = "\(providerKey)|\(modelKey)|\(effort.lowercased())|\(self.alias)"
+        self.id = "\(backendID)|\(self.alias)"
     }
 
     var displayName: String {

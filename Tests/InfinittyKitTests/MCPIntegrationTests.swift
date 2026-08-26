@@ -49,7 +49,8 @@ final class MCPIntegrationTests: XCTestCase {
 
     func testOwnedClaudeHooksCanBeRemovedWithoutTouchingUserHooks() throws {
         let userHook = "/usr/local/bin/user-hook"
-        let existing = Data(#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"/usr/local/bin/user-hook"}]}]}}"#.utf8)
+        let sameNamedUserHook = "/tmp/shell-integration/infinitty-agent-context-session-start.sh"
+        let existing = Data(#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/tmp/shell-integration/infinitty-agent-context-session-start.sh"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"/usr/local/bin/user-hook"}]}]}}"#.utf8)
         let installed = try XCTUnwrap(
             MCPConfiguration.mergedClaudeChannelHookSettings(
                 existing: existing,
@@ -72,7 +73,33 @@ final class MCPIntegrationTests: XCTestCase {
             } ?? []
         }
         XCTAssertEqual(commands, [userHook])
-        XCTAssertNil(hooks["SessionStart"])
+        let startEntries = try XCTUnwrap(
+            hooks["SessionStart"] as? [[String: Any]])
+        let startCommands = startEntries.flatMap {
+            ($0["hooks"] as? [[String: Any]])?.compactMap {
+                $0["command"] as? String
+            } ?? []
+        }
+        XCTAssertEqual(startCommands, [sameNamedUserHook])
+    }
+
+    func testConfigurationLockFailsClosedBeforeMutation() {
+        var operationCount = 0
+        var released: [Int32] = []
+
+        XCTAssertFalse(MCPConfiguration.executeWithConfigurationLock(
+            openDescriptor: { -1 },
+            acquireLock: { _ in XCTFail("must not acquire"); return 0 },
+            releaseDescriptor: { released.append($0) },
+            operation: { operationCount += 1; return true }))
+        XCTAssertFalse(MCPConfiguration.executeWithConfigurationLock(
+            openDescriptor: { 42 },
+            acquireLock: { _ in -1 },
+            releaseDescriptor: { released.append($0) },
+            operation: { operationCount += 1; return true }))
+
+        XCTAssertEqual(operationCount, 0)
+        XCTAssertEqual(released, [42])
     }
 
     func testEmbeddedDescriptorUsesACPWireShapeAndExactScopedEnvironment() throws {

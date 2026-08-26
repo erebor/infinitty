@@ -593,11 +593,15 @@ final class ProviderDiscoveryTests: XCTestCase {
         XCTAssertEqual(prompt.count, 2)
         XCTAssertTrue(
             (start[0]["hooks"] as? [[String: Any]])?.contains {
-                $0["command"] as? String == "/app/session-start.sh"
+                let command = $0["command"] as? String ?? ""
+                return command.contains("INFINITTY_MCP_MANAGED_BY")
+                    && command.hasSuffix("'/app/session-start.sh'")
             } == true)
         XCTAssertTrue(
             (prompt[1]["hooks"] as? [[String: Any]])?.contains {
-                $0["command"] as? String == "/app/user-prompt-submit.sh"
+                let command = $0["command"] as? String ?? ""
+                return command.contains("INFINITTY_MCP_MANAGED_BY")
+                    && command.hasSuffix("'/app/user-prompt-submit.sh'")
             } == true)
     }
 

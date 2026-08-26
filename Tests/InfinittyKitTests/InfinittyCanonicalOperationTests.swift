@@ -105,7 +105,8 @@ final class InfinittyCanonicalOperationTests: XCTestCase {
         XCTAssertTrue(operations.contains("window.geometry_set"))
         XCTAssertTrue(operations.contains("system.settings_set"))
         XCTAssertTrue(operations.contains("system.pet_visibility_set"))
-        XCTAssertFalse(operations.contains("browser.click"))
+        XCTAssertTrue(operations.contains("browser.click"))
+        XCTAssertFalse(operations.contains("browser.back"))
         XCTAssertFalse(operations.contains("chat.agent_start"))
     }
 

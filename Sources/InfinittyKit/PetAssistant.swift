@@ -2877,6 +2877,20 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         return agent
     }
 
+    /// Seats a capability selector result without inventing a provider/model
+    /// identifier. The candidate must have come from the discovered catalog.
+    @discardableResult
+    func addAgentFromControl(
+        candidate: AgentCapabilityCandidate,
+        alias: String? = nil,
+        fallbackEffort: String = "Auto"
+    ) throws -> ConfiguredChatAgent {
+        try addAgentFromControl(
+            query: candidate.chatQuery,
+            alias: alias,
+            effort: candidate.effort ?? fallbackEffort)
+    }
+
     /// Copy the common spoken thread into the Chat workroom without duplicating
     /// turns when later agents join the same pane.
     func mergeVoiceConversation(

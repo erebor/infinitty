@@ -60,11 +60,7 @@ struct ShadcnSettingsView: View {
             get: { config.mcpAutoRegister },
             set: { enabled in
                 config.mcpAutoRegister = enabled
-                let result = MCPConfiguration.reconcileExternalInstallation(
-                    enabled: enabled)
-                externalMCPStatus = result.errors.isEmpty
-                    ? result.status.summary
-                    : result.errors.joined(separator: " ")
+                externalMCPStatus = "Pending settings save…"
             })
     }
 
@@ -208,6 +204,10 @@ struct ShadcnSettingsView: View {
             try? await Task.sleep(nanoseconds: 200_000_000)
             guard !Task.isCancelled else { return }
             onSave(snapshot)
+            // The app's save callback persists both settings files and only
+            // then reloads configuration, where MCP reconciliation occurs.
+            // Read the resulting status here; never reconcile from draft UI.
+            externalMCPStatus = MCPConfiguration.externalInstallationStatus().summary
         }
     }
 

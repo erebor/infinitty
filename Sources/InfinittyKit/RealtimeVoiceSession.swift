@@ -510,7 +510,9 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
     let task = Task { [weak self] in
       guard let self else { return }
       defer { self.removeToolTask(callId: callId) }
-      let output = await self.toolDispatch?(name, args) ?? "Tool \(name) is not available"
+      let output = await self.toolDispatch?(name, args) ?? VoiceToolResultEnvelope.failure(
+        tool: name, code: "tool_unavailable",
+        message: "The requested voice tool is not available.", category: "unavailable")
       guard !Task.isCancelled else { return }
 
       self.onToolEvent?(

@@ -311,6 +311,39 @@ enum VoiceScreenCoordinateMapper {
     }
 }
 
+enum VoiceScreenCaptureScope: Equatable {
+    case activeWindow
+    case fullDisplay
+}
+
+enum VoiceScreenCapturePolicy {
+    static func cloudAnalysisScope(
+        explicitFullDisplayConsent: Bool
+    ) -> VoiceScreenCaptureScope {
+        explicitFullDisplayConsent ? .fullDisplay : .activeWindow
+    }
+}
+
+struct VoiceScreenCaptureWindowCandidate: Equatable {
+    let id: Int
+    let pid: pid_t
+    let frame: CGRect
+}
+
+enum VoiceScreenCaptureWindowSelector {
+    static func index(
+        for target: VoiceComputerUseWindowInfo,
+        candidates: [VoiceScreenCaptureWindowCandidate]
+    ) -> Int? {
+        if let exact = candidates.firstIndex(where: { $0.id == target.id }) {
+            return exact
+        }
+        return candidates.firstIndex {
+            $0.pid == target.pid && $0.frame.width > 100 && $0.frame.height > 80
+        }
+    }
+}
+
 enum VoiceComputerUseWindowEnumerator {
     @MainActor
     static func visibleWindows() -> [VoiceComputerUseWindowInfo] {
@@ -356,7 +389,8 @@ enum VoiceComputerUseWindowEnumerator {
 enum VoiceScreenCaptureService {
     @MainActor
     static func captureFrontmostWindow(
-        permissionAccess: VoiceComputerPermissionAccess = .live
+        permissionAccess: VoiceComputerPermissionAccess = .live,
+        scope: VoiceScreenCaptureScope = .activeWindow
     ) async throws -> VoiceScreenCapture {
         // CGPreflightScreenCaptureAccess can lag behind the effective TCC grant,
         // especially immediately after launching a freshly signed dev bundle.
@@ -372,11 +406,45 @@ enum VoiceScreenCaptureService {
             }
             throw error
         }
-        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        let frontmostPID = frontmost?.processIdentifier
         let visibleWindows = VoiceComputerUseWindowEnumerator.visibleWindows()
         let targetWindow = frontmostPID.flatMap { pid in
             visibleWindows.first(where: { $0.pid == pid })
         } ?? visibleWindows.first
+
+        if scope == .activeWindow {
+            guard let targetWindow else {
+                throw VoiceComputerUseError.noTargetWindow
+            }
+            let candidates = content.windows.map {
+                VoiceScreenCaptureWindowCandidate(
+                    id: Int($0.windowID),
+                    pid: $0.owningApplication?.processID ?? 0,
+                    frame: $0.frame)
+            }
+            guard let selectedIndex = VoiceScreenCaptureWindowSelector.index(
+                for: targetWindow, candidates: candidates) else {
+                throw VoiceComputerUseError.noTargetWindow
+            }
+            let scWindow = content.windows[selectedIndex]
+            let configuration = captureConfiguration(
+                width: scWindow.frame.width, height: scWindow.frame.height)
+            let image = try await captureImage(
+                filter: SCContentFilter(desktopIndependentWindow: scWindow),
+                configuration: configuration,
+                permissionAccess: permissionAccess)
+            return try encodedCapture(
+                image: image,
+                window: VoiceComputerUseWindowInfo(
+                    id: Int(scWindow.windowID),
+                    pid: scWindow.owningApplication?.processID ?? targetWindow.pid,
+                    owner: scWindow.owningApplication?.applicationName
+                        ?? targetWindow.owner,
+                    name: scWindow.title ?? targetWindow.name,
+                    quartzBounds: scWindow.frame))
+        }
+
         let targetPoint = targetWindow.map {
             CGPoint(x: $0.quartzBounds.midX, y: $0.quartzBounds.midY)
         }
@@ -388,43 +456,66 @@ enum VoiceScreenCaptureService {
             throw VoiceComputerUseError.captureUnavailable
         }
 
-        let configuration = SCStreamConfiguration()
-        let maxDimension = 1440
-        let width = max(1, display.width)
-        let height = max(1, display.height)
-        if width >= height {
-            configuration.width = maxDimension
-            configuration.height = max(1, Int(CGFloat(maxDimension) * CGFloat(height) / CGFloat(width)))
-        } else {
-            configuration.height = maxDimension
-            configuration.width = max(1, Int(CGFloat(maxDimension) * CGFloat(width) / CGFloat(height)))
-        }
-        configuration.showsCursor = false
-
-        let image: CGImage
-        do {
-            image = try await SCScreenshotManager.captureImage(
-                contentFilter: SCContentFilter(display: display, excludingWindows: []),
-                configuration: configuration)
-        } catch {
-            if !permissionAccess.status(.screenRecording).granted {
-                throw VoiceComputerUseError.screenRecordingPermission
-            }
-            throw error
-        }
-        guard let data = NSBitmapImageRep(cgImage: image).representation(
-            using: .jpeg, properties: [.compressionFactor: 0.82]) else {
-            throw VoiceComputerUseError.imageEncoding
-        }
-        let frontmost = NSWorkspace.shared.frontmostApplication
+        let configuration = captureConfiguration(
+            width: CGFloat(display.width), height: CGFloat(display.height))
+        let image = try await captureImage(
+            filter: SCContentFilter(display: display, excludingWindows: []),
+            configuration: configuration,
+            permissionAccess: permissionAccess)
         let target = VoiceComputerUseWindowInfo(
             id: Int(display.displayID),
             pid: frontmost?.processIdentifier ?? 0,
             owner: frontmost?.localizedName ?? "Screen",
             name: targetWindow?.name ?? "Active display",
             quartzBounds: display.frame)
+        return try encodedCapture(image: image, window: target)
+    }
+
+    private static func captureConfiguration(
+        width rawWidth: CGFloat, height rawHeight: CGFloat
+    ) -> SCStreamConfiguration {
+        let configuration = SCStreamConfiguration()
+        let maxDimension = 1440
+        let width = max(1, rawWidth)
+        let height = max(1, rawHeight)
+        if width >= height {
+            configuration.width = maxDimension
+            configuration.height = max(
+                1, Int(CGFloat(maxDimension) * height / width))
+        } else {
+            configuration.height = maxDimension
+            configuration.width = max(
+                1, Int(CGFloat(maxDimension) * width / height))
+        }
+        configuration.showsCursor = false
+        return configuration
+    }
+
+    private static func captureImage(
+        filter: SCContentFilter,
+        configuration: SCStreamConfiguration,
+        permissionAccess: VoiceComputerPermissionAccess
+    ) async throws -> CGImage {
+        do {
+            return try await SCScreenshotManager.captureImage(
+                contentFilter: filter, configuration: configuration)
+        } catch {
+            if !permissionAccess.status(.screenRecording).granted {
+                throw VoiceComputerUseError.screenRecordingPermission
+            }
+            throw error
+        }
+    }
+
+    private static func encodedCapture(
+        image: CGImage, window: VoiceComputerUseWindowInfo
+    ) throws -> VoiceScreenCapture {
+        guard let data = NSBitmapImageRep(cgImage: image).representation(
+            using: .jpeg, properties: [.compressionFactor: 0.82]) else {
+            throw VoiceComputerUseError.imageEncoding
+        }
         return VoiceScreenCapture(
-            imageData: data, window: target,
+            imageData: data, window: window,
             pixelSize: CGSize(width: image.width, height: image.height))
     }
 }
@@ -688,17 +779,25 @@ final class VoiceComputerUseController {
         self.permissionAccess = permissionAccess
     }
 
-    func screenContext(question: String?) async throws -> String {
+    func screenContext(
+        question: String?, allowFullDisplayCloudAnalysis: Bool = false
+    ) async throws -> String {
         let capture = try await VoiceScreenCaptureService.captureFrontmostWindow(
-            permissionAccess: permissionAccess)
+            permissionAccess: permissionAccess, scope: .fullDisplay)
         lastCapture = capture
         let question = question?.trimmingCharacters(in: .whitespacesAndNewlines)
         let requested = question?.isEmpty == false ? question! : "What is visible and actionable?"
 
         if let key = visionAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
             do {
+                let cloudScope = VoiceScreenCapturePolicy.cloudAnalysisScope(
+                    explicitFullDisplayConsent: allowFullDisplayCloudAnalysis)
+                let cloudCapture = cloudScope == .fullDisplay
+                    ? capture
+                    : try await VoiceScreenCaptureService.captureFrontmostWindow(
+                        permissionAccess: permissionAccess, scope: .activeWindow)
                 return try await VoiceScreenVisionAnalyzer(apiKey: key, model: visionModel)
-                    .describe(capture, question: requested)
+                    .describe(cloudCapture, question: requested)
             } catch {
                 NSLog("[VoiceComputerUse] vision fallback: %@", error.localizedDescription)
             }
@@ -722,7 +821,7 @@ final class VoiceComputerUseController {
             return accessible.target
         }
         let capture = try await VoiceScreenCaptureService.captureFrontmostWindow(
-            permissionAccess: permissionAccess)
+            permissionAccess: permissionAccess, scope: .activeWindow)
         lastCapture = capture
         if let key = visionAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty,
            let target = try await VoiceScreenVisionAnalyzer(apiKey: key, model: visionModel)

@@ -78,11 +78,15 @@ struct VoiceAgentStartRequest: Equatable {
         if chatID != nil {
             destination = .chat
         } else if let rawDestination, !rawDestination.isEmpty {
-            guard let parsed = VoiceAgentDestination(rawValue: rawDestination) else {
+            switch rawDestination.replacingOccurrences(of: "-", with: "_") {
+            case "shared", "shared_chat", "shared_workroom": destination = .sharedChat
+            case "new_chat", "new_panel", "new_window", "split", "separate_panel":
+                destination = .newChat
+            case "terminal", "shell": destination = .terminal
+            default:
                 throw VoiceAgentDockError.actionUnavailable(
                     "start in unknown destination \(rawDestination)")
             }
-            destination = parsed
         } else {
             destination = .sharedChat
         }
@@ -96,6 +100,49 @@ struct VoiceAgentStartRequest: Equatable {
             .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         self.effort = (arguments["effort"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "Auto"
+    }
+}
+
+enum VoiceAgentCompoundPlanner {
+    static func actionArguments(from arguments: [String: Any]) throws -> [[String: Any]] {
+        let placement = ((arguments["placement"] as? String) ?? "shared_workroom")
+            .lowercased().replacingOccurrences(of: "-", with: "_")
+        let separate: Bool
+        switch placement {
+        case "shared", "shared_chat", "shared_workroom": separate = false
+        case "separate", "separate_panels", "new_panels", "split": separate = true
+        default:
+            throw VoiceAgentDockError.actionUnavailable(
+                "use unknown agent placement \(placement)")
+        }
+
+        var defaults = arguments
+        defaults.removeValue(forKey: "agents")
+        defaults.removeValue(forKey: "placement")
+        let rawAgents: [[String: Any]]
+        if let values = arguments["agents"] as? [[String: Any]] {
+            guard !values.isEmpty, values.count <= 8 else {
+                throw VoiceAgentDockError.actionUnavailable(
+                    "start an empty group or more than eight agents at once")
+            }
+            rawAgents = values
+        } else {
+            rawAgents = [[:]]
+        }
+
+        return rawAgents.map { item in
+            var merged = defaults
+            merged.merge(item) { _, itemValue in itemValue }
+            let hasExplicitDestination = item["destination"] != nil
+                || item["chat_id"] != nil
+                || arguments["destination"] != nil
+                || arguments["chat_id"] != nil
+            if !hasExplicitDestination {
+                merged["destination"] = separate ? "new_chat" : "shared_chat"
+                merged.removeValue(forKey: "chat_id")
+            }
+            return merged
+        }
     }
 }
 

@@ -21,6 +21,7 @@ final class VoiceExperienceTests: XCTestCase {
         XCTAssertEqual(
             Set(VoiceToolCatalog.names),
             Set([
+                "infinitty_command",
                 "permission_status", "permission_request", "permission_settings", "cursor_action",
                 "screen_context", "point_at", "annotate_screen", "clear_annotations",
                 "click_element", "click_at", "type_text", "press_key", "scroll",

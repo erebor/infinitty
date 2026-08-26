@@ -161,7 +161,7 @@ extension AppDelegate {
         AgentCursorOverlayView.install(in: window, manager: cursorManager)
         cursorManager.registerCursor(for: agentID, name: agentName)
         cursorManager.showCursor(
-            for: agentID, at: position, note: note, sticky: sticky)
+            for: agentID, in: window, at: position, note: note, sticky: sticky)
 
         // Report the landing site. An agent that asked for "the chat" and is
         // told it pointed at a terminal can correct itself instead of

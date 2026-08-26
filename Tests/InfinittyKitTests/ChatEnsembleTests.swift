@@ -86,12 +86,14 @@ final class ChatEnsembleTests: XCTestCase {
         let renamed = ConfiguredChatAgent(
             provider: "hermes", modelID: "openrouter:foo/model-a",
             modelTitle: "Hermes · Model A", effort: "High", alias: "second")
-        XCTAssertEqual(first.id, renamed.id, "aliases must not change backend identity")
+        XCTAssertEqual(
+            first.backendID, renamed.backendID,
+            "aliases must not change backend identity")
         XCTAssertNotEqual(
-            first.id,
+            first.backendID,
             ConfiguredChatAgent(
                 provider: "hermes", modelID: "openrouter:foo/model-b",
-                modelTitle: "Hermes · Model A", effort: "High", alias: "other").id,
+                modelTitle: "Hermes · Model A", effort: "High", alias: "other").backendID,
             "distinct exact model ids need distinct backend state")
     }
 

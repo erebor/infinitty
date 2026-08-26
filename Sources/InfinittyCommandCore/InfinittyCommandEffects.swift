@@ -111,7 +111,7 @@ public enum InfinittyCommandOperationCatalog {
             "terminal.exit_code", "browser.list",
             "browser.snapshot", "browser.screenshot", "chat.list", "chat.snapshot",
             "channel.snapshot", "channel.audit_query", "channel.audit_verify",
-            "workspace.snapshot", "workspace.todos_get", "surface.list", "event.poll",
+            "workspace.snapshot", "workspace.todos_get", "surface.list",
         ], readOnly: true, idempotent: true, capability: "app.observe")
 
         add(.layout, ["window.create", "tab.create", "pane.create", "pane.split"],
@@ -131,19 +131,15 @@ public enum InfinittyCommandOperationCatalog {
             openWorld: true, capability: "terminal.execute")
 
         add(.browser, [
-            "browser.open", "browser.navigate", "browser.back", "browser.forward",
-            "browser.reload", "browser.stop", "browser.click", "browser.type",
-            "browser.press", "browser.scroll", "browser.viewport_set",
-            "browser.annotation_add", "browser.annotation_update",
-            "browser.annotation_delete", "browser.annotation_clear",
-            "browser.annotation_send", "browser.site_access_set",
+            "browser.open", "browser.navigate", "browser.click", "browser.type",
+            "browser.press", "browser.scroll",
         ], destructive: true, openWorld: true, capability: "browser.act", approval: true)
 
         add(.chat, ["chat.create", "chat.submit", "chat.new_thread"],
             destructive: true, openWorld: true, capability: "chat.manage")
         add(.chat, [
             "chat.focus", "chat.close", "chat.cancel", "chat.select_thread", "chat.rename",
-            "chat.workspace_set", "chat.provider_set", "chat.model_set", "chat.effort_set",
+            "chat.workspace_set", "chat.model_set", "chat.effort_set",
         ], destructive: true, idempotent: true, openWorld: true, capability: "chat.manage")
 
         add(.channel, ["channel.context"], readOnly: true, idempotent: true,
@@ -156,7 +152,7 @@ public enum InfinittyCommandOperationCatalog {
 
         add(.workspace, [
             "workspace.sidebar_visibility_set", "workspace.page_select",
-            "workspace.folder_open", "workspace.refresh", "workspace.diff_mode_set",
+            "workspace.folder_open", "workspace.diff_mode_set",
             "workspace.todos_set",
         ], idempotent: true, capability: "workspace.manage")
         add(.workspace, [
@@ -165,7 +161,7 @@ public enum InfinittyCommandOperationCatalog {
         ], destructive: true, openWorld: true, capability: "workspace.write", approval: true)
 
         add(.surface, ["surface.present"], capability: "surface.present")
-        add(.surface, ["surface.update", "surface.close"], destructive: true,
+        add(.surface, ["surface.close"], destructive: true,
             idempotent: true, capability: "surface.present")
 
         add(.presence, [
@@ -174,16 +170,20 @@ public enum InfinittyCommandOperationCatalog {
         ], idempotent: true, capability: "presence.manage")
         add(.presence, ["presence.activity_show"], capability: "presence.manage")
 
-        add(.system, ["system.settings_get", "system.pet_list"],
+        add(.system, [
+            "system.settings_get", "system.pet_list", "system.permission_status",
+        ],
             readOnly: true, idempotent: true,
             capability: "system.observe")
         add(.system, [
             "system.settings_open", "system.about_open", "system.permission_open",
-            "system.settings_set",
+            "system.permission_request",
             "system.pet_select", "system.pet_visibility_set", "system.pet_mode_set",
             "system.pet_scale_set",
         ],
             idempotent: true, capability: "system.manage")
+        add(.system, ["system.settings_set"], destructive: true,
+            idempotent: true, capability: "system.manage", approval: true)
         add(.system, ["system.config_reload", "system.voice_set"],
             capability: "system.manage")
         add(.system, ["system.updates_check"], readOnly: true, idempotent: true,
