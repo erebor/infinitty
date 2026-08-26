@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct ConversationQualityEvent: Codable, Equatable {
@@ -110,6 +111,7 @@ final class ConversationQualityLog: @unchecked Sendable {
     private let moveData: (URL, URL) throws -> Void
     private let persistData: (Data, URL) throws -> Void
     private let removeMarkerData: (URL) throws -> Void
+    private let beforeDataFileOpen: ((URL) -> Void)?
     private var previousAssistantText: [String: String] = [:]
     private var conversationRecency: [String: UInt64] = [:]
     private var conversationClock: UInt64 = 0
@@ -137,7 +139,8 @@ final class ConversationQualityLog: @unchecked Sendable {
         removeData: ((URL) throws -> Void)? = nil,
         moveData: ((URL, URL) throws -> Void)? = nil,
         persistData: ((Data, URL) throws -> Void)? = nil,
-        removeMarkerData: ((URL) throws -> Void)? = nil
+        removeMarkerData: ((URL) throws -> Void)? = nil,
+        beforeDataFileOpen: ((URL) -> Void)? = nil
     ) {
         self.fileManager = fileManager
         self.maximumFileBytes = max(1_024, maximumFileBytes)
@@ -159,6 +162,7 @@ final class ConversationQualityLog: @unchecked Sendable {
         }
         self.removeMarkerData = removeMarkerData
             ?? { try fileManager.removeItem(at: $0) }
+        self.beforeDataFileOpen = beforeDataFileOpen
         self.ioQueue = DispatchQueue(
             label: "com.jasonkneen.infinitty.conversation-quality",
             qos: .utility)
@@ -300,16 +304,12 @@ final class ConversationQualityLog: @unchecked Sendable {
             guard data.count + 1 <= maximumFileBytes else { return }
             data.append(0x0A)
             let url = logURL(for: event.timestamp, anticipatedBytes: data.count)
-            let existedBeforeAppend = fileManager.fileExists(atPath: url.path)
-            if !existedBeforeAppend {
-                fileManager.createFile(
-                    atPath: url.path, contents: nil,
-                    attributes: [.posixPermissions: 0o600])
-                if let identity = fileIdentity(at: url) {
-                    processCreatedFileIdentities[url.lastPathComponent] = identity
-                }
+            beforeDataFileOpen?(url)
+            let opened = try openLogFile(at: url)
+            if let identity = opened.createdIdentity {
+                processCreatedFileIdentities[url.lastPathComponent] = identity
             }
-            let handle = try FileHandle(forWritingTo: url)
+            let handle = opened.handle
             defer { try? handle.close() }
             try handle.seekToEnd()
             try handle.write(contentsOf: data)
@@ -701,9 +701,10 @@ final class ConversationQualityLog: @unchecked Sendable {
         let size = (try? url.resourceValues(
             forKeys: [.fileSizeKey]).fileSize) ?? 0
         if !isInitialRecovery {
-            let identity = fileIdentity(at: url)
-            if processedBytes[name] == size,
-               processCreatedFileIdentities[name] == identity {
+            if let currentIdentity = fileIdentity(at: url),
+               let createdIdentity = processCreatedFileIdentities[name],
+               processedBytes[name] == size,
+               createdIdentity == currentIdentity {
                 legacyUnresolvedSegments.remove(name)
             } else {
                 legacyUnresolvedSegments.insert(name)
@@ -833,13 +834,39 @@ final class ConversationQualityLog: @unchecked Sendable {
     }
 
     private func fileIdentity(at url: URL) -> String? {
-        guard let attributes = try? fileManager.attributesOfItem(
-            atPath: url.path),
-              let system = attributes[.systemNumber] as? NSNumber,
-              let file = attributes[.systemFileNumber] as? NSNumber else {
-            return nil
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return nil }
+        return fileIdentity(from: info)
+    }
+
+    private func openLogFile(
+        at url: URL
+    ) throws -> (handle: FileHandle, createdIdentity: String?) {
+        let flags = O_WRONLY | O_CLOEXEC | O_NOFOLLOW
+        var descriptor = Darwin.open(
+            url.path, flags | O_CREAT | O_EXCL, mode_t(0o600))
+        let created = descriptor >= 0
+        if descriptor < 0, errno == EEXIST {
+            descriptor = Darwin.open(url.path, flags)
         }
-        return "\(system.uint64Value):\(file.uint64Value)"
+        guard descriptor >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let handle = FileHandle(
+            fileDescriptor: descriptor, closeOnDealloc: true)
+        return (
+            handle,
+            created ? fileIdentity(fileDescriptor: descriptor) : nil)
+    }
+
+    private func fileIdentity(fileDescriptor: Int32) -> String? {
+        var info = stat()
+        guard fstat(fileDescriptor, &info) == 0 else { return nil }
+        return fileIdentity(from: info)
+    }
+
+    private func fileIdentity(from info: stat) -> String {
+        "\(UInt64(info.st_dev)):\(UInt64(info.st_ino))"
     }
 
     private func sortedLogFiles(_ urls: [URL]) -> [URL] {

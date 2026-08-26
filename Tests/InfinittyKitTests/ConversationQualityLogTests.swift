@@ -700,7 +700,23 @@ final class ConversationQualityLogTests: XCTestCase {
             forKeys: [.contentModificationDateKey]).contentModificationDate)
         let segmentURL = directory.appendingPathComponent("2026-04-02.jsonl")
         let otherURL = directory.appendingPathComponent("2026-04-03.jsonl")
-        let originalData = Data(repeating: 0x78, count: 200)
+        let formatter = ISO8601DateFormatter()
+        let replacementDate = try XCTUnwrap(
+            formatter.date(from: "2026-04-02T12:00:00Z"))
+        let replacementEvent = ConversationQualityEvent(
+            timestamp: replacementDate, conversationID: "live-race",
+            surface: "chat", kind: "message", role: "You",
+            text: "trigger recovery", tool: nil, toolPhase: nil,
+            toolSucceeded: nil, toolErrorCode: nil, argumentKeys: nil,
+            signals: [])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var replacementEventData = try encoder.encode(replacementEvent)
+        replacementEventData.append(0x0A)
+        let externalPrefix = Data(repeating: 0x78, count: 120)
+        let originalData = Data(
+            repeating: 0x78,
+            count: externalPrefix.count + replacementEventData.count)
         try originalData.write(to: segmentURL)
         try originalData.write(to: otherURL)
         for url in [segmentURL, otherURL] {
@@ -712,20 +728,26 @@ final class ConversationQualityLogTests: XCTestCase {
         var failedEvidenceRemoval = false
         let log = ConversationQualityLog(
             directoryURL: directory, maximumFileBytes: 1_024,
-            maximumTotalBytes: 1_024,
+            maximumTotalBytes: 2_048,
             removeData: { url in
                 if url.pathExtension == "evidence", !failedEvidenceRemoval {
                     failedEvidenceRemoval = true
                     throw CocoaError(.fileWriteNoPermission)
                 }
                 try FileManager.default.removeItem(at: url)
+            },
+            beforeDataFileOpen: { url in
+                guard url.lastPathComponent == segmentURL.lastPathComponent,
+                      !FileManager.default.fileExists(atPath: url.path) else {
+                    return
+                }
+                try? externalPrefix.write(to: url)
             })
         XCTAssertEqual(log.legacyUnresolvedSegmentCount(), 2)
         try FileManager.default.removeItem(at: otherURL)
-        try Data(repeating: 0x78, count: originalData.count).write(to: segmentURL)
         log.recordMessage(
-            conversationID: "other", surface: "chat", role: "You",
-            text: "trigger recovery", timestamp: Date(timeIntervalSince1970: 0))
+            conversationID: "live-race", surface: "chat", role: "You",
+            text: "trigger recovery", timestamp: replacementDate)
         _ = log.summary()
 
         XCTAssertEqual(log.legacyUnresolvedSegmentCount(), 2)
