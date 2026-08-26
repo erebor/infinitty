@@ -152,10 +152,12 @@ final class ConversationQualityLog: @unchecked Sendable {
     ) {
         let boundedConversationID = Self.boundedUTF8(
             conversationID, limit: maximumMetadataBytes)
+        let analysisText = Self.boundedUTF8(
+            text, limit: min(8_192, maximumMessageBytes))
         analysisLock.lock()
         let prior = previousAssistantText[boundedConversationID]
         let signals = ConversationQualityAnalyzer.signals(
-            role: role, text: text, previousAssistantText: prior)
+            role: role, text: analysisText, previousAssistantText: prior)
         let normalizedRole = role.lowercased()
         if normalizedRole != "you" && normalizedRole != "user" {
             previousAssistantText[boundedConversationID] = Self.boundedUTF8(
@@ -201,9 +203,9 @@ final class ConversationQualityLog: @unchecked Sendable {
             toolErrorCode: outcome.errorCode.map {
                 Self.boundedUTF8($0, limit: maximumMetadataBytes)
             },
-            argumentKeys: argumentKeys.sorted().prefix(maximumArgumentKeys).map {
+            argumentKeys: argumentKeys.prefix(maximumArgumentKeys).map {
                 Self.boundedUTF8($0, limit: maximumMetadataBytes)
-            },
+            }.sorted(),
             signals: outcome.succeeded == false ? ["tool_failure"] : []))
     }
 
@@ -242,7 +244,13 @@ final class ConversationQualityLog: @unchecked Sendable {
                 attributes: [.posixPermissions: 0o700])
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
-            var data = try encoder.encode(event)
+            var storedEvent = event
+            var data = try encoder.encode(storedEvent)
+            if data.count + 1 > maximumFileBytes {
+                storedEvent = compactStorageEvent(from: event)
+                data = try encoder.encode(storedEvent)
+            }
+            guard data.count + 1 <= maximumFileBytes else { return }
             data.append(0x0A)
             let url = logURL(for: event.timestamp, anticipatedBytes: data.count)
             if !fileManager.fileExists(atPath: url.path) {
@@ -254,7 +262,7 @@ final class ConversationQualityLog: @unchecked Sendable {
             defer { try? handle.close() }
             try handle.seekToEnd()
             try handle.write(contentsOf: data)
-            applyToAggregate(event)
+            applyToAggregate(storedEvent)
             processedBytes[url.lastPathComponent] = Int(handle.offsetInFile)
             enforceRetention()
             persistCheckpoint()
@@ -276,6 +284,7 @@ final class ConversationQualityLog: @unchecked Sendable {
                     ConversationQualitySummary.self, from: data) {
             setAggregate(legacy)
             processedBytes = currentLogFileSizes()
+            replayLegacyTail(after: summaryModificationDate)
         }
         replayUncheckpointedEvents()
         persistCheckpoint()
@@ -326,6 +335,12 @@ final class ConversationQualityLog: @unchecked Sendable {
         directoryURL.appendingPathComponent("quality-summary.json")
     }
 
+    private var summaryModificationDate: Date {
+        (try? summaryURL.resourceValues(
+            forKeys: [.contentModificationDateKey]).contentModificationDate)
+            ?? .distantFuture
+    }
+
     private func currentLogFileSizes() -> [String: Int] {
         let files = (try? fileManager.contentsOfDirectory(
             at: directoryURL, includingPropertiesForKeys: [.fileSizeKey])) ?? []
@@ -337,6 +352,40 @@ final class ConversationQualityLog: @unchecked Sendable {
         })
     }
 
+    private func replayLegacyTail(after checkpointDate: Date) {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let files = sortedLogFiles((try? fileManager.contentsOfDirectory(
+            at: directoryURL, includingPropertiesForKeys: nil)) ?? [])
+        for url in files {
+            guard let data = try? Data(contentsOf: url) else { continue }
+            for line in data.split(separator: 0x0A) {
+                guard let event = try? decoder.decode(
+                    ConversationQualityEvent.self, from: Data(line)),
+                    event.timestamp > checkpointDate else { continue }
+                applyToAggregate(event)
+            }
+        }
+    }
+
+    private func compactStorageEvent(
+        from event: ConversationQualityEvent
+    ) -> ConversationQualityEvent {
+        ConversationQualityEvent(
+            timestamp: event.timestamp,
+            conversationID: "truncated",
+            surface: "diagnostic",
+            kind: event.kind,
+            role: event.role.map { _ in "truncated" },
+            text: event.text.map { _ in "[truncated for local diagnostic retention]" },
+            tool: event.tool.map(Self.canonicalToolName),
+            toolPhase: event.toolPhase,
+            toolSucceeded: event.toolSucceeded,
+            toolErrorCode: event.toolErrorCode.map { _ in "metadata_truncated" },
+            argumentKeys: event.argumentKeys.map { _ in [] },
+            signals: event.signals)
+    }
+
     private func applyToAggregate(_ event: ConversationQualityEvent) {
         guard !(event.kind == "tool" && event.toolPhase == "start") else { return }
         aggregateEventCount += 1
@@ -346,7 +395,8 @@ final class ConversationQualityLog: @unchecked Sendable {
             if event.toolSucceeded == false {
                 aggregateFailedToolCallCount += 1
                 if let tool = event.tool {
-                    aggregateToolFailureCounts[tool, default: 0] += 1
+                    aggregateToolFailureCounts[
+                        Self.canonicalToolName(tool), default: 0] += 1
                 }
             }
         }
@@ -360,8 +410,18 @@ final class ConversationQualityLog: @unchecked Sendable {
         aggregateMessageCount = summary.messageCount
         aggregateToolCallCount = summary.toolCallCount
         aggregateFailedToolCallCount = summary.failedToolCallCount
-        aggregateSignalCounts = summary.signalCounts
-        aggregateToolFailureCounts = summary.toolFailureCounts
+        let allowedSignals = Set([
+            "confusion", "capability_gap", "permission_block",
+            "incorrect_capability_denial", "success_claim_disputed", "tool_failure",
+        ])
+        aggregateSignalCounts = summary.signalCounts.reduce(into: [:]) { result, entry in
+            guard allowedSignals.contains(entry.key) else { return }
+            result[entry.key, default: 0] += entry.value
+        }
+        aggregateToolFailureCounts = summary.toolFailureCounts.reduce(into: [:]) {
+            result, entry in
+            result[Self.canonicalToolName(entry.key), default: 0] += entry.value
+        }
     }
 
     private func aggregateSummary() -> ConversationQualitySummary {

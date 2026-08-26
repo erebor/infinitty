@@ -430,6 +430,14 @@ final class VoiceController: NSObject, ObservableObject {
       turnDetection: UserDefaults.standard.string(forKey: "VoiceTurnDetection") ?? "manual")
 
     let session = RealtimeVoiceSession(config: config)
+    installRealtimeCallbacks(on: session)
+
+    try session.start()
+    sessionHandle = session
+    print("[Voice] connecting to \(url.absoluteString)")
+  }
+
+  func installRealtimeCallbacks(on session: RealtimeVoiceSession) {
     session.onTranscript = { [weak self] turn in self?.handleTranscript(turn) }
     session.onToolEvent = { [weak self] event in self?.handleToolEvent(event) }
     session.onActivity = { [weak self] text in self?.updateActivity(text) }
@@ -465,10 +473,6 @@ final class VoiceController: NSObject, ObservableObject {
     session.toolDispatch = { [weak self] name, args in
       await self?.runTool(name: name, args: args) ?? "Tool handler unavailable"
     }
-
-    try session.start()
-    sessionHandle = session
-    print("[Voice] connecting to \(url.absoluteString)")
   }
 
   /// Runs a model tool call against the cursor/agent tool handler.

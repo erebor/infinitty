@@ -206,8 +206,8 @@ final class VoiceCommandBridgeTests: XCTestCase {
             url: try XCTUnwrap(URL(string: "wss://example.invalid/realtime")),
             apiKey: "test", voice: "test", instructions: "test", tools: [],
             inputDeviceID: nil))
+        controller.installRealtimeCallbacks(on: session)
         session.toolDispatch = { _, _ in "{\"ok\":true}" }
-        session.onToolEvent = { event in controller.handleToolEvent(event) }
         let delivered = expectation(description: "completed tool event delivered")
         controller.onToolEvent = { event in
             if event.phase == .done { delivered.fulfill() }

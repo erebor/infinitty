@@ -185,11 +185,13 @@ final class ConversationQualityLogTests: XCTestCase {
         let legacy = ConversationQualitySummary(
             eventCount: 80, messageCount: 70, toolCallCount: 10,
             failedToolCallCount: 3, signalCounts: ["confusion": 9],
-            toolFailureCounts: ["clipboard_action": 3])
-        try JSONEncoder().encode(legacy).write(
-            to: directory.appendingPathComponent("quality-summary.json"))
+            toolFailureCounts: [
+                "clipboard_action": 3,
+                String(repeating: "legacy_unknown", count: 1_000): 4,
+            ])
         let retained = ConversationQualityEvent(
-            timestamp: Date(), conversationID: "chat", surface: "chat",
+            timestamp: Date(timeIntervalSince1970: 1),
+            conversationID: "chat", surface: "chat",
             kind: "message", role: "You", text: "already counted",
             tool: nil, toolPhase: nil, toolSucceeded: nil, toolErrorCode: nil,
             argumentKeys: nil, signals: [])
@@ -199,15 +201,49 @@ final class ConversationQualityLogTests: XCTestCase {
         retainedData.append(0x0A)
         try retainedData.write(
             to: directory.appendingPathComponent("2026-08-26-12.jsonl"))
+        try JSONEncoder().encode(legacy).write(
+            to: directory.appendingPathComponent("quality-summary.json"))
 
         let migrated = ConversationQualityLog(directoryURL: directory)
-        XCTAssertEqual(migrated.summary(), legacy)
+        XCTAssertEqual(migrated.summary().eventCount, 80)
+        XCTAssertEqual(migrated.summary().toolFailureCounts, [
+            "clipboard_action": 3, "unknown_tool": 4,
+        ])
         migrated.recordMessage(
             conversationID: "chat", surface: "chat", role: "You", text: "new")
         XCTAssertEqual(migrated.summary().eventCount, 81)
         XCTAssertEqual(
             ConversationQualityLog(directoryURL: directory).summary().eventCount,
             81)
+    }
+
+    func testLegacySummaryMigrationReplaysRawTailNewerThanSummaryFile() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        let legacy = ConversationQualitySummary(
+            eventCount: 12, messageCount: 12, toolCallCount: 0,
+            failedToolCallCount: 0, signalCounts: [:], toolFailureCounts: [:])
+        let summaryURL = directory.appendingPathComponent("quality-summary.json")
+        try JSONEncoder().encode(legacy).write(to: summaryURL)
+        let checkpointDate = try XCTUnwrap(summaryURL.resourceValues(
+            forKeys: [.contentModificationDateKey]).contentModificationDate)
+        let tail = ConversationQualityEvent(
+            timestamp: checkpointDate.addingTimeInterval(1),
+            conversationID: "chat", surface: "chat", kind: "message",
+            role: "You", text: "raw tail", tool: nil, toolPhase: nil,
+            toolSucceeded: nil, toolErrorCode: nil, argumentKeys: nil, signals: [])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var data = try encoder.encode(tail)
+        data.append(0x0A)
+        try data.write(to: directory.appendingPathComponent("2026-08-26.jsonl"))
+
+        let migrated = ConversationQualityLog(directoryURL: directory).summary()
+        XCTAssertEqual(migrated.eventCount, 13)
+        XCTAssertEqual(migrated.messageCount, 13)
     }
 
     func testOversizedToolMetadataIsBoundedWithinFileAndRetentionCaps() throws {
@@ -226,6 +262,34 @@ final class ConversationQualityLogTests: XCTestCase {
                 "key-\($0)-" + String(repeating: "x", count: 2_000)
             }, result: "{\"ok\":true}")
         XCTAssertEqual(log.summary().toolCallCount, 1)
+
+        let files = try FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.fileSizeKey])
+            .filter { $0.pathExtension == "jsonl" }
+        let sizes = try files.map {
+            try $0.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        }
+        XCTAssertTrue(sizes.allSatisfy { $0 <= 1_024 })
+        XCTAssertLessThanOrEqual(sizes.reduce(0, +), 4_096)
+    }
+
+    func testJSONEscapingCannotExceedTheEncodedFileCap() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let log = ConversationQualityLog(
+            directoryURL: directory,
+            maximumFileBytes: 1_024,
+            maximumTotalBytes: 4_096)
+        log.recordMessage(
+            conversationID: "chat", surface: "chat", role: "assistant",
+            text: String(repeating: "\n\t\u{0001}", count: 10_000))
+        log.recordTool(
+            conversationID: "voice", surface: "voice", tool: "cursor_action",
+            phase: "done",
+            argumentKeys: Array(repeating: String(repeating: "\n", count: 2_000), count: 20),
+            result: "{\"ok\":true}")
+        XCTAssertEqual(log.summary().eventCount, 2)
 
         let files = try FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: [.fileSizeKey])

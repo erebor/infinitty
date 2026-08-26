@@ -233,7 +233,7 @@ final class FloatingCursorToolHandler: NSObject {
       summary.toolFailureCounts.sorted(by: { $0.key < $1.key }).prefix(64)))
     return try jsonString([
       "ok": true,
-      "log_directory": conversationQualityLog.directoryURL.path,
+      "log_directory": String(conversationQualityLog.directoryURL.path.prefix(2_048)),
       "events": summary.eventCount,
       "messages": summary.messageCount,
       "tool_calls": summary.toolCallCount,
