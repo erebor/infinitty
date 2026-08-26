@@ -4,8 +4,26 @@ import XCTest
 @testable import InfinittyKit
 
 final class ConfigTests: XCTestCase {
-    func testBuiltInPetIsEnabledByDefault() {
-        XCTAssertEqual(AppConfig().pet, "infinitty")
+    func testPetIsDisabledByDefault() {
+        XCTAssertNil(AppConfig().pet)
+        XCTAssertFalse(AppConfig().petHidden)
+    }
+
+    func testPetHiddenUntilNeededSurvivesSerialization() {
+        var config = AppConfig()
+        config.pet = "infinitty"
+        config.petHidden = true
+
+        var reparsed = AppConfig()
+        reparsed.apply(fileContents: config.serialize())
+        XCTAssertEqual(reparsed.pet, "infinitty")
+        XCTAssertTrue(reparsed.petHidden)
+
+        var shown = AppConfig()
+        shown.pet = "infinitty"
+        var reparsedShown = AppConfig()
+        reparsedShown.apply(fileContents: shown.serialize())
+        XCTAssertFalse(reparsedShown.petHidden)
     }
 
     func testBundledInterfaceFontIsTheDefaultAt15Points() {

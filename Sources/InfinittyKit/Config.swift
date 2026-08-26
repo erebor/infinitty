@@ -66,9 +66,13 @@ struct AppConfig: Equatable {
     var interfaceFontSize: CGFloat = 15
     var palette: [Int: UInt32] = [:] // index (0-255) -> 0xRRGGBB overrides
     var trafficLights = "circle" // circle | square | rectangle | diamond
-    var pet: String? = "infinitty" // built-in name, codex pet name, or directory path
+    /// Off by default: the pet is opt-in, set a name in Settings to show it.
+    var pet: String? // built-in name, codex pet name, or directory path
     var petScale: CGFloat = 0.5
     var petMode = "window" // window = one pet (follows focus) | pane = every split
+    /// "Hide Until Needed" from the pet's context menu. Persisted so the
+    /// choice survives relaunch instead of resetting to visible.
+    var petHidden = false
     // Background styling: opacity and blur effect
     var backgroundOpacity: CGFloat = 1.0 // 0.0 (transparent) to 1.0 (opaque)
     var backgroundBlurRadius: CGFloat = 0 // 0 (disabled) to 20+ (blur strength)
@@ -280,6 +284,8 @@ struct AppConfig: Equatable {
                 pet = ["none", "off", "false"].contains(normalized) ? nil : value
             case "pet-scale":
                 if let v = Double(value) { petScale = CGFloat(v) }
+            case "pet-hidden", "pet-hide", "hide-pet":
+                petHidden = AppConfig.parseBool(value)
             case "pet-mode", "petmode":
                 switch value.lowercased() {
                 case "pane", "all", "every": petMode = "pane"
@@ -470,6 +476,7 @@ struct AppConfig: Equatable {
             out += "pet = \(p)\n"
             out += "pet-scale = \(Double(petScale))\n"
             if petMode != "window" { out += "pet-mode = pane\n" }
+            if petHidden { out += "pet-hidden = true\n" }
         } else {
             out += "pet = none\n"
         }

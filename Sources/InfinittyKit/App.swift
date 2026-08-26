@@ -1533,6 +1533,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     /// A matched menu key equivalent consumes its keyDown even when the
     /// action cannot act. Re-deliver the event to the key window's first
     /// responder so the keystroke is not silently dropped.
+    /// True when keyboard input in `window` is going to a text editor
+    /// (NSTextView / field editor, e.g. the chat composer) rather than a
+    /// terminal, so editing shortcuts must not be hijacked by tab commands.
+    private func firstResponderIsTextEditor(in window: NSWindow) -> Bool {
+        window.firstResponder is NSTextView
+    }
+
     private func forwardCurrentKeyEventToFirstResponder() {
         guard let event = NSApp.currentEvent, event.type == .keyDown,
               let responder = NSApp.keyWindow?.firstResponder
@@ -1548,8 +1555,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             return
         }
         // In a non-tabbed key window (Settings fields, the rename popover)
-        // ⇧⌘←/→ is the select-to-line-edge editing command, not tab cycling.
-        guard current.tabbingIdentifier == "infinitty" else {
+        // or while a text editor (chat composer) has focus, ⇧⌘←/→ is the
+        // select-to-line-edge editing command, not tab cycling.
+        guard current.tabbingIdentifier == "infinitty",
+              !firstResponderIsTextEditor(in: current) else {
             forwardCurrentKeyEventToFirstResponder()
             return
         }
@@ -1563,7 +1572,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             refreshShortcutHints()
             return
         }
-        guard current.tabbingIdentifier == "infinitty" else {
+        guard current.tabbingIdentifier == "infinitty",
+              !firstResponderIsTextEditor(in: current) else {
             forwardCurrentKeyEventToFirstResponder()
             return
         }
@@ -4301,6 +4311,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 itemStack.orientation = .horizontal
                 itemStack.spacing = 8
                 itemStack.alignment = .centerY
+                itemStack.distribution = .fill
                 itemStack.edgeInsets = NSEdgeInsets(top: 5, left: 4, bottom: 5, right: 2)
                 itemStack.wantsLayer = true
                 itemStack.layer?.cornerRadius = 6
@@ -4354,39 +4365,58 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 copy.setContentHuggingPriority(.defaultLow, for: .horizontal)
                 itemStack.addArrangedSubview(copy)
 
+                let actionSpacer = NSView()
+                actionSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+                actionSpacer.setContentCompressionResistancePriority(
+                    .defaultLow, for: .horizontal)
+                itemStack.addArrangedSubview(actionSpacer)
+
+                let actions = NSStackView()
+                actions.orientation = .horizontal
+                actions.alignment = .centerY
+                actions.spacing = 4
+                actions.distribution = .fill
+                actions.setContentHuggingPriority(.required, for: .horizontal)
+                actions.setContentCompressionResistancePriority(.required, for: .horizontal)
+
                 let focusBtn = NSButton()
                 focusBtn.title = ""
                 focusBtn.image = NSImage(
                     systemSymbolName: "arrow.up.right",
                     accessibilityDescription: "Focus \(member.name)")
+                focusBtn.symbolConfiguration = NSImage.SymbolConfiguration(
+                    pointSize: 11, weight: .regular)
                 focusBtn.imagePosition = .imageOnly
                 focusBtn.isBordered = false
                 focusBtn.contentTintColor = .secondaryLabelColor
-                focusBtn.widthAnchor.constraint(equalToConstant: 20).isActive = true
-                focusBtn.heightAnchor.constraint(equalToConstant: 20).isActive = true
+                focusBtn.widthAnchor.constraint(equalToConstant: 18).isActive = true
+                focusBtn.heightAnchor.constraint(equalToConstant: 18).isActive = true
                 focusBtn.toolTip = "Focus \(member.name)"
                 focusBtn.setAccessibilityLabel("Focus \(member.name)")
                 focusBtn.target = self
                 focusBtn.action = #selector(focusEndpointButton(_:))
                 focusBtn.identifier = NSUserInterfaceItemIdentifier(member.endpointID)
-                itemStack.addArrangedSubview(focusBtn)
+                actions.addArrangedSubview(focusBtn)
 
                 let removeBtn = NSButton()
                 removeBtn.title = ""
                 removeBtn.image = NSImage(
                     systemSymbolName: "xmark",
                     accessibilityDescription: "Remove \(member.name) from Channel")
+                removeBtn.symbolConfiguration = NSImage.SymbolConfiguration(
+                    pointSize: 11, weight: .regular)
                 removeBtn.imagePosition = .imageOnly
                 removeBtn.isBordered = false
                 removeBtn.contentTintColor = .secondaryLabelColor
-                removeBtn.widthAnchor.constraint(equalToConstant: 20).isActive = true
-                removeBtn.heightAnchor.constraint(equalToConstant: 20).isActive = true
+                removeBtn.widthAnchor.constraint(equalToConstant: 18).isActive = true
+                removeBtn.heightAnchor.constraint(equalToConstant: 18).isActive = true
                 removeBtn.toolTip = "Remove \(member.name) from Channel"
                 removeBtn.setAccessibilityLabel("Remove \(member.name) from Channel")
                 removeBtn.target = self
                 removeBtn.action = #selector(removeEndpointFromChannel(_:))
                 removeBtn.identifier = NSUserInterfaceItemIdentifier(member.endpointID)
-                itemStack.addArrangedSubview(removeBtn)
+                actions.addArrangedSubview(removeBtn)
+                itemStack.addArrangedSubview(actions)
 
                 let gesture = NSClickGestureRecognizer(target: self, action: #selector(jumpToEndpoint(_:)))
                 gesture.delegate = self
@@ -5977,7 +6007,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     /// One assistant per session (kept so the popover survives focus changes).
     private var petAssistants: [Int: PetAssistant] = [:]
-    private var petHiddenUntilNeeded = false
+    /// Mirrors `config.petHidden` so "Hide Until Needed" survives relaunch.
+    private var petHiddenUntilNeeded: Bool {
+        get { config.petHidden }
+        set { config.petHidden = newValue }
+    }
     private var temporarilyRevealedPetSessionID: Int?
 
     private func configureSessionNotch() {
@@ -6234,13 +6268,25 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private func hidePetUntilNeeded() {
         petHiddenUntilNeeded = true
         temporarilyRevealedPetSessionID = nil
+        savePetVisibility()
         refreshPets()
     }
 
     private func keepPetVisible() {
         petHiddenUntilNeeded = false
         temporarilyRevealedPetSessionID = nil
+        savePetVisibility()
         refreshPets()
+    }
+
+    /// Persist the hide/show choice so it is still in force next launch.
+    private func savePetVisibility() {
+        do {
+            try config.saveAll()
+        } catch {
+            FileHandle.standardError.write(
+                Data("infinitty: could not save pet visibility: \(error)\n".utf8))
+        }
     }
 
     private func presentPetMessage(
@@ -7890,6 +7936,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         let editItem = NSMenuItem()
         main.addItem(editItem)
         let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         editMenu.addItem(
             withTitle: "Copy",
             action: #selector(TerminalView.copy(_:)),
@@ -7899,6 +7949,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             withTitle: "Paste",
             action: #selector(TerminalView.paste(_:)),
             keyEquivalent: "v"
+        )
+        editMenu.addItem(
+            withTitle: "Select All",
+            action: #selector(NSText.selectAll(_:)),
+            keyEquivalent: "a"
         )
         editItem.submenu = editMenu
 

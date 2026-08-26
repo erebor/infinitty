@@ -825,7 +825,12 @@ struct TitermAssistantPanel: View {
             // Typing abandons a history walk, exactly like a shell.
             if completion.isBrowsingHistory { completion.endHistoryWalk() }
             completion.projectRoot = runState.projectRoot
-            completion.agents = model.agents.map { ($0.value, $0.label) }
+            // `@` completes the chat's roster (the names routing actually
+            // accepts), with enabled state. `model.agents` is the provider
+            // picker (Auto/Claude/Codex) — those are not mention targets.
+            completion.agents = model.roster.isEmpty
+                ? model.agents.map { ($0.value, $0.label, true) }
+                : model.roster.map { ($0.id, $0.name, $0.isEnabled) }
             completion.textChanged(text)
         }
     }

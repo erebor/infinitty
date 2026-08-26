@@ -131,15 +131,20 @@ enum ComposerCompletion {
         let detail: String?
         /// Exactly what replaces the token, prefix included.
         let insertion: String
+        /// Agents only: a disabled roster member is still listed (so you can
+        /// see who is in the chat) but drawn dimmed and marked, because
+        /// mentioning it is rejected by `ChatEnsemble.route`.
+        let isEnabled: Bool
 
         init(
             kind: Kind, label: String, detail: String? = nil,
-            insertion: String? = nil
+            insertion: String? = nil, isEnabled: Bool = true
         ) {
             self.id = "\(kind.rawValue):\(label)"
             self.kind = kind
             self.label = label
             self.detail = detail
+            self.isEnabled = isEnabled
             self.insertion = insertion
                 ?? (kind == .file || kind == .agent ? "@\(label)" : "/\(label)")
         }

@@ -11,8 +11,9 @@ final class ComposerCompletionModel: ObservableObject {
 
     /// Repo the `@` file list is drawn from. Set by the owning assistant.
     var projectRoot: String?
-    /// Ensemble agents that can be tagged with `@`.
-    var agents: [(id: String, label: String)] = []
+    /// Ensemble roster that can be tagged with `@` — the chat's actual
+    /// participants (aliases like `opus`, `fable`), not the provider list.
+    var agents: [(id: String, label: String, isEnabled: Bool)] = []
 
     private var history = ComposerHistory()
 
@@ -36,9 +37,13 @@ final class ComposerCompletionModel: ObservableObject {
         case .at:
             // Agents first: there are a handful of them and hundreds of files,
             // so ranking alone would bury the thing you meant.
-            candidates = agents.map {
-                .init(kind: .agent, label: $0.label, detail: "agent",
-                      insertion: "@\($0.label)")
+            // Enabled agents before disabled ones so the ones you can actually
+            // talk to are at the top of the menu.
+            let roster = agents.sorted { $0.isEnabled && !$1.isEnabled }
+            candidates = roster.map {
+                .init(kind: .agent, label: $0.label,
+                      detail: $0.isEnabled ? "agent" : "agent · disabled",
+                      insertion: "@\($0.label)", isEnabled: $0.isEnabled)
             } + ComposerCatalog.shared.files(projectRoot: projectRoot)
         case .slash:
             candidates = ComposerCatalog.shared
@@ -261,6 +266,16 @@ struct ComposerSuggestionList: View {
                 .foregroundStyle(
                     isSelected ? palette.accentForeground : palette.mutedForeground)
                 .frame(width: 14)
+            if suggestion.kind == .agent {
+                // Same language as the roster chips: a live dot for agents
+                // that will answer, a hollow one for disabled members.
+                Image(systemName: suggestion.isEnabled ? "circle.fill" : "circle")
+                    .font(.system(size: 6, weight: .bold))
+                    .foregroundStyle(
+                        suggestion.isEnabled ? Color.green : palette.mutedForeground)
+                    .frame(width: 8)
+                    .accessibilityLabel(suggestion.isEnabled ? "enabled" : "disabled")
+            }
             Text(suggestion.label)
                 .font(theme.typography.sans(theme.typography.sm))
                 .foregroundStyle(
@@ -285,6 +300,7 @@ struct ComposerSuggestionList: View {
             RoundedRectangle(cornerRadius: theme.radius.sm, style: .continuous)
                 .fill(isSelected ? palette.accent : .clear)
         )
+        .opacity(suggestion.isEnabled ? 1 : 0.55)
         .contentShape(Rectangle())
         .onTapGesture { onAccept(suggestion) }
         .onHover { if $0 { model.select(suggestion) } }

@@ -332,6 +332,12 @@ final class TerminalView: NSView {
     override func makeBackingLayer() -> CALayer {
         let layer = CAMetalLayer()
         layer.isOpaque = true
+        // A pane split/insert changes bounds several times before the render
+        // thread presents a drawable at the new size. With the default
+        // `.resize` gravity CA stretches the stale frame into the new bounds,
+        // so glyphs visibly balloon/squash. Anchor top-left instead: the old
+        // frame is clipped for a tick, never scaled.
+        layer.contentsGravity = .topLeft
         return layer
     }
 
@@ -387,11 +393,15 @@ final class TerminalView: NSView {
             height: min(PaneHeaderView.height, bounds.height))
         positionPaneShortcutHint()
         positionPetSpeechBubble()
+        let previousDrawableSize = metalLayer.drawableSize
         updateGeometry()
-        if inLiveResize {
+        if inLiveResize || metalLayer.drawableSize != previousDrawableSize {
             // Frame requests hop to the render thread (coalesced) — AppKit
             // main never touches the GPU here, so a saturated GPU drops
-            // resize frames instead of freezing input.
+            // resize frames instead of freezing input. Also kick on any
+            // programmatic size change (pane split/insert/close) so the
+            // correctly sized frame lands on the next tick rather than
+            // waiting for content to change.
             renderer.renderNow()
         }
     }
