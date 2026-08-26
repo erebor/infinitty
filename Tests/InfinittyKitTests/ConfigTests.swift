@@ -208,12 +208,12 @@ final class ConfigTests: XCTestCase {
             savedConfig = config
             saved.fulfill()
         }
-        let before = AppConfig().backgroundBlur
+        XCTAssertEqual(AppConfig().backgroundBlurRadius, 0)
 
-        controller.clickBlurCheckboxForTesting()
+        controller.setBlurRadiusForTesting(12)
 
         wait(for: [saved], timeout: 3)
-        XCTAssertEqual(savedConfig?.backgroundBlur, !before)
+        XCTAssertEqual(savedConfig?.backgroundBlurRadius, 12)
     }
 
 }

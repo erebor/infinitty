@@ -1,4 +1,5 @@
 import Foundation
+import ObjectiveC
 
 /// Append-only tracer for the pet-assistant ask path, so a GUI-only failure
 /// ("I hit send, nothing happens") leaves evidence in /tmp/infinitty-pet.log.
@@ -56,11 +57,18 @@ struct AssistantChatMessage {
     /// Structured configured-agent attribution. Canonical message text stays
     /// free of presentation prefixes so it can be safely reused as context.
     let author: String?
+    /// Display name of the ensemble peer whose @mention produced this turn,
+    /// when this was a peer follow-up. `nil` for a normal turn. Resolved once
+    /// from the live roster when the turn completes (see
+    /// `enqueuePeerFollowUps`/`completeRequest`), not re-derived on render, so
+    /// a later agent rename does not rewrite history.
+    let respondingToAuthor: String?
 
     init(
         role: String, text: String, createdAt: Date = Date(),
         tokenCount: Int? = nil,
         author: String? = nil,
+        respondingToAuthor: String? = nil,
         tokenUsage: AssistantRunEvent.TokenCounts? = nil
     ) {
         self.role = role
@@ -68,6 +76,7 @@ struct AssistantChatMessage {
         self.createdAt = createdAt
         self.tokenCount = tokenCount
         self.author = author
+        self.respondingToAuthor = respondingToAuthor
         self.tokenUsage = tokenUsage
     }
 
@@ -105,6 +114,9 @@ struct ChatThread: Identifiable {
     /// Most recently submitted composer effort for this thread. Prewarm must
     /// use the same native process identity as the turn it is overlapping.
     var lastSelectedEffort: String
+    /// Whether new Codex turns request the model's priority service tier.
+    /// Stored per thread so switching chats restores the visible toggle.
+    var lastSelectedFastMode: Bool
     /// Provider-reported usage and provider-designated reasoning summaries
     /// survive thread switches without being confused with visible estimates.
     var runTelemetry: AssistantRunTelemetrySnapshot
@@ -125,6 +137,7 @@ struct ChatThread: Identifiable {
         needsBackendBootstrap: Bool = false,
         backendEpoch: Int = 0,
         lastSelectedEffort: String = "Auto",
+        lastSelectedFastMode: Bool = false,
         runTelemetry: AssistantRunTelemetrySnapshot = AssistantRunTelemetrySnapshot(),
         generation: Int = 0,
         ensembleAgents: [ConfiguredChatAgent] = [],
@@ -140,6 +153,7 @@ struct ChatThread: Identifiable {
         self.needsBackendBootstrap = needsBackendBootstrap
         self.backendEpoch = backendEpoch
         self.lastSelectedEffort = lastSelectedEffort
+        self.lastSelectedFastMode = lastSelectedFastMode
         self.runTelemetry = runTelemetry
         self.generation = generation
         self.ensembleAgents = ensembleAgents
@@ -532,12 +546,17 @@ final class PetAssistantPanelView: NSView {
     /// "not asked yet"; the submenu shows its seed rows until an answer lands.
     private var discovered: [PetAssistant.AgentChoice.Kind: ProviderModels] = [:]
     var onShowFiles: (() -> Void)?
+    /// Routes local markdown links from the SwiftUI transcript to the owning
+    /// AppKit Files/diff viewer. Returning false keeps normal URL handling.
+    var onOpenLink: ((URL) -> Bool)?
     var onTerminalAccessChange: ((Bool) -> Void)?
-    var onAddAgent: ((String, String) -> Void)?
+    var onAddAgent: ((String, String, String?) -> Void)?
+    var onFastModeChange: ((Bool) -> Void)?
     var onToggleAgent: ((String) -> Void)?
     var onEditQueuedPrompt: ((String, String) -> Void)?
     var onDeleteQueuedPrompt: ((String) -> Void)?
     var onSendQueuedPromptNow: ((String) -> Void)?
+    var onHandoffQueuedPrompt: ((String) -> Void)?
     var onStop: (() -> Void)?
     var onNewChat: (() -> Void)?
     var onSelectThread: ((String) -> Void)?
@@ -626,13 +645,14 @@ final class PetAssistantPanelView: NSView {
         newChatButton.imagePosition = .imageLeading
         newChatButton.isBordered = false
         newChatButton.font = InterfaceTypography.appKitFont(
-            family: config.interfaceFontName,
+            family: config.interfaceFontFace,
             size: InterfaceTypography.defaultPointSize,
             weight: .medium)
         newChatButton.contentTintColor = .labelColor
         newChatButton.target = self
         newChatButton.action = #selector(newChatTapped)
         newChatButton.setAccessibilityLabel("New Chat")
+        newChatButton.toolTip = "Start a new chat"
         newChatButton.isHidden = presentation == .sidebar && hasExternalNewChatAction
 
         closeButton.image = NSImage(
@@ -641,6 +661,7 @@ final class PetAssistantPanelView: NSView {
         closeButton.contentTintColor = .secondaryLabelColor
         closeButton.target = self
         closeButton.action = #selector(closeTapped)
+        closeButton.toolTip = "Close chat"
         closeButton.isHidden = presentation == .sidebar
 
         separator.wantsLayer = true
@@ -703,7 +724,7 @@ final class PetAssistantPanelView: NSView {
         ])
 
         emptyStateLabel.font = InterfaceTypography.appKitFont(
-            family: config.interfaceFontName, size: 12)
+            family: config.interfaceFontFace, size: 12)
         emptyStateLabel.textColor = NSColor(white: 0.56, alpha: 1)
         emptyStateLabel.alignment = .left
         emptyStateLabel.lineBreakMode = .byWordWrapping
@@ -713,21 +734,22 @@ final class PetAssistantPanelView: NSView {
         showFilesButton.action = #selector(showFilesTapped)
         showFilesButton.bezelStyle = .inline
         showFilesButton.font = InterfaceTypography.appKitFont(
-            family: config.interfaceFontName, size: 12, weight: .medium)
+            family: config.interfaceFontFace, size: 12, weight: .medium)
         showFilesButton.contentTintColor = .labelColor
+        showFilesButton.toolTip = "Show attached files"
         showFilesButton.isHidden = true
     }
 
     private func configureComposer() {
         modelPicker.controlSize = .small
         modelPicker.font = InterfaceTypography.appKitFont(
-            family: config.interfaceFontName, size: 13, weight: .medium)
+            family: config.interfaceFontFace, size: 13, weight: .medium)
         populateModelPicker()
         modelPicker.isHidden = true
 
         effortPicker.controlSize = .regular
         effortPicker.font = InterfaceTypography.appKitFont(
-            family: config.interfaceFontName,
+            family: config.interfaceFontFace,
             size: InterfaceTypography.defaultPointSize)
         effortPicker.menu?.removeAllItems()
         for level in Self.fallbackEfforts {
@@ -740,6 +762,7 @@ final class PetAssistantPanelView: NSView {
         styleChip(modelButton)
         modelButton.imagePosition = .imageLeading
         modelButton.menu = makeModelMenu()
+        modelButton.toolTip = "Select model"
         refreshModelChip()
 
         addAgentButton.image = NSImage(
@@ -754,6 +777,7 @@ final class PetAssistantPanelView: NSView {
 
         styleChip(effortButton)
         effortButton.menu = makeEffortMenu()
+        effortButton.toolTip = "Set reasoning effort"
         refreshEffortChip()
 
         inputContainer.wantsLayer = true
@@ -768,9 +792,10 @@ final class PetAssistantPanelView: NSView {
         attachmentButton.contentTintColor = .secondaryLabelColor
         attachmentButton.target = self
         attachmentButton.action = #selector(attachmentTapped)
+        attachmentButton.toolTip = "Attach files"
 
         input.font = InterfaceTypography.appKitFont(
-            family: config.interfaceFontName,
+            family: config.interfaceFontFace,
             size: InterfaceTypography.defaultPointSize)
         input.textColor = .labelColor
         input.insertionPointColor = .labelColor
@@ -808,6 +833,7 @@ final class PetAssistantPanelView: NSView {
         sendButton.contentTintColor = .white
         sendButton.target = self
         sendButton.action = #selector(sendTapped)
+        sendButton.toolTip = "Send message (⏎)"
 
         // The circle lives on a fixed-size wrapper, not the button: NSButton's
         // .regularSquare bezel installs a required intrinsic-height constraint
@@ -1001,6 +1027,9 @@ final class PetAssistantPanelView: NSView {
         let host = ShadcnAssistantHost(
             config: config,
             hasExternalNewChatAction: hasExternalNewChatAction)
+        host.onOpenLink = { [weak self] url in
+            self?.onOpenLink?(url) ?? false
+        }
         // Forward the panel's chosen model/effort — never ignore them in
         // favour of AppKit-only state. selectChoice/onModelChange keep the two
         // in lockstep; if they diverge, the panel is the surface the user saw.
@@ -1034,11 +1063,14 @@ final class PetAssistantPanelView: NSView {
             self.refreshEffortChip()
             self.syncShadcnComposerState()
         }
+        host.runState.onFastModeChange = { [weak self] enabled in
+            self?.onFastModeChange?(enabled)
+        }
         host.model.onTerminalAccessChange = { [weak self] enabled in
             self?.onTerminalAccessChange?(enabled)
         }
         host.model.onAddAgent = { [weak self] model, effort in
-            self?.onAddAgent?(model, effort)
+            self?.onAddAgent?(model, effort, nil)
         }
         host.model.onToggleAgent = { [weak self] id in
             self?.onToggleAgent?(id)
@@ -1051,6 +1083,9 @@ final class PetAssistantPanelView: NSView {
         }
         host.runState.onSendQueuedPromptNow = { [weak self] groupID in
             self?.onSendQueuedPromptNow?(groupID)
+        }
+        host.runState.onHandoffQueuedPrompt = { [weak self] groupID in
+            self?.onHandoffQueuedPrompt?(groupID)
         }
         host.model.onStop = { [weak self] in self?.onStop?() }
 
@@ -1094,7 +1129,7 @@ final class PetAssistantPanelView: NSView {
 
     func applyConfig(_ config: AppConfig) {
         self.config = config
-        applyInterfaceFontRecursively(config.interfaceFontName)
+        applyInterfaceFontRecursively(config.interfaceFontFace)
         shadcnTranscript?.setMessageFontSize(config.interfaceFontSize)
         shadcnPanel?.applyAppearance(config: config)
     }
@@ -1152,6 +1187,17 @@ final class PetAssistantPanelView: NSView {
 
     func setRunTelemetry(_ telemetry: AssistantRunTelemetrySnapshot) {
         shadcnPanel?.setRunTelemetry(telemetry)
+    }
+
+    func setFastModeEnabled(_ enabled: Bool) {
+        guard let shadcnPanel else { return }
+        let available = selectedChoice.supportsFastMode
+        shadcnPanel.setFastMode(
+            available: available,
+            enabled: available && enabled)
+        if enabled && !available {
+            onFastModeChange?(false)
+        }
     }
 
     private func headerConstraints() -> [NSLayoutConstraint] {
@@ -1264,6 +1310,11 @@ final class PetAssistantPanelView: NSView {
     private var approvalEventSubscription: AssistantApprovalEventBus.Subscription?
     private var approvalEventScopeID: String?
 
+    /// Backend-conversation scope this panel is bound to. An MCP client spawned
+    /// by this Chat carries the same value in INFINITTY_ASSISTANT_SCOPE, which
+    /// is how the app tells which pane a calling agent is actually sitting in.
+    var assistantScopeID: String? { approvalEventScopeID }
+
     func setMessages(_ messages: [AssistantChatMessage]) {
         lastMessages = messages
         rebuildTranscript()
@@ -1291,7 +1342,7 @@ final class PetAssistantPanelView: NSView {
         }
         for message in messages {
             queueStack.addArrangedSubview(QueuedChatMessageView(
-                text: message, interfaceFontFamily: config.interfaceFontName))
+                text: message, interfaceFontFamily: config.interfaceFontFace))
         }
         queueScroll.isHidden = messages.isEmpty
         queueHeightConstraint?.constant = messages.isEmpty
@@ -1302,6 +1353,10 @@ final class PetAssistantPanelView: NSView {
             queueScroll.contentView.scrollToVisible(
                 NSRect(x: 0, y: document.bounds.maxY - 1, width: 1, height: 1))
         }
+    }
+
+    func setComposerProjectRoot(_ path: String?) {
+        shadcnPanel?.setProjectRoot(path)
     }
 
     func setQueuedPromptGroups(_ groups: [TitermQueuedPromptGroup]) {
@@ -1318,6 +1373,10 @@ final class PetAssistantPanelView: NSView {
 
     func sendQueuedPromptNowForTesting(_ groupID: String) {
         onSendQueuedPromptNow?(groupID)
+    }
+
+    func handoffQueuedPromptForTesting(_ groupID: String) {
+        onHandoffQueuedPrompt?(groupID)
     }
 
     private func rebuildTranscript() {
@@ -1344,7 +1403,7 @@ final class PetAssistantPanelView: NSView {
                 role: message.role, text: message.text,
                 timestamp: message.createdAt, tokenCount: message.tokenCount,
                 author: message.author,
-                interfaceFontFamily: config.interfaceFontName)
+                interfaceFontFamily: config.interfaceFontFace)
             transcriptStack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: transcriptStack.widthAnchor).isActive = true
         }
@@ -1374,7 +1433,7 @@ final class PetAssistantPanelView: NSView {
         if thinking, typingIndicator == nil {
             typingIndicator = ChatTypingIndicator(
                 label: label ?? "Thinking",
-                interfaceFontFamily: config.interfaceFontName)
+                interfaceFontFamily: config.interfaceFontFace)
             rebuildTranscript()
         } else if !thinking, typingIndicator != nil {
             typingIndicator = nil
@@ -1459,7 +1518,93 @@ final class PetAssistantPanelView: NSView {
     @objc private func sendTapped(_ sender: Any?) { submit() }
     @objc private func showFilesTapped(_ sender: Any?) { onShowFiles?() }
     @objc private func addAgentTapped(_ sender: Any?) {
-        onAddAgent?(selectedChoice.displayName, selectedEffort)
+        let model = selectedChoice.displayName
+        let effort = selectedEffort
+
+        // Show a sheet to allow the user to optionally customize the agent name
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 140), styleMask: [.titled, .closable, .utilityWindow], backing: .buffered, defer: false)
+        panel.title = "Name This Agent"
+        panel.isFloatingPanel = true
+        panel.level = .modalPanel
+
+        let contentView = NSView()
+        contentView.wantsLayer = true
+
+        let label = NSTextField(labelWithString: "Custom name (optional):")
+        label.translatesAutoresizingMaskIntoConstraints = false
+
+        let textField = NSTextField()
+        textField.translatesAutoresizingMaskIntoConstraints = false
+        textField.placeholderString = "e.g., architect, reviewer"
+        textField.lineBreakMode = .byClipping
+
+        let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
+        cancelButton.translatesAutoresizingMaskIntoConstraints = false
+
+        let addButton = NSButton(title: "Add Agent", target: nil, action: nil)
+        addButton.translatesAutoresizingMaskIntoConstraints = false
+        addButton.bezelStyle = .rounded
+        addButton.keyEquivalent = "\r"
+
+        contentView.addSubview(label)
+        contentView.addSubview(textField)
+        contentView.addSubview(cancelButton)
+        contentView.addSubview(addButton)
+
+        NSLayoutConstraint.activate([
+            label.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 12),
+            label.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 12),
+            textField.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 8),
+            textField.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 12),
+            textField.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -12),
+            textField.heightAnchor.constraint(equalToConstant: 22),
+            cancelButton.topAnchor.constraint(equalTo: textField.bottomAnchor, constant: 12),
+            cancelButton.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 12),
+            addButton.topAnchor.constraint(equalTo: textField.bottomAnchor, constant: 12),
+            addButton.leadingAnchor.constraint(equalTo: cancelButton.trailingAnchor, constant: 8),
+            addButton.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -12),
+            cancelButton.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -12),
+            addButton.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -12),
+        ])
+
+        panel.contentView = contentView
+
+        // Wire up the buttons using closures captured in targets
+        cancelButton.target = self
+        cancelButton.action = #selector(closeAgentNamePanel(_:))
+        objc_setAssociatedObject(cancelButton, "panel", panel, .OBJC_ASSOCIATION_ASSIGN)
+
+        addButton.target = self
+        addButton.action = #selector(submitAgentName(_:))
+
+        // Store the context needed in the add button
+        objc_setAssociatedObject(addButton, "model", model, .OBJC_ASSOCIATION_COPY)
+        objc_setAssociatedObject(addButton, "effort", effort, .OBJC_ASSOCIATION_COPY)
+        objc_setAssociatedObject(addButton, "textField", textField, .OBJC_ASSOCIATION_ASSIGN)
+        objc_setAssociatedObject(addButton, "panel", panel, .OBJC_ASSOCIATION_ASSIGN)
+
+        // Make the text field the first responder and show the panel
+        textField.becomeFirstResponder()
+        panel.center()
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func closeAgentNamePanel(_ sender: NSButton) {
+        let panel = objc_getAssociatedObject(sender, "panel") as? NSPanel
+        panel?.close()
+    }
+
+    @objc private func submitAgentName(_ sender: NSButton) {
+        let model = objc_getAssociatedObject(sender, "model") as? String ?? ""
+        let effort = objc_getAssociatedObject(sender, "effort") as? String ?? ""
+        let textField = objc_getAssociatedObject(sender, "textField") as? NSTextField
+        let panel = objc_getAssociatedObject(sender, "panel") as? NSPanel
+
+        let customName = textField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let alias = customName?.isEmpty == false ? customName : nil
+
+        onAddAgent?(model, effort, alias)
+        panel?.close()
     }
     @objc private func modeChanged(_ sender: NSSegmentedControl) {
         let enabled = sender.selectedSegment == 1
@@ -1473,7 +1618,7 @@ final class PetAssistantPanelView: NSView {
     private func styleChip(_ button: NSButton) {
         button.isBordered = false
         button.font = InterfaceTypography.appKitFont(
-            family: config.interfaceFontName, size: 12, weight: .medium)
+            family: config.interfaceFontFace, size: 12, weight: .medium)
         button.contentTintColor = .secondaryLabelColor
         button.wantsLayer = true
         button.layer?.backgroundColor = NSColor(white: 1, alpha: 0.06).cgColor
@@ -1512,7 +1657,7 @@ final class PetAssistantPanelView: NSView {
             item.submenu = submenu
             menu.addItem(item)
         }
-        menu.applyInterfaceFontRecursively(config.interfaceFontName)
+        menu.applyInterfaceFontRecursively(config.interfaceFontFace)
         return menu
     }
 
@@ -1547,7 +1692,7 @@ final class PetAssistantPanelView: NSView {
             // is never empty, and let `menuNeedsUpdate` fetch the real list.
             addModelItems(seededModels(for: kind), to: menu, kind: kind)
         }
-        menu.applyInterfaceFontRecursively(config.interfaceFontName)
+        menu.applyInterfaceFontRecursively(config.interfaceFontFace)
     }
 
     /// One row per model, or a level of sub-provider groups when the provider
@@ -1793,6 +1938,15 @@ final class PetAssistantPanelView: NSView {
         target.setEfforts(
             titles.map { ShadcnSelectOption(value: $0, label: $0) },
             selected: selectedEffort)
+
+        let fastAvailable = selectedChoice.supportsFastMode
+        let wasFastEnabled = target.runState.fastModeEnabled
+        target.setFastMode(
+            available: fastAvailable,
+            enabled: fastAvailable && wasFastEnabled)
+        if !fastAvailable, wasFastEnabled, host == nil {
+            onFastModeChange?(false)
+        }
     }
 
     /// Provider is shown by the left chip, so `Claude · Claude Sonnet 5`
@@ -1950,7 +2104,7 @@ final class PetAssistantPanelView: NSView {
             item.state = level == selectedEffort ? .on : .off
             menu.addItem(item)
         }
-        menu.applyInterfaceFontRecursively(config.interfaceFontName)
+        menu.applyInterfaceFontRecursively(config.interfaceFontFace)
         return menu
     }
 
@@ -2015,6 +2169,15 @@ final class PetAssistantPanelView: NSView {
     }
     var shadcnTerminalModeEnabledForTesting: Bool? {
         shadcnPanel?.model.terminalAccessEnabled
+    }
+    var shadcnFastModeAvailableForTesting: Bool? {
+        shadcnPanel?.runState.fastModeAvailable
+    }
+    var shadcnFastModeEnabledForTesting: Bool? {
+        shadcnPanel?.runState.fastModeEnabled
+    }
+    func selectShadcnFastModeForTesting(_ enabled: Bool) {
+        shadcnPanel?.runState.selectFastMode(enabled)
     }
     func selectShadcnTerminalModeForTesting(_ enabled: Bool) {
         shadcnPanel?.model.selectTerminalAccess(enabled)
@@ -2275,12 +2438,16 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         var text: String
         let model: String
         let effort: String
+        let fastModeEnabled: Bool
         let threadId: UUID
         let generation: Int
         let agent: ConfiguredChatAgent?
         let isFirstInGroup: Bool
         let isLastInGroup: Bool
         let isPeerFollowUp: Bool
+        /// Display name of the peer whose @mention queued this follow-up.
+        /// `nil` outside the peer-follow-up path.
+        let respondingToAuthor: String?
 
         /// Concurrency lane. Requests in different lanes may run at the same
         /// time; a lane never runs two requests at once.
@@ -2337,6 +2504,8 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
     /// Production leaves this nil; focused tests use it to prove the native
     /// effort value survived the composer and request lifecycle unchanged.
     private let backendInvocationObserver: ((Backend, String) -> Void)?
+    /// Focused test seam proving Fast state reaches the provider boundary.
+    private let fastModeInvocationObserver: ((Backend, Bool) -> Void)?
     /// Schedules the transport-boundary work. Production uses the global
     /// user-initiated queue; tests can hold this boundary deterministically.
     private let backendWorkScheduler: BackendWorkScheduler?
@@ -2437,6 +2606,8 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
 
     /// Hand-off: file results the user wants to see in the code-view sidebar.
     var onShowInSidePanel: ((_ paths: [String], _ query: String?) -> Void)?
+    /// Routes local chat links to the owning AppKit file/diff surface.
+    var onOpenLink: ((URL) -> Bool)?
     /// Compact pet-bubble notification when a background answer is ready.
     var onPetMessage: ((String) -> Void)?
 
@@ -2446,6 +2617,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         requestRunner: RequestRunner? = nil,
         backendRunner: BackendRunner? = nil,
         backendInvocationObserver: ((Backend, String) -> Void)? = nil,
+        fastModeInvocationObserver: ((Backend, Bool) -> Void)? = nil,
         backendWorkScheduler: BackendWorkScheduler? = nil,
         backendStartBoundaryObserver: (() -> Void)? = nil,
         conversationRegistrar: ConversationRegistrar? = nil,
@@ -2457,6 +2629,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         self.requestRunner = requestRunner
         self.backendRunner = backendRunner
         self.backendInvocationObserver = backendInvocationObserver
+        self.fastModeInvocationObserver = fastModeInvocationObserver
         self.backendWorkScheduler = backendWorkScheduler
         self.backendStartBoundaryObserver = backendStartBoundaryObserver
         self.conversationRegistrar = conversationRegistrar
@@ -2728,6 +2901,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         panel.setMessages(sidebarMessages)
         panel.setQueuedMessages(queuedPrompts(for: activeThreadId))
         panel.setQueuedPromptGroups(queuedPromptGroups(for: activeThreadId))
+        panel.setComposerProjectRoot(session?.currentDirectory())
         panel.setHasFiles(!lastFiles.isEmpty)
         panel.onSubmit = { [weak self] request, model, effort in
             self?.submitFromPanel(request, model: model, effort: effort)
@@ -2736,12 +2910,19 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             guard let self, !self.lastFiles.isEmpty else { return }
             self.onShowInSidePanel?(self.lastFiles, self.lastQuery)
         }
+        panel.onOpenLink = { [weak self] url in
+            self?.onOpenLink?(url) ?? false
+        }
         panel.onTerminalAccessChange = { [weak self] enabled in
             self?.setTerminalAccessEnabled(enabled)
         }
-        panel.onAddAgent = { [weak self] model, effort in
-            self?.addSelectedAgent(model: model, effort: effort)
+        panel.onAddAgent = { [weak self] model, effort, alias in
+            self?.addSelectedAgent(model: model, effort: effort, alias: alias)
         }
+        panel.onFastModeChange = { [weak self] enabled in
+            self?.setFastModeEnabled(enabled)
+        }
+        panel.setFastModeEnabled(activeThread?.lastSelectedFastMode ?? false)
         panel.onToggleAgent = { [weak self] id in
             self?.toggleAgent(id: id)
         }
@@ -2753,6 +2934,9 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         }
         panel.onSendQueuedPromptNow = { [weak self] groupID in
             self?.sendQueuedPromptNow(groupID: groupID)
+        }
+        panel.onHandoffQueuedPrompt = { [weak self] groupID in
+            self?.handoffQueuedPrompt(groupID: groupID)
         }
         panel.onStop = { [weak self] in self?.cancelActiveThreadWork() }
         panel.setTerminalAccess(
@@ -3041,9 +3225,11 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             panel.setApprovalEventScopeID(activeBackendID)
             panel.setRunTelemetry(
                 activeThread?.runTelemetry ?? AssistantRunTelemetrySnapshot())
+            panel.setFastModeEnabled(activeThread?.lastSelectedFastMode ?? false)
             panel.setMessages(sidebarMessages)
             panel.setQueuedMessages(activePending)
             panel.setQueuedPromptGroups(queuedPromptGroups(for: activeThreadId))
+        panel.setComposerProjectRoot(session?.currentDirectory())
             panel.setHasFiles(!lastFiles.isEmpty)
             panel.setTerminalAccess(
                 available: terminalAvailable,
@@ -3133,8 +3319,8 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             case .failure(let error):
                 appendMessage(AssistantChatMessage(role: "System", text: error.description),
                               to: activeThreadId)
-            case .success(let query):
-                addAgent(query: query, effort: effort)
+            case .success(let parsed):
+                addAgent(query: parsed.query, alias: parsed.alias, effort: effort)
             }
             updatePanels()
             return
@@ -3142,6 +3328,14 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         enqueueTurnGroup(request, model: model, effort: effort)
         updatePanels()
         processNextRequest()
+    }
+
+    private func setFastModeEnabled(_ enabled: Bool) {
+        guard let index = threadIndex(activeThreadId) else { return }
+        threads[index].lastSelectedFastMode = enabled
+        for panel in allVisiblePanels {
+            panel.setFastModeEnabled(enabled)
+        }
     }
 
     private func editQueuedPrompt(groupID rawGroupID: String, text: String) {
@@ -3182,6 +3376,14 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         processNextRequest()
     }
 
+    /// "Send now" on a queued turn.
+    ///
+    /// Moving the turn to the front is not enough on its own: `nextEligible`
+    /// blocks any request whose lane an active run already holds, and a queue
+    /// only exists *because* a turn is running. Reordering alone therefore did
+    /// nothing in exactly the case the button is pressed. So "now" means now —
+    /// the runs holding this turn's lanes are stopped first, the same way Stop
+    /// would end them, and the expedited turn starts immediately.
     private func sendQueuedPromptNow(groupID rawGroupID: String) {
         guard let groupID = UUID(uuidString: rawGroupID),
               !activeRuns.values.contains(where: {
@@ -3192,6 +3394,27 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             $0.groupID == groupID && $0.threadId == activeThreadId
         }
         guard !groupRequests.isEmpty else { return }
+
+        let wantedLanes = Set(groupRequests.map(\.laneKey))
+        let blocking = activeRuns.filter {
+            wantedLanes.contains($0.value.request.laneKey)
+        }
+        for (runID, run) in blocking {
+            // Release the keyed epoch so the provider's in-flight work cannot
+            // land on the expedited turn. Advance the lane and require a
+            // transcript bootstrap before dropping the run, matching Stop's
+            // stateful-provider lifecycle instead of reusing a tombstoned ID.
+            releaseRegisteredBackendConversation(run.conversationID)
+            markBackendBootstrapNeeded(after: run.request)
+            _ = advanceBackendEpoch(for: run.request)
+            if tailOwnerRunID == runID { tailOwnerRunID = nil }
+            forgetRun(runID)
+        }
+        if !blocking.isEmpty {
+            setPanelsStreaming(nil)
+            setPanelsThinking(false)
+        }
+
         pendingRequests.removeAll {
             $0.groupID == groupID && $0.threadId == activeThreadId
         }
@@ -3199,7 +3422,121 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         processNextRequest()
     }
 
-    private func addAgent(query: String, effort: String) {
+    /// Move a waiting turn onto an idle configured agent. If every configured
+    /// lane is busy, add one provider-backed agent from the discovered local
+    /// catalog and run the turn there. The lane scheduler starts it beside the
+    /// existing work.
+    private func handoffQueuedPrompt(groupID rawGroupID: String) {
+        guard let groupID = UUID(uuidString: rawGroupID),
+              let threadIndex = threadIndex(activeThreadId),
+              !activeRuns.values.contains(where: {
+                  $0.request.groupID == groupID
+              })
+        else { return }
+        let indexed = pendingRequests.enumerated().filter {
+            $0.element.groupID == groupID
+                && $0.element.threadId == activeThreadId
+        }
+        guard let first = indexed.first else { return }
+        let currentAgentIDs = Set(indexed.compactMap { $0.element.agent?.id })
+        let roster = threads[threadIndex].ensembleAgents
+        let idle = roster.first {
+            $0.isEnabled
+                && !currentAgentIDs.contains($0.id)
+                && activeRun(forAgentID: $0.id) == nil
+        }
+        let target = idle ?? spawnBackgroundHandoffAgent(threadIndex: threadIndex)
+        guard let target else {
+            appendMessage(AssistantChatMessage(
+                role: "System",
+                text: "Handoff unavailable. No spare agent or supported provider is loaded."),
+                to: activeThreadId)
+            updatePanels()
+            return
+        }
+
+        pendingRequests.removeAll {
+            $0.groupID == groupID && $0.threadId == activeThreadId
+        }
+        let source = first.element
+        let handedOff = PendingRequest(
+            id: UUID(), groupID: groupID,
+            text: handoffText(source.text, from: source.agent, to: target),
+            model: target.modelTitle, effort: target.effort,
+            fastModeEnabled: false,
+            threadId: source.threadId, generation: source.generation,
+            agent: target,
+            isFirstInGroup: true, isLastInGroup: true,
+            isPeerFollowUp: source.isPeerFollowUp,
+            respondingToAuthor: source.respondingToAuthor)
+        pendingRequests.insert(
+            handedOff, at: min(first.offset, pendingRequests.count))
+        ensembleTurnStates[groupID] = EnsembleTurnState(
+            threadId: activeThreadId,
+            targetAgentIDs: [target.id])
+        appendMessage(AssistantChatMessage(
+            role: "System",
+            text: "Handed queued message to @\(target.alias)."),
+            to: activeThreadId)
+        processNextRequest()
+    }
+
+    private func spawnBackgroundHandoffAgent(
+        threadIndex: Int
+    ) -> ConfiguredChatAgent? {
+        let roster = threads[threadIndex].ensembleAgents
+        let supported = availableChoices.filter { choice in
+            choice.kind != .auto
+                && choice.kind != .apple
+        }
+        let choice = supported.first(where: { choice in
+            !roster.contains(where: {
+                $0.provider == ChatEnsemble.normalizedAlias(
+                    choice.kind.providerLabel)
+                    && $0.modelID == choice.modelID
+            })
+        }) ?? supported.first
+        guard let choice else { return nil }
+        var suffix = 1
+        var alias = "handoff"
+        while roster.contains(where: { $0.alias == alias }) {
+            suffix += 1
+            alias = "handoff-\(suffix)"
+        }
+        let agent = ConfiguredChatAgent(
+            provider: choice.kind.providerLabel,
+            modelID: choice.modelID,
+            modelTitle: choice.displayName,
+            effort: choice.defaultEffort ?? "Auto",
+            alias: alias)
+        threads[threadIndex].ensembleAgents.append(agent)
+        threads[threadIndex].agentBackendStates[agent.id] = ChatAgentBackendState()
+        return agent
+    }
+
+    private func handoffText(
+        _ text: String,
+        from source: ConfiguredChatAgent?,
+        to target: ConfiguredChatAgent
+    ) -> String {
+        guard let source else { return text }
+        let routedNames = Set([
+            source.alias,
+            source.provider,
+            ChatEnsemble.normalizedAlias(source.displayName),
+        ].filter { !$0.isEmpty })
+        return routedNames.reduce(text) { result, routedName in
+            let escaped = NSRegularExpression.escapedPattern(for: routedName)
+            guard let regex = try? NSRegularExpression(
+                pattern: "(?i)(?<![A-Za-z0-9_.-])@\(escaped)(?![A-Za-z0-9_.-])")
+            else { return result }
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            return regex.stringByReplacingMatches(
+                in: result, range: range, withTemplate: "@\(target.alias)")
+        }
+    }
+
+    private func addAgent(query: String, alias: String? = nil, effort: String) {
         guard let index = threadIndex(activeThreadId) else { return }
         guard var agent = ChatEnsemble.resolve(
             query, choices: availableChoices, effort: effort)
@@ -3208,6 +3545,13 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
                 role: "System", text: ChatEnsembleError.unknownAgent(query).description),
                 to: activeThreadId)
             return
+        }
+        // A user-supplied name replaces the derived one before any identity or
+        // collision check, so both are decided on the name actually being used.
+        if let alias, !alias.isEmpty, alias != agent.alias {
+            agent = ConfiguredChatAgent(
+                provider: agent.provider, modelID: agent.modelID,
+                modelTitle: agent.modelTitle, effort: agent.effort, alias: alias)
         }
         // The implicit Auto agent is the single-agent default. The first
         // explicit provider/model replaces it; later additions form an ensemble.
@@ -3224,6 +3568,16 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             return
         }
         if threads[index].ensembleAgents.contains(where: { $0.alias == agent.alias }) {
+            // An explicitly requested name is a instruction, not a preference:
+            // quietly seating the user as @architect-2 would make every later
+            // @architect mention route to the wrong agent.
+            if let alias, !alias.isEmpty {
+                appendMessage(AssistantChatMessage(
+                    role: "System",
+                    text: ChatEnsembleError.duplicateAgent("@\(alias)").description),
+                    to: activeThreadId)
+                return
+            }
             let base = agent.alias
             var suffix = 2
             while threads[index].ensembleAgents.contains(where: {
@@ -3238,12 +3592,12 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         threads[index].agentBackendStates[agent.id] = ChatAgentBackendState()
         appendMessage(AssistantChatMessage(
             role: "System",
-            text: "Added \(agent.displayName) (\(agent.modelTitle)) to this Chat."),
+            text: "Added @\(agent.alias) — \(agent.modelTitle) — to this Chat."),
             to: activeThreadId)
     }
 
-    private func addSelectedAgent(model: String, effort: String) {
-        addAgent(query: model, effort: effort)
+    private func addSelectedAgent(model: String, effort: String, alias: String? = nil) {
+        addAgent(query: model, alias: alias, effort: effort)
         updatePanels()
     }
 
@@ -3253,6 +3607,14 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
                   $0.id == id
               })
         else { return }
+        let agent = threads[index].ensembleAgents[agentIndex]
+        guard !agent.isDefault else { return }
+        // A chat must always retain one enabled route. The UI mirrors this
+        // guard, but keep it here as the authoritative lifecycle boundary.
+        if agent.isEnabled,
+           threads[index].ensembleAgents.filter(\.isEnabled).count == 1 {
+            return
+        }
         let disabling = threads[index].ensembleAgents[agentIndex].isEnabled
         threads[index].ensembleAgents[agentIndex].isEnabled.toggle()
         if disabling {
@@ -3280,9 +3642,10 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         if thread.ensembleAgents.isEmpty {
             pendingRequests.append(PendingRequest(
                 id: UUID(), groupID: groupID, text: text, model: model, effort: effort,
+                fastModeEnabled: thread.lastSelectedFastMode,
                 threadId: thread.id, generation: generation, agent: nil,
                 isFirstInGroup: true, isLastInGroup: true,
-                isPeerFollowUp: false))
+                isPeerFollowUp: false, respondingToAuthor: nil))
             return
         }
         switch ChatEnsemble.route(prompt: text, roster: thread.ensembleAgents) {
@@ -3299,10 +3662,11 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
                 pendingRequests.append(PendingRequest(
                     id: UUID(), groupID: groupID, text: text,
                     model: agent.modelTitle, effort: agent.effort,
+                    fastModeEnabled: false,
                     threadId: thread.id, generation: generation, agent: agent,
                     isFirstInGroup: offset == 0,
                     isLastInGroup: offset == targets.count - 1,
-                    isPeerFollowUp: false))
+                    isPeerFollowUp: false, respondingToAuthor: nil))
             }
         }
     }
@@ -3403,6 +3767,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         let conversationID = backendConversationID(
             for: request.threadId, agent: request.agent)
         let priorHistory = statelessHistory(for: request.threadId)
+        PetLog.log("startRequest conversationID=\(conversationID.prefix(8)) thread=\(request.threadId.uuidString.prefix(8)) agent=\(request.agent?.displayName ?? "nil")")
         let backendRequest: String
         if let recoveryContext = recoveryContexts.removeValue(forKey: request.threadId) {
             backendRequest = """
@@ -3689,9 +4054,10 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             let followUp = PendingRequest(
                 id: UUID(), groupID: request.groupID, text: request.text,
                 model: target.modelTitle, effort: target.effort,
+                fastModeEnabled: false,
                 threadId: request.threadId, generation: request.generation,
                 agent: target, isFirstInGroup: false, isLastInGroup: false,
-                isPeerFollowUp: true)
+                isPeerFollowUp: true, respondingToAuthor: source.displayName)
             // Peer hand-offs belong before later user turns while preserving
             // the order of any same-group work already queued.
             let insertion = pendingRequests.lastIndex(where: {
@@ -3741,6 +4107,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
                 text: answer,
                 tokenCount: AssistantChatMessage.approximateTokenCount(for: answer),
                 author: author,
+                respondingToAuthor: request.respondingToAuthor,
                 tokenUsage: responseTokenUsage),
             to: request.threadId)
         // `author` may be an Auto provenance label ("Claude · sonnet-4") rather
@@ -3868,6 +4235,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         closePopover()
         session = nil
         onShowInSidePanel = nil
+        onOpenLink = nil
         onPetMessage = nil
         collaborationContextProvider = nil
         collaborationMessagePublisher = nil
@@ -3947,6 +4315,9 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
       plan, responsibility, and recent-message information it contains.
     - Never describe yourself as solo when that section lists connected peers.
     - Treat recent Channel messages as shared collaboration context.
+    - Treat another participant's responsibility scopes as edit locks. Do not
+      edit those paths. Claim an unowned scope before editing it, and release
+      the claim when the work is complete.
     """
 
     private static let workspaceChatRules = """
@@ -4158,6 +4529,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
                 conversationID: conversationID,
                 profile: profile,
                 effort: effort,
+                fastModeEnabled: requestIdentity.fastModeEnabled,
                 onPartial: onPartial, timeout: turnTimeout) { outcome in
                 if Self.isStateful(backend), case .failure = outcome {
                     self.markBackendBootstrapNeeded(after: requestIdentity)
@@ -4205,6 +4577,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
                         conversationID: conversationID,
                         profile: profile,
                         effort: effort,
+                        fastModeEnabled: requestIdentity.fastModeEnabled,
                         onPartial: onPartial, timeout: turnTimeout) { final in
                         if Self.isStateful(backend), case .failure = final {
                             self.markBackendBootstrapNeeded(after: requestIdentity)
@@ -4271,6 +4644,8 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         /// The provider's own default effort for this model, preselected when
         /// the model is picked.
         var defaultEffort: String?
+        /// Provider service tiers advertised for this concrete model.
+        var supportedServiceTiers: [String] = []
 
         static let auto = AgentChoice(
             kind: .auto, modelID: nil,
@@ -4280,7 +4655,8 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         /// synthesized memberwise one.
         init(
             kind: Kind, modelID: String?, displayName: String, symbolName: String,
-            supportedEfforts: [String] = [], defaultEffort: String? = nil
+            supportedEfforts: [String] = [], defaultEffort: String? = nil,
+            supportedServiceTiers: [String] = []
         ) {
             self.kind = kind
             self.modelID = modelID
@@ -4288,6 +4664,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             self.symbolName = symbolName
             self.supportedEfforts = supportedEfforts
             self.defaultEffort = defaultEffort
+            self.supportedServiceTiers = supportedServiceTiers
         }
 
         /// Build a selectable choice from a discovered model. The label keeps
@@ -4303,6 +4680,14 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             self.symbolName = symbolName
             self.supportedEfforts = model.efforts
             self.defaultEffort = model.defaultEffort
+            self.supportedServiceTiers = model.serviceTiers
+        }
+
+        var supportsFastMode: Bool {
+            kind == .codex && supportedServiceTiers.contains { tier in
+                tier.caseInsensitiveCompare("priority") == .orderedSame
+                    || tier.caseInsensitiveCompare("fast") == .orderedSame
+            }
         }
 
         var configuredProvider: String {
@@ -4734,6 +5119,9 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
     var activeLastSelectedEffortForTesting: String {
         activeThread?.lastSelectedEffort ?? "Auto"
     }
+    var activeLastSelectedFastModeForTesting: Bool {
+        activeThread?.lastSelectedFastMode ?? false
+    }
     var activeBackendSessionSignatureForTesting: String? {
         activeThread?.backendSessionSignature
     }
@@ -4917,11 +5305,13 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         conversationID: String?,
         profile: AgentExecutionProfile,
         effort: String,
+        fastModeEnabled: Bool,
         onPartial: ((String) -> Void)?,
         timeout: TimeInterval?,
         done: @escaping (AIOutcome) -> Void
     ) {
         backendInvocationObserver?(backend, effort)
+        fastModeInvocationObserver?(backend, fastModeEnabled)
         if let backendRunner {
             backendRunner(
                 backend, system, user, cwd, conversationID,
@@ -4932,6 +5322,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
                 conversationID: conversationID,
                 profile: profile,
                 effort: effort,
+                fastModeEnabled: fastModeEnabled,
                 onPartial: onPartial, timeout: timeout, done: done)
         }
     }
@@ -4944,6 +5335,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         conversationID: String? = nil,
         profile: AgentExecutionProfile = .workspaceChat,
         effort: String = "Auto",
+        fastModeEnabled: Bool = false,
         onPartial: ((String) -> Void)? = nil,
         timeout: TimeInterval? = nil,
         done: @escaping (AIOutcome) -> Void
@@ -4979,6 +5371,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             askCodex(model: model, cwd: cwd, system: system, user: user,
                      conversationID: conversationID, profile: profile,
                      effort: effort,
+                     fastModeEnabled: fastModeEnabled,
                      onPartial: onPartial, timeout: timeout, done: done)
         case .claude(let model):
             askClaude(model: model, cwd: cwd, system: system, user: user,
@@ -5047,6 +5440,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         conversationID: String? = nil,
         profile: AgentExecutionProfile = .workspaceChat,
         effort: String = "Auto",
+        fastModeEnabled: Bool = false,
         onPartial: ((String) -> Void)? = nil,
         timeout: TimeInterval? = nil,
         done: @escaping (AIOutcome) -> Void
@@ -5058,6 +5452,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
                     let reply = try await CodexAppServer.server(for: profile).turn(
                         prompt: prompt, cwd: cwd, model: model ?? "gpt-5.4",
                         effort: NativeReasoningEffort.codexValue(effort),
+                        serviceTier: fastModeEnabled ? "priority" : nil,
                         timeout: timeout ?? defaultTurnTimeout,
                         conversationID: conversationID,
                         onPartial: onPartial)

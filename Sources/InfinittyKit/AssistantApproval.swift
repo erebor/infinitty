@@ -201,6 +201,34 @@ final class AssistantApprovalBroker: @unchecked Sendable {
     static let shared = AssistantApprovalBroker()
     static let defaultTimeout: TimeInterval = 10 * 60
 
+    /// What an unanswered prompt does, mirrored from config.
+    struct TimeoutPolicy: Sendable, Equatable {
+        /// Seconds to wait. Zero or negative means wait indefinitely.
+        var seconds: TimeInterval
+        /// The decision an expired prompt resolves to.
+        var action: AssistantApprovalDecision
+
+        static let standard = TimeoutPolicy(
+            seconds: AssistantApprovalBroker.defaultTimeout, action: .cancel)
+    }
+
+    nonisolated(unsafe) private static var storedPolicy = TimeoutPolicy.standard
+    private static let policyLock = NSLock()
+
+    static var timeoutPolicy: TimeoutPolicy {
+        get {
+            policyLock.lock(); defer { policyLock.unlock() }
+            return storedPolicy
+        }
+        set {
+            policyLock.lock(); storedPolicy = newValue; policyLock.unlock()
+        }
+    }
+
+    /// Default-argument hook so existing callers pick up the configured value
+    /// at call time rather than baking in the old constant.
+    static var configuredTimeout: TimeInterval { timeoutPolicy.seconds }
+
     typealias Completion = @Sendable (AssistantApprovalDecision) -> Void
 
     private struct SessionGrant: Hashable {
@@ -232,7 +260,7 @@ final class AssistantApprovalBroker: @unchecked Sendable {
     /// provider bridge queues remain free to render and resolve the request.
     func requestBlocking(
         _ request: AssistantApprovalRequest,
-        timeout: TimeInterval = AssistantApprovalBroker.defaultTimeout
+        timeout: TimeInterval = AssistantApprovalBroker.configuredTimeout
     ) -> AssistantApprovalDecision {
         let result = BlockingDecision()
         let completed = DispatchSemaphore(value: 0)
@@ -240,7 +268,10 @@ final class AssistantApprovalBroker: @unchecked Sendable {
             result.set(decision)
             completed.signal()
         }
-        if completed.wait(timeout: .now() + max(timeout, 0.001) + 1) != .success {
+        let deadline: DispatchTime = timeout > 0
+            ? .now() + timeout + 1
+            : .distantFuture
+        if completed.wait(timeout: deadline) != .success {
             _ = cancel(id: request.id, scopeID: request.scopeID)
             return .cancel
         }
@@ -249,15 +280,25 @@ final class AssistantApprovalBroker: @unchecked Sendable {
 
     func request(
         _ request: AssistantApprovalRequest,
-        timeout: TimeInterval = AssistantApprovalBroker.defaultTimeout,
+        timeout: TimeInterval = AssistantApprovalBroker.configuredTimeout,
         completion: @escaping Completion
     ) {
         let grant = sessionGrant(for: request)
         var immediateDecision: AssistantApprovalDecision?
         var inserted: Pending?
 
+        // Auto / Always / YOLO decide without ever showing a prompt.
+        let modeDecision = ProviderPermissionPolicy.mode.automaticDecision
+            .flatMap { decision -> AssistantApprovalDecision? in
+                if request.availableDecisions.contains(decision) { return decision }
+                // Fall back to the closest thing this provider actually offers.
+                return request.availableDecisions.first { $0 != .deny && $0 != .cancel }
+            }
+
         lock.lock()
-        if let grantedDecision = sessionGrants[grant] {
+        if let modeDecision {
+            immediateDecision = modeDecision
+        } else if let grantedDecision = sessionGrants[grant] {
             immediateDecision = grantedDecision
         } else if pendingByID[request.id] != nil {
             immediateDecision = .deny
@@ -282,8 +323,10 @@ final class AssistantApprovalBroker: @unchecked Sendable {
             inserted.timeoutWorkItem = workItem
         }
         lock.unlock()
-        DispatchQueue.global(qos: .utility).asyncAfter(
-            deadline: .now() + max(timeout, 0.001), execute: workItem)
+        if timeout > 0 {
+            DispatchQueue.global(qos: .utility).asyncAfter(
+                deadline: .now() + timeout, execute: workItem)
+        }
         AssistantApprovalEventBus.publish(AssistantApprovalEvent(
             request: request, state: .requested, decision: nil))
     }
@@ -381,9 +424,22 @@ final class AssistantApprovalBroker: @unchecked Sendable {
         pending = pendingByID.removeValue(forKey: requestID)
         lock.unlock()
         guard let pending else { return }
+        var decision = Self.timeoutPolicy.action
+        if !pending.request.availableDecisions.contains(decision),
+           decision != .cancel
+        {
+            // The provider cannot honor the configured action; fail closed
+            // rather than silently upgrading to something it does support.
+            decision = .cancel
+        }
+        if decision == .allowSession || decision == .allowAlways {
+            lock.lock()
+            sessionGrants[sessionGrant(for: pending.request)] = decision
+            lock.unlock()
+        }
         AssistantApprovalEventBus.publish(AssistantApprovalEvent(
-            request: pending.request, state: .expired, decision: .cancel))
-        pending.completion(.cancel)
+            request: pending.request, state: .expired, decision: decision))
+        pending.completion(decision)
     }
 
     private func sessionGrant(

@@ -57,9 +57,17 @@ final class AssistantRunPresentationState: ObservableObject {
     @Published var lastRunFailed = false
     @Published var approvalRequests: [AssistantApprovalRequest] = []
     @Published var queuedPromptGroups: [TitermQueuedPromptGroup] = []
+    /// Repo the composer's `@` file completion reads from.
+    @Published var projectRoot: String?
+    /// Codex Fast mode is independent of reasoning effort. The model catalog
+    /// controls availability; the selected state is captured with each turn.
+    @Published var fastModeAvailable = false
+    @Published var fastModeEnabled = false
+    var onFastModeChange: ((Bool) -> Void)?
     var onEditQueuedPrompt: ((String, String) -> Void)?
     var onDeleteQueuedPrompt: ((String) -> Void)?
     var onSendQueuedPromptNow: ((String) -> Void)?
+    var onHandoffQueuedPrompt: ((String) -> Void)?
     @Published var usage: AssistantRunEvent.Usage?
     @Published var usageProvenance: AssistantRunEvent.Provenance?
     @Published var reasoningSummary: String?
@@ -73,6 +81,61 @@ final class AssistantRunPresentationState: ObservableObject {
     /// shown by the composer. Unknown models remain unknown rather than being
     /// assigned a guessed capacity.
     @Published var modelContextUsages: [String: AssistantContextUsage] = [:]
+    /// Chat-scoped plan shown in the composer's todo drawer. Published by an
+    /// agent (see `setTodos`), then editable by the user from the drawer.
+    @Published var todos: [ChatTodo] = []
+    @Published var todosExpanded = false
+    /// Fired after the user moves an item. `assignee` is non-nil exactly when
+    /// the item became `.pending`; the host decides how to deliver it (the
+    /// prompt queue lives there, not here).
+    var onTodoChanged: ((ChatTodo) -> Void)?
+
+    /// Replace the plan, preserving the assignee of any item whose text is
+    /// unchanged. Agents republish the whole list on every edit, so without
+    /// this a status update from the agent would silently drop assignments the
+    /// user made in the drawer.
+    func setTodos(_ incoming: [ChatTodo]) {
+        let previous = Dictionary(
+            todos.map { ($0.text, $0.assignee) }, uniquingKeysWith: { first, _ in first })
+        todos = incoming.map { todo in
+            var todo = todo
+            if todo.assignee == nil, todo.status == .pending {
+                todo.assignee = previous[todo.text] ?? nil
+            }
+            return todo
+        }
+        if todos.isEmpty { todosExpanded = false }
+    }
+
+    /// Advance one item to its next state, assigning or re-assigning as it
+    /// enters `.pending`.
+    func advanceTodo(_ id: String, agents: [String]) {
+        guard let index = todos.firstIndex(where: { $0.id == id }) else { return }
+        let next = todos[index].status.next
+        let previousAssignee = todos[index].assignee
+        todos[index].status = next
+        switch next {
+        case .pending:
+            todos[index].assignee = ChatTodoAssignment.nextAssignee(
+                agents: agents, todos: todos, current: previousAssignee)
+        case .notStarted:
+            todos[index].assignee = nil
+        case .done:
+            break
+        }
+        onTodoChanged?(todos[index])
+    }
+
+    func setFastMode(available: Bool, enabled: Bool) {
+        fastModeAvailable = available
+        fastModeEnabled = available && enabled
+    }
+
+    func selectFastMode(_ enabled: Bool) {
+        guard fastModeAvailable else { return }
+        fastModeEnabled = enabled
+        onFastModeChange?(enabled)
+    }
 
     func setTelemetry(_ telemetry: AssistantRunTelemetrySnapshot) {
         usage = telemetry.usage
@@ -217,6 +280,8 @@ struct AssistantRunStatusSnapshot: Equatable {
     let compactUsageLabel: String
     let usageHelp: String
     let contextUsage: AssistantContextUsage?
+    /// True when the numbers came from the provider rather than our estimate.
+    let usageIsProviderReported: Bool
     let costLabel: String?
     let queuedCount: Int
     let enabledAgentCount: Int
@@ -250,38 +315,42 @@ struct AssistantRunStatusSnapshot: Equatable {
             $0.state == .inputStreaming || $0.state == .inputAvailable
         }
 
+        let currentAgent = model.streamingAuthor
+            ?? model.messages.reversed().compactMap(\.author).first
+            ?? "Agent"
+
         if let approvalRequest {
             phase = .awaitingApproval
-            activityLabel = "APPROVE \(approvalRequest.toolName)"
+            activityLabel = "\(currentAgent) is approving \(approvalRequest.toolName)"
         } else if let approvalTool {
             phase = .awaitingApproval
-            activityLabel = "APPROVE \(approvalTool.name)"
+            activityLabel = "\(currentAgent) is approving \(approvalTool.name)"
         } else if let runningTool {
             phase = .usingTool
-            activityLabel = "USING \(runningTool.name)"
+            activityLabel = "\(currentAgent) is using \(runningTool.name)"
         } else if let streamingText = model.streamingText, !streamingText.isEmpty {
             phase = .responding
-            activityLabel = AssistantRunPhase.responding.label
+            activityLabel = "\(currentAgent) is responding"
         } else if model.isThinking {
             phase = .thinking
-            activityLabel = AssistantRunPhase.thinking.label
+            activityLabel = "\(currentAgent) is thinking"
         } else if let terminalTool {
             if terminalTool.state == .outputDenied {
                 phase = .toolDenied
-                activityLabel = "DENIED \(terminalTool.name)"
+                activityLabel = "\(currentAgent) denied \(terminalTool.name)"
             } else {
                 phase = .toolFailed
-                activityLabel = "FAILED \(terminalTool.name)"
+                activityLabel = "\(currentAgent) failed \(terminalTool.name)"
             }
         } else if queuedCount > 0 {
             phase = .queued
-            activityLabel = AssistantRunPhase.queued.label
+            activityLabel = "Queued"
         } else if runState?.lastRunFailed == true {
             phase = .runFailed
-            activityLabel = AssistantRunPhase.runFailed.label
+            activityLabel = "Run failed"
         } else {
             phase = .ready
-            activityLabel = AssistantRunPhase.ready.label
+            activityLabel = ""
         }
 
         let transcriptBytes = model.messages.reduce(into: 0) {
@@ -305,8 +374,11 @@ struct AssistantRunStatusSnapshot: Equatable {
             compactUsageLabel = reported.compactLabel
             usageHelp = reported.help
         } else {
-            usageLabel = "~\(Self.compactCount(estimatedVisibleTokens)) visible tokens"
-            compactUsageLabel = "~\(Self.compactCount(estimatedVisibleTokens)) tokens"
+            // Show estimated usage as a percentage of typical context window
+            let estimatedContextWindow = 200_000 // typical Claude context
+            let estimatedPercent = Int(Double(estimatedVisibleTokens) / Double(estimatedContextWindow) * 100)
+            usageLabel = "\(estimatedPercent)%"
+            compactUsageLabel = "\(estimatedPercent)%"
             usageHelp = "Estimated from visible messages and tool data; the provider did not report current usage"
         }
         if runState?.usageProvenance == .providerReported,
@@ -315,6 +387,7 @@ struct AssistantRunStatusSnapshot: Equatable {
         } else {
             costLabel = nil
         }
+        usageIsProviderReported = runState?.usageProvenance == .providerReported
         contextUsage = Self.makeContextUsage(
             usage: runState?.usage,
             estimatedVisibleTokens: estimatedVisibleTokens)
@@ -328,10 +401,14 @@ struct AssistantRunStatusSnapshot: Equatable {
 
     var accessibilityValue: String {
         var parts = [modeLabel, activityLabel, modelLabel, "\(effortLabel) effort"]
-        if usageLabel.hasPrefix("~") {
-            parts.append("approximately \(estimatedVisibleTokens) visible tokens")
-        } else {
+        // Branch on whether the provider actually reported usage, not on how
+        // the visible label happens to be punctuated — the label is now a
+        // percentage, and sniffing it for "~" silently dropped the estimate
+        // from the spoken value.
+        if usageIsProviderReported {
             parts.append(usageLabel + ", provider reported")
+        } else {
+            parts.append("approximately \(estimatedVisibleTokens) visible tokens")
         }
         if let costLabel { parts.append(costLabel) }
         if queuedCount > 0 { parts.append("\(queuedCount) queued") }
@@ -451,8 +528,7 @@ struct AssistantRunTopBarStatusContent: Equatable {
         compactUsageLabel = snapshot.compactUsageLabel
         usageHelp = snapshot.usageHelp
         costLabel = snapshot.costLabel
-        queuedLabel = snapshot.queuedCount > 0
-            ? "\(snapshot.queuedCount) queued" : nil
+        queuedLabel = nil
         accessibilityValue = snapshot.accessibilityValue
     }
 
@@ -462,6 +538,7 @@ struct AssistantRunDeck: View {
     @ObservedObject var model: AIAssistantPanelModel
     @ObservedObject var runState: AssistantRunPresentationState
     let chrome: AIAssistantPanelChrome
+    let onOpenLink: ((URL) -> Bool)?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -484,7 +561,9 @@ struct AssistantRunDeck: View {
                 AssistantApprovalDeck(requests: runState.approvalRequests)
                 ShadcnSeparator()
             }
-            TitermAssistantPanel(model: model, runState: runState, chrome: chrome)
+            TitermAssistantPanel(
+                model: model, runState: runState, chrome: chrome,
+                onOpenLink: onOpenLink)
         }
     }
 }
@@ -648,8 +727,8 @@ struct AssistantRunTopBarStatus: View {
         includeQueue: Bool
     ) -> some View {
         HStack(spacing: Space.x1_5) {
-            if let activityLabel = content.activityLabel {
-                activityBadge(activityLabel, phase: content.phase)
+            if let activityLabel = content.activityLabel, !activityLabel.isEmpty {
+                statusText(activityLabel, help: "Agent activity")
             }
             let snapshot = AssistantRunStatusSnapshot(
                 model: model, runState: runState)
@@ -703,6 +782,14 @@ final class ShadcnAssistantHost {
     let chrome: AIAssistantPanelChrome
     private(set) var view: ShadcnHostingView<AssistantRunDeck>!
     private var baseTheme: ShadcnTheme
+    /// AppKit owns the final routing decision for local file links. Updating
+    /// this after construction is supported because panels can be mounted
+    /// before their owning window/session callback is bound.
+    var onOpenLink: ((URL) -> Bool)? {
+        didSet { refreshView() }
+    }
+    private var currentColorScheme: ColorScheme = .dark
+    private var currentInterfaceFontSize: CGFloat = 15
     /// Host-fed identity, separate from the eagerly updated SwiftUI binding.
     /// Comparing against `model.activeThreadId` would miss user-driven switches.
     private var lastPresentedThreadID: String?
@@ -723,6 +810,8 @@ final class ShadcnAssistantHost {
             density: .compact)
         baseTheme = UISurfaceTheme.theme(for: config)
         model.messageFontSize = config.interfaceFontSize
+        currentColorScheme = UISurfaceTheme.colorScheme(for: config)
+        currentInterfaceFontSize = config.interfaceFontSize
         let model = self.model
         let runState = self.runState
         let chrome = self.chrome
@@ -734,23 +823,48 @@ final class ShadcnAssistantHost {
         ) {
             // Panel fills proposed size (see AIAssistantPanel body) so a
             // popover's contentSize isn't overflow-clipped at the footer.
-            AssistantRunDeck(model: model, runState: runState, chrome: chrome)
+            AssistantRunDeck(
+                model: model, runState: runState, chrome: chrome,
+                onOpenLink: nil)
         }
     }
 
     func applyAppearance(config: AppConfig) {
         baseTheme = UISurfaceTheme.theme(for: config)
         model.messageFontSize = config.interfaceFontSize
+        currentColorScheme = UISurfaceTheme.colorScheme(for: config)
+        currentInterfaceFontSize = config.interfaceFontSize
         let model = self.model
         let runState = self.runState
         let chrome = self.chrome
+        let linkHandler = self.onOpenLink
         view.update(
             theme: Self.assistantTheme(
                 base: baseTheme, interfaceFontSize: config.interfaceFontSize),
             colorScheme: UISurfaceTheme.colorScheme(for: config),
             paintsBackground: true
         ) {
-            AssistantRunDeck(model: model, runState: runState, chrome: chrome)
+            AssistantRunDeck(
+                model: model, runState: runState, chrome: chrome,
+                onOpenLink: linkHandler)
+        }
+    }
+
+    private func refreshView() {
+        guard view != nil else { return }
+        let model = self.model
+        let runState = self.runState
+        let chrome = self.chrome
+        let linkHandler = self.onOpenLink
+        view.update(
+            theme: Self.assistantTheme(
+                base: baseTheme, interfaceFontSize: currentInterfaceFontSize),
+            colorScheme: currentColorScheme,
+            paintsBackground: true
+        ) {
+            AssistantRunDeck(
+                model: model, runState: runState, chrome: chrome,
+                onOpenLink: linkHandler)
         }
     }
 
@@ -797,9 +911,30 @@ final class ShadcnAssistantHost {
             case "system", "failure": role = .system
             default: role = .assistant
             }
-            var parts: [UIMessagePart] = [
-                .text(id: "text-\(index)", message.text)
-            ]
+            // Dropped images ride to the provider as file paths appended to
+            // the prompt, since no bridge takes an attachment. Lift them back
+            // out so the bubble shows a thumbnail rather than a /var/folders
+            // line the user never typed.
+            let split = role == .user
+                ? AssistantAttachmentText.split(message.text)
+                : (visibleText: message.text, attachments: [URL]())
+
+            var parts: [UIMessagePart] = []
+            if !split.visibleText.isEmpty {
+                parts.append(.text(id: "text-\(index)", split.visibleText))
+            }
+            for (offset, url) in split.attachments.enumerated() {
+                parts.append(.file(UIFilePart(
+                    id: "file-\(index)-\(offset)",
+                    filename: url.lastPathComponent,
+                    mediaType: AssistantAttachmentText.mediaType(for: url),
+                    url: url)))
+            }
+            // An empty assistant turn still needs a part to keep row identity
+            // stable, so fall back to the original text when nothing survived.
+            if parts.isEmpty {
+                parts.append(.text(id: "text-\(index)", message.text))
+            }
             if role == .assistant {
                 parts.append(contentsOf: toolPartsByMessageID["turn-\(index)"]?
                     .map(UIMessagePart.tool) ?? [])
@@ -837,6 +972,11 @@ final class ShadcnAssistantHost {
         }
     }
 
+    func setProjectRoot(_ path: String?) {
+        guard runState.projectRoot != path else { return }
+        runState.projectRoot = path
+    }
+
     func setQueuedPromptGroups(_ groups: [TitermQueuedPromptGroup]) {
         runState.queuedPromptGroups = groups
         // Keep the shared model projection in the same one-row shape as the
@@ -862,7 +1002,12 @@ final class ShadcnAssistantHost {
             return AIAssistantRosterEntry(
                 id: $0.id, name: $0.alias,
                 detail: "Model: \(model) · Effort: \($0.effort)",
-                isEnabled: $0.isEnabled)
+                isEnabled: $0.isEnabled,
+                // Keyed the same way setRunTelemetry keys modelContextUsages
+                // (model.model ?? model.agent), so this fills in once the
+                // agent has taken at least one turn this session. nil (no
+                // meter shown) until then — never a fabricated 0%.
+                contextFraction: runState.modelContextUsages[$0.id]?.usedFraction)
         }
     }
 
@@ -920,6 +1065,10 @@ final class ShadcnAssistantHost {
         model.effortOptions = efforts
         model.efforts = efforts.map { (value: $0.value, label: $0.label) }
         model.effort = selected
+    }
+
+    func setFastMode(available: Bool, enabled: Bool) {
+        runState.setFastMode(available: available, enabled: enabled)
     }
 
     /// Label-only convenience used by older call sites / tests.

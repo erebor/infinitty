@@ -11,10 +11,14 @@ import SwiftUI
 struct TitermAssistantPanel: View {
     @ObservedObject private var model: AIAssistantPanelModel
     @ObservedObject private var runState: AssistantRunPresentationState
+    @ObservedObject private var permissionStore = AssistantPermissionModeStore.shared
+    @StateObject private var completion = ComposerCompletionModel()
     private let chrome: AIAssistantPanelChrome
     @State private var editingQueuedGroupID: String?
     @State private var editingQueuedText = ""
     @FocusState private var queuedEditIsFocused: Bool
+    @State private var droppedImages: [NSImage] = []
+    private let onOpenLink: ((URL) -> Bool)?
 
     @Environment(\.shadcnPalette) private var palette
     @Environment(\.shadcnTheme) private var theme
@@ -22,11 +26,13 @@ struct TitermAssistantPanel: View {
     init(
         model: AIAssistantPanelModel,
         runState: AssistantRunPresentationState,
-        chrome: AIAssistantPanelChrome
+        chrome: AIAssistantPanelChrome,
+        onOpenLink: ((URL) -> Bool)? = nil
     ) {
         self.model = model
         self.runState = runState
         self.chrome = chrome
+        self.onOpenLink = onOpenLink
     }
 
     private var rendersTopBar: Bool {
@@ -79,6 +85,12 @@ struct TitermAssistantPanel: View {
                 queue
             }
 
+            if !droppedImages.isEmpty {
+                imageChips
+            }
+
+            ChatTodoDrawer(runState: runState, agents: rosterAliases)
+
             composer
                 .padding(
                     .horizontal,
@@ -97,7 +109,117 @@ struct TitermAssistantPanel: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(palette.background)
+        .onDrop(
+            of: [.tiff, .png, .jpeg],
+            isTargeted: nil) { providers in
+            for provider in providers {
+                provider.loadDataRepresentation(forTypeIdentifier: "public.image") { data, _ in
+                    if let data, let image = NSImage(data: data) {
+                        DispatchQueue.main.async {
+                            droppedImages.append(image)
+                        }
+                    }
+                }
+            }
+            return true
+        }
         .onAppear(perform: applyComposerQAHooks)
+    }
+
+    private var imageChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: Space.x2) {
+                ForEach(droppedImages.indices, id: \.self) { index in
+                    imageChip(droppedImages[index], index: index)
+                }
+            }
+            .padding(.horizontal, Space.x3)
+            .padding(.vertical, Space.x2)
+        }
+    }
+
+    private func imageChip(_ image: NSImage, index: Int) -> some View {
+        ZStack(alignment: .topTrailing) {
+            Image(nsImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(height: 44)
+                .cornerRadius(6)
+                .clipped()
+
+            Button(action: { droppedImages.remove(at: index) }) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .background(
+                        Circle()
+                            .fill(Color.black.opacity(0.6))
+                            .frame(width: 18, height: 18)
+                    )
+            }
+            .buttonStyle(.plain)
+            .padding(4)
+            .help("Remove image")
+        }
+    }
+
+    /// Attached images live in memory for the chip row, but every provider
+    /// bridge takes a plain `String` prompt. Spool each one to a temp PNG so
+    /// the path can ride along in the message and the agent can actually read
+    /// it. Returns the written paths plus any images that failed, so a failed
+    /// write leaves its chip on screen instead of silently losing the file.
+    private func persistDroppedImages() -> (paths: [String], failed: [NSImage]) {
+        guard !droppedImages.isEmpty else { return ([], []) }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("infinitty-attachments", isDirectory: true)
+        try? FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+
+        var paths: [String] = []
+        var failed: [NSImage] = []
+        for image in droppedImages {
+            guard let tiff = image.tiffRepresentation,
+                  let bitmap = NSBitmapImageRep(data: tiff),
+                  let png = bitmap.representation(using: .png, properties: [:])
+            else {
+                failed.append(image)
+                continue
+            }
+            let url = directory.appendingPathComponent("\(UUID().uuidString).png")
+            do {
+                try png.write(to: url)
+                paths.append(url.path)
+            } catch {
+                failed.append(image)
+            }
+        }
+        return (paths, failed)
+    }
+
+    /// The composer's submit path. Attached images must travel with the next
+    /// message rather than sitting in the chip row until they are dismissed.
+    private func submitWithAttachments() {
+        // Remember what was sent for Up/Down recall, and drop any open menu so
+        // it cannot reopen against the cleared field.
+        completion.recordSent(model.input)
+        completion.close()
+        guard !droppedImages.isEmpty else {
+            model.submit()
+            return
+        }
+        let (paths, failed) = persistDroppedImages()
+        droppedImages = failed
+        guard !paths.isEmpty else {
+            model.submit()
+            return
+        }
+        let typed = model.input.trimmingCharacters(in: .whitespacesAndNewlines)
+        // `AIAssistantPanelModel.submit()` drops empty input, so the paths
+        // carry the turn on their own when the user attached without typing.
+        model.input = typed.isEmpty
+            ? paths.joined(separator: "\n")
+            : ([typed] + paths).joined(separator: "\n")
+        model.submit()
     }
 
     private func applyComposerQAHooks() {
@@ -151,25 +273,15 @@ struct TitermAssistantPanel: View {
 
     private var rosterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: Space.x2) {
+            HStack(spacing: Space.x3) {
                 Text("Agents")
                     .font(theme.typography.sans(theme.typography.xs, weight: .medium))
                     .foregroundStyle(palette.mutedForeground)
-                ForEach(model.roster) { agent in
-                    ShadcnButton(
-                        "@\(agent.name)",
-                        variant: agent.isEnabled ? .secondary : .outline,
-                        size: .xs
-                    ) {
-                        model.toggleAgent(agent.id)
+
+                HStack(spacing: Space.x1_5) {
+                    ForEach(Array(model.roster.enumerated()), id: \.element.id) { index, agent in
+                        rosterAgentButton(agent, index: index)
                     }
-                    .opacity(agent.isEnabled ? 1 : 0.55)
-                    .help(
-                        agent.isEnabled
-                            ? "\(agent.detail) — click to disable"
-                            : "\(agent.detail) — disabled; click to re-enable")
-                    .accessibilityLabel(
-                        "\(agent.name), \(agent.isEnabled ? "enabled" : "disabled")")
                 }
             }
             .padding(
@@ -181,6 +293,61 @@ struct TitermAssistantPanel: View {
                 chrome.density == .compact ? Space.x1 : Space.x1_5
             )
         }
+    }
+
+    private func rosterAgentButton(_ agent: AIAssistantRosterEntry, index: Int) -> some View {
+        let isDefaultAgent = agent.name.lowercased() == "auto"
+        let protectsLastEnabledAgent = agent.isEnabled
+            && model.roster.filter(\.isEnabled).count == 1
+        let cannotDisable = isDefaultAgent || protectsLastEnabledAgent
+        let agentColor = chartColor(at: index)
+
+        return Button(action: {
+            if !cannotDisable { model.toggleAgent(agent.id) }
+        }) {
+            HStack(spacing: Space.x1) {
+                ShadcnAvatar(
+                    initials: agentInitials(agent.name),
+                    size: .small,
+                    tint: agentColor
+                )
+                Text(agent.name)
+                    .font(theme.typography.sans(theme.typography.xs, weight: .medium))
+            }
+            .padding(.horizontal, Space.x2)
+            .padding(.vertical, Space.x1)
+            .background(
+                RoundedRectangle(cornerRadius: theme.radius.md)
+                    .fill(agent.isEnabled ? palette.secondary : palette.muted)
+            )
+        }
+        .buttonStyle(.plain)
+        .opacity(agent.isEnabled ? 1 : 0.55)
+        .help(
+            isDefaultAgent
+                ? "\(agent.detail) — default agent; always enabled"
+                : protectsLastEnabledAgent
+                ? "\(agent.detail) — last enabled agent; always enabled"
+                : agent.isEnabled
+                ? "\(agent.detail) — click to disable"
+                : "\(agent.detail) — disabled; click to re-enable")
+        .disabled(cannotDisable)
+        .accessibilityLabel(
+            "\(agent.name), \(agent.isEnabled ? "enabled" : "disabled")"
+                + (cannotDisable ? ", always enabled" : ""))
+    }
+
+    private func chartColor(at index: Int) -> Color {
+        [palette.chart1, palette.chart2, palette.chart3, palette.chart4, palette.chart5][
+            index % 5]
+    }
+
+    private func agentInitials(_ name: String) -> String {
+        let words = name.split(whereSeparator: { $0.isWhitespace || $0 == "-" })
+        if words.count > 1 {
+            return String(words.prefix(2).compactMap(\.first)).uppercased()
+        }
+        return String(name.prefix(2)).uppercased()
     }
 
     // MARK: Transcript
@@ -204,6 +371,7 @@ struct TitermAssistantPanel: View {
                         messageFontSize: model.messageFontSize,
                         tokenUsage: runState.messageTokenUsage[message.id],
                         onCopy: { copy($0.text) },
+                        onOpenLink: onOpenLink,
                         usesAgentBubble: model.roster.count > 1)
                 }
 
@@ -223,6 +391,7 @@ struct TitermAssistantPanel: View {
                             id: "in-flight", role: .assistant, text: streaming,
                             author: model.streamingAuthor),
                         messageFontSize: model.messageFontSize,
+                        onOpenLink: onOpenLink,
                         usesAgentBubble: model.roster.count > 1)
                 }
             }
@@ -318,13 +487,22 @@ struct TitermAssistantPanel: View {
                     .accessibilityLabel("Resend queued message in place")
                     .shadcnTooltip("Resend in place")
                 }
-                ShadcnButton(
-                    icon: ShadcnIcon.arrowUp, variant: .secondary, size: .iconXS
-                ) {
-                    sendQueuedPromptNow(group)
+                Menu {
+                    Button("Send now") {
+                        sendQueuedPromptNow(group)
+                    }
+                    Button("Handoff") {
+                        handoffQueuedPrompt(group)
+                    }
+                } label: {
+                    ShadcnIconView(ShadcnIcon.arrowUp, size: 12)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
-                .accessibilityLabel("Send queued message now")
-                .shadcnTooltip("Send queued message now")
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .accessibilityLabel("Queued message actions")
+                .help("Send now or hand off")
 
                 ShadcnButton(
                     icon: ShadcnIcon.xMark, variant: .ghost, size: .iconXS
@@ -410,6 +588,18 @@ struct TitermAssistantPanel: View {
         runState.onSendQueuedPromptNow?(group.id)
     }
 
+    private func handoffQueuedPrompt(_ group: TitermQueuedPromptGroup) {
+        if editingQueuedGroupID == group.id {
+            let edited = editingQueuedText.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            if !edited.isEmpty, edited != group.text {
+                runState.onEditQueuedPrompt?(group.id, edited)
+            }
+            finishEditing()
+        }
+        runState.onHandoffQueuedPrompt?(group.id)
+    }
+
     private func finishEditing() {
         queuedEditIsFocused = false
         editingQueuedGroupID = nil
@@ -426,6 +616,12 @@ struct TitermAssistantPanel: View {
                 if let newValue { model.onAgentChange?(newValue) }
             }
         )
+    }
+
+    /// Current permission mode, shown as the shield in the composer.
+    private var permissionTooltip: String {
+        let mode = permissionStore.mode
+        return "Permissions — \(mode.title). \(mode.summary)"
     }
 
     private var modelSelection: Binding<String?> {
@@ -446,6 +642,13 @@ struct TitermAssistantPanel: View {
                 if let newValue { model.onEffortChange?(newValue) }
             }
         )
+    }
+
+    /// Aliases the todo drawer can assign work to, in roster order. Disabled
+    /// agents are excluded — handing an item to an agent the user has switched
+    /// off would be work that never starts.
+    private var rosterAliases: [String] {
+        model.roster.filter(\.isEnabled).map(\.name)
     }
 
     private var visibleAgentOptions: [ShadcnSelectOption<String>] {
@@ -541,20 +744,26 @@ struct TitermAssistantPanel: View {
             placeholder: "Ask anything",
             status: model.status,
             style: composerStyle,
-            onSubmit: { model.submit() },
+            onSubmit: { submitWithAttachments() },
             onStop: { model.onStop?() }
         ) {
+            ComposerSuggestionList(
+                model: completion, palette: palette,
+                onAccept: { acceptCompletion($0) })
+        } tools: {
             HStack(spacing: Space.x1) {
                 if model.hasFiles {
                     AIPromptInputButton(
                         systemImage: ShadcnIcon.paperclip, tooltip: "Files") {}
                 }
                 if !visibleAgentOptions.isEmpty {
-                    ShadcnSelect(
-                        "Provider", selection: agentSelection,
+                    TitermAgentContextPicker(
+                        "Provider",
+                        selection: agentSelection,
                         startsOpen: composerOpenSelect == "agent",
-                        isCompact: true, triggerStyle: .iconOnly,
-                        edge: .top, options: visibleAgentOptions)
+                        options: visibleAgentOptions,
+                        streamingAuthor: model.streamingAuthor,
+                        rosterEntries: model.roster)
                 }
                 if !visibleModelOptions.isEmpty {
                     TitermModelContextPicker(
@@ -572,6 +781,30 @@ struct TitermAssistantPanel: View {
                         isCompact: true, triggerStyle: .symbolOnly,
                         edge: .top, options: visibleEffortOptions)
                 }
+                if runState.fastModeAvailable {
+                    ShadcnButton(
+                        icon: runState.fastModeEnabled ? "bolt.fill" : "bolt",
+                        variant: runState.fastModeEnabled ? .secondary : .ghost,
+                        size: .iconXS
+                    ) {
+                        runState.selectFastMode(!runState.fastModeEnabled)
+                    }
+                    .accessibilityLabel("Fast mode")
+                    .accessibilityAddTraits(
+                        runState.fastModeEnabled ? .isSelected : [])
+                    .accessibilityHint("Use the model's priority service tier")
+                    .shadcnTooltip(
+                        runState.fastModeEnabled
+                            ? "Fast mode on — use standard speed"
+                            : "Fast mode off — use priority speed")
+                }
+                ShadcnSelect(
+                    "Permissions", selection: permissionStore.selection,
+                    startsOpen: composerOpenSelect == "permission",
+                    isCompact: true, triggerStyle: .symbolOnly,
+                    edge: .top, options: permissionStore.options)
+                    .accessibilityLabel("Permission mode")
+                    .shadcnTooltip(permissionTooltip)
                 ShadcnButton(
                     icon: ShadcnIcon.plus, variant: .ghost, size: .iconXS
                 ) {
@@ -587,6 +820,55 @@ struct TitermAssistantPanel: View {
                 .padding(.top, Space.x2)
                 .padding(.trailing, Space.x2)
         }
+        .background(ComposerKeyCatcher { handleComposerKey($0) })
+        .onChange(of: model.input) { _, text in
+            // Typing abandons a history walk, exactly like a shell.
+            if completion.isBrowsingHistory { completion.endHistoryWalk() }
+            completion.projectRoot = runState.projectRoot
+            completion.agents = model.agents.map { ($0.value, $0.label) }
+            completion.textChanged(text)
+        }
+    }
+
+    /// Keys the completion menu and history claim before the text view.
+    private func handleComposerKey(_ key: ComposerKey) -> Bool {
+        if completion.isOpen {
+            switch key {
+            case .up: completion.moveSelection(by: -1); return true
+            case .down: completion.moveSelection(by: 1); return true
+            case .tab, .enter:
+                guard let chosen = completion.selected else { return false }
+                acceptCompletion(chosen)
+                return true
+            case .escape: completion.close(); return true
+            }
+        }
+        // No menu: Up/Down walk the sent-prompt history. Only when the composer
+        // is a single line, so arrows still navigate a multi-line draft.
+        switch key {
+        case .up:
+            guard !model.input.contains("\n") else { return false }
+            guard let recalled = completion.recallPrevious(current: model.input)
+            else { return false }
+            model.input = recalled
+            return true
+        case .down:
+            guard completion.isBrowsingHistory,
+                  let recalled = completion.recallNext() else { return false }
+            model.input = recalled
+            return true
+        case .escape:
+            if completion.isBrowsingHistory { completion.endHistoryWalk() }
+            return false
+        case .tab, .enter:
+            return false
+        }
+    }
+
+    private func acceptCompletion(_ suggestion: ComposerCompletion.Suggestion) {
+        completion.select(suggestion)
+        guard let updated = completion.accept(into: model.input) else { return }
+        model.input = updated
     }
 
     private func copy(_ text: String) {
@@ -613,6 +895,7 @@ private struct TitermModelContextPicker: View {
     @Environment(\.shadcnTheme) private var theme
     @State private var isOpen: Bool
     @State private var isHovering = false
+    @State private var hoveredValue: String? = nil
 
     private static let maxVisibleRows = 10
 
@@ -704,39 +987,41 @@ private struct TitermModelContextPicker: View {
 
     @ViewBuilder
     private func modelRow(for option: ShadcnSelectOption<String>) -> some View {
-        HStack(spacing: Space.x1) {
-            modelOptionButton(for: option)
-            contextIndicator(for: option)
-        }
-    }
-
-    private func modelOptionButton(
-        for option: ShadcnSelectOption<String>
-    ) -> some View {
         let isSelected = option.value == selection
-        return Button {
+        let isHovered = hoveredValue == option.value
+        Button {
             selectModel(option.value)
         } label: {
-            HStack(spacing: Space.x2) {
-                leadingIcon(for: option)
-                Text(option.label)
-                    .lineLimit(1)
-                Spacer(minLength: Space.x2)
-                if isSelected {
-                    ShadcnIconView(ShadcnIcon.check, size: 14)
+            HStack(spacing: Space.x1) {
+                HStack(spacing: Space.x2) {
+                    leadingIcon(for: option)
+                    Text(option.label)
+                        .lineLimit(1)
+                    Spacer(minLength: Space.x2)
+                    if isSelected {
+                        ShadcnIconView(ShadcnIcon.check, size: 14)
+                    }
                 }
+                .font(theme.typography.sans(theme.typography.sm))
+                .foregroundStyle(palette.popoverForeground)
+                .padding(.horizontal, Space.x2)
+                .padding(.vertical, Space.x1_5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                contextIndicator(for: option)
             }
-            .font(theme.typography.sans(theme.typography.sm))
-            .foregroundStyle(palette.popoverForeground)
-            .padding(.horizontal, Space.x2)
-            .padding(.vertical, Space.x1_5)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.shadcnBare)
         .background(
             RoundedRectangle(cornerRadius: theme.radius.sm, style: .continuous)
-                .fill(isSelected ? palette.accent.opacity(0.55) : .clear)
+                .fill(
+                    isSelected
+                        ? palette.accent.opacity(0.55)
+                        : isHovered ? palette.accent.opacity(0.25) : .clear
+                )
         )
+        .onHover { hoveredValue = $0 ? option.value : nil }
         .accessibilityLabel(option.label)
         .accessibilityValue(modelOptionAccessibilityValue(for: option))
     }
@@ -797,6 +1082,214 @@ private struct TitermModelContextPicker: View {
     }
 
     private func selectModel(_ value: String) {
+        selection = value
+        isOpen = false
+    }
+}
+
+/// Agent selection rows with a status indicator and context gauge at the trailing
+/// edge when usage is known. Similar to TitermModelContextPicker but for agents,
+/// shows streaming status when an agent is currently responding.
+private struct TitermAgentContextPicker: View {
+    private let placeholder: String
+    @Binding private var selection: String?
+    private let startsOpen: Bool
+    private let options: [ShadcnSelectOption<String>]
+    private let streamingAuthor: String?
+    private let rosterEntries: [AIAssistantRosterEntry]
+
+    @Environment(\.shadcnPalette) private var palette
+    @Environment(\.shadcnTheme) private var theme
+    @State private var isOpen: Bool
+    @State private var isHovering = false
+    @State private var hoveredValue: String? = nil
+
+    private static let maxVisibleRows = 10
+
+    init(
+        _ placeholder: String,
+        selection: Binding<String?>,
+        startsOpen: Bool = false,
+        options: [ShadcnSelectOption<String>],
+        streamingAuthor: String?,
+        rosterEntries: [AIAssistantRosterEntry]
+    ) {
+        self.placeholder = placeholder
+        self._selection = selection
+        self.startsOpen = startsOpen
+        self.options = options
+        self.streamingAuthor = streamingAuthor
+        self.rosterEntries = rosterEntries
+        self._isOpen = State(initialValue: startsOpen)
+    }
+
+    private var currentLabel: String? {
+        options.first { $0.value == selection }?.label
+    }
+
+    private var menuHeight: CGFloat {
+        ShadcnSelect<String>.panelHeight(
+            rows: options.count,
+            maxVisibleRows: Self.maxVisibleRows)
+    }
+
+    var body: some View {
+        ShadcnDropdownMenu(
+            isPresented: $isOpen,
+            minWidth: 340,
+            edge: .top,
+            alignment: .leading,
+            contentHeight: menuHeight
+        ) {
+            Button {
+                isOpen.toggle()
+            } label: {
+                HStack(spacing: Space.x1) {
+                    Text(currentLabel ?? placeholder)
+                        .foregroundStyle(
+                            currentLabel == nil ? palette.mutedForeground : palette.foreground)
+                        .lineLimit(1)
+                    ShadcnIconView(ShadcnIcon.chevronDown, size: 9)
+                        .foregroundStyle(palette.mutedForeground.opacity(0.75))
+                }
+                .font(theme.typography.sans(theme.typography.xs))
+                .padding(.horizontal, Space.x2)
+                .frame(height: 28)
+                .background(
+                    RoundedRectangle(cornerRadius: theme.radius.md, style: .continuous)
+                        .fill(palette.isDark ? palette.input.opacity(0.3) : palette.background)
+                )
+                .shadcnBorder(
+                    isOpen ? palette.ring : palette.input,
+                    cornerRadius: theme.radius.md)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.shadcnBare)
+            .onHover { isHovering = $0 }
+            .accessibilityLabel(currentLabel ?? placeholder)
+            .accessibilityHint("Choose an agent and view its status")
+        } content: {
+            agentRows
+        }
+    }
+
+    @ViewBuilder
+    private var agentRows: some View {
+        let rows = VStack(spacing: 0) {
+            ForEach(options) { option in
+                agentRow(for: option)
+            }
+        }
+
+        if options.count > Self.maxVisibleRows {
+            ScrollView { rows }
+                .frame(height: CGFloat(Self.maxVisibleRows) * ShadcnSelect<String>.rowHeight)
+        } else {
+            rows
+        }
+    }
+
+    @ViewBuilder
+    private func agentRow(for option: ShadcnSelectOption<String>) -> some View {
+        let isSelected = option.value == selection
+        let isHovered = hoveredValue == option.value
+        let isStreaming = streamingAuthor == option.label
+
+        Button {
+            selectAgent(option.value)
+        } label: {
+            HStack(spacing: Space.x1) {
+                HStack(spacing: Space.x2) {
+                    leadingIcon(for: option, isStreaming: isStreaming)
+                    Text(option.label)
+                        .lineLimit(1)
+                    if isStreaming {
+                        Text("is responding")
+                            .font(theme.typography.sans(theme.typography.xs))
+                            .foregroundStyle(palette.mutedForeground.opacity(0.7))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: Space.x2)
+                    if isSelected {
+                        ShadcnIconView(ShadcnIcon.check, size: 14)
+                    }
+                }
+                .font(theme.typography.sans(theme.typography.sm))
+                .foregroundStyle(palette.popoverForeground)
+                .padding(.horizontal, Space.x2)
+                .padding(.vertical, Space.x1_5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                contextIndicator(for: option)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.shadcnBare)
+        .background(
+            RoundedRectangle(cornerRadius: theme.radius.sm, style: .continuous)
+                .fill(
+                    isSelected
+                        ? palette.accent.opacity(0.55)
+                        : isHovered ? palette.accent.opacity(0.25) : .clear
+                )
+        )
+        .onHover { hoveredValue = $0 ? option.value : nil }
+        .accessibilityLabel(option.label)
+        .accessibilityValue(agentOptionAccessibilityValue(for: option))
+    }
+
+    @ViewBuilder
+    private func leadingIcon(for option: ShadcnSelectOption<String>, isStreaming: Bool) -> some View {
+        if isStreaming {
+            // Show a loading indicator for the streaming agent
+            AILoader(size: 12)
+                .foregroundStyle(palette.primary)
+        } else if let image = option.image {
+            image
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 16, height: 16)
+        } else if let systemImage = option.systemImage {
+            ShadcnIconView(
+                systemImage,
+                size: 16,
+                variableValue: option.symbolVariableValue)
+        }
+    }
+
+    @ViewBuilder
+    private func contextIndicator(
+        for option: ShadcnSelectOption<String>
+    ) -> some View {
+        if let rosterEntry = rosterEntries.first(where: { $0.name == option.label }),
+           let contextFraction = rosterEntry.contextFraction {
+            let percentage = Int(contextFraction * 100)
+            HStack(spacing: Space.x1) {
+                Text("\(percentage)%")
+                    .font(theme.typography.sans(theme.typography.xs, weight: .medium))
+                    .foregroundStyle(palette.mutedForeground)
+                    .frame(minWidth: 24, alignment: .trailing)
+            }
+            .accessibilityLabel("Context usage")
+            .accessibilityValue("\(percentage) percent")
+            .help("Agent context usage")
+            .fixedSize()
+            .padding(.trailing, Space.x2)
+        }
+    }
+
+    private func agentOptionAccessibilityValue(
+        for option: ShadcnSelectOption<String>
+    ) -> String {
+        if let rosterEntry = rosterEntries.first(where: { $0.name == option.label }),
+           let contextFraction = rosterEntry.contextFraction {
+            return "\(Int(contextFraction * 100)) percent context usage"
+        }
+        return "No context usage reported"
+    }
+
+    private func selectAgent(_ value: String) {
         selection = value
         isOpen = false
     }

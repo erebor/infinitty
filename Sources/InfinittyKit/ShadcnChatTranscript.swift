@@ -65,15 +65,20 @@ final class ShadcnTranscriptModel: ObservableObject {
                 id: "turn-\(index)",
                 role: Self.role(for: message.role),
                 text: message.text,
-                author: message.author
+                author: message.author,
+                replyToAuthor: message.respondingToAuthor
             )
         }
     }
 
-    /// `PetAssistant` labels the user's turns "You"; everything else is the
-    /// assistant speaking.
+    /// `PetAssistant` labels user turns "You", provider failures/status updates
+    /// "Failure"/"System", and provider responses with the agent name.
     private static func role(for raw: String) -> AIMessageRole {
-        raw.caseInsensitiveCompare("You") == .orderedSame ? .user : .assistant
+        switch raw.lowercased() {
+        case "you", "user": return .user
+        case "system", "failure": return .system
+        default: return .assistant
+        }
     }
 }
 
@@ -108,6 +113,34 @@ private struct ShadcnTranscriptView: View {
                 }
             }
         }
+        .mask(
+            VStack(spacing: 0) {
+                // Fade in at top: 0% to 40% opacity over 32pt
+                LinearGradient(
+                    gradient: Gradient(stops: [
+                        .init(color: .black.opacity(0), location: 0),
+                        .init(color: .black, location: 1)
+                    ]),
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 32)
+
+                // Full opacity in middle
+                Color.black
+
+                // Fade out at bottom: 100% to 0% opacity over 32pt
+                LinearGradient(
+                    gradient: Gradient(stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black.opacity(0), location: 1)
+                    ]),
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 32)
+            }
+        )
     }
 
     private var streamingText: String? { model.streamingText }

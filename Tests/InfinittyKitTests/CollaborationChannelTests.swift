@@ -139,6 +139,7 @@ final class CollaborationChannelTests: XCTestCase {
             "- scope \"Sources/**\" -> \"Chat 1\""))
         XCTAssertTrue(prompt.contains(
             "- scope \"Tests/**\" -> \"Chat 2\""))
+        XCTAssertTrue(prompt.contains("responsibility scopes are edit locks"))
         XCTAssertTrue(prompt.contains(
             "- plan [in_progress] \"Implement the Channel\" -> \"Chat 1\""))
         XCTAssertTrue(prompt.contains(
@@ -443,6 +444,29 @@ final class CollaborationChannelTests: XCTestCase {
                 .responsibilityConflict(scope: "Sources/Auth/**", ownerID: agentA.id))
         }
 
+        XCTAssertThrowsError(
+            try room.apply(
+                .claimResponsibility(
+                    channelID: "channel-work",
+                    claim: CollaborationResponsibility(
+                        id: "claim-auth-file", scope: "Sources/Auth/Login.swift",
+                        summary: "Overlapping file", ownerID: agentB.id)),
+                by: agentB)
+        ) { error in
+            XCTAssertEqual(
+                error as? CollaborationRoomError,
+                .responsibilityConflict(
+                    scope: "Sources/Auth/Login.swift", ownerID: agentA.id))
+        }
+
+        XCTAssertNoThrow(try room.apply(
+            .claimResponsibility(
+                channelID: "channel-work",
+                claim: CollaborationResponsibility(
+                    id: "claim-tests", scope: "Tests/**",
+                    summary: "Separate tree", ownerID: agentB.id)),
+            by: agentB))
+
         _ = try room.apply(
             .releaseResponsibility(channelID: "channel-work", claimID: "claim-auth"),
             by: agentA)
@@ -454,7 +478,12 @@ final class CollaborationChannelTests: XCTestCase {
                     summary: "Take authentication after handoff", ownerID: agentB.id)),
             by: agentB)
 
-        XCTAssertEqual(snapshot.channels[0].responsibilities.map(\.ownerID), [agentB.id])
+        XCTAssertEqual(
+            Set(snapshot.channels[0].responsibilities.map(\.ownerID)),
+            Set([agentB.id]))
+        XCTAssertEqual(
+            Set(snapshot.channels[0].responsibilities.map(\.scope)),
+            Set(["Sources/Auth/**", "Tests/**"]))
     }
 
     func testMembershipRemovalReleasesRemovedParticipantsResponsibilities()

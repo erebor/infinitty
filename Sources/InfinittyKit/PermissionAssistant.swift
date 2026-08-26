@@ -202,6 +202,7 @@ private final class PermissionAssistantDragView: NSVisualEffectView, NSDraggingS
         close.isBordered = false
         close.bezelStyle = .shadowlessSquare
         close.contentTintColor = .secondaryLabelColor
+        close.toolTip = "Close"
         close.frame = NSRect(x: 340, y: 112, width: 24, height: 24)
         addSubview(close)
 

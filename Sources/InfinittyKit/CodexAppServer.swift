@@ -131,6 +131,7 @@ final class CodexAppServer: @unchecked Sendable {
         cwd: String,
         model: String,
         effort: String = "medium",
+        serviceTier: String? = nil,
         timeout: TimeInterval =
             AssistantTurnTimeoutPolicy.defaultInactivitySeconds,
         conversationID: String? = nil,
@@ -151,6 +152,7 @@ final class CodexAppServer: @unchecked Sendable {
                 prompt: prompt,
                 cwd: cwd,
                 effort: effort,
+                serviceTier: serviceTier,
                 context: context,
                 generation: generation,
                 onPartial: onPartial)
@@ -411,6 +413,7 @@ final class CodexAppServer: @unchecked Sendable {
         prompt: String,
         cwd: String,
         effort: String,
+        serviceTier: String?,
         context: ConversationContext,
         generation: Int,
         onPartial: ((String) -> Void)?
@@ -423,14 +426,18 @@ final class CodexAppServer: @unchecked Sendable {
             : ["type": "workspaceWrite", "writableRoots": [] as [String],
                "networkAccess": false, "excludeTmpdirEnvVar": false,
                "excludeSlashTmp": false]
-        let turnResponse = try await sendRequest(method: "turn/start", params: [
+        let params: [String: Any] = [
             "threadId": threadID,
             "input": input,
             "cwd": cwd,
             "approvalPolicy": ProviderPermissionPolicy.codexApprovalPolicy(),
             "sandboxPolicy": sandboxPolicy,
             "effort": effort,
-        ])
+            // An explicit null turns Fast mode off on a thread whose previous
+            // turn selected the sticky priority service tier.
+            "serviceTier": serviceTier ?? NSNull(),
+        ]
+        let turnResponse = try await sendRequest(method: "turn/start", params: params)
         guard let id = (turnResponse["turn"] as? [String: Any])?["id"] as? String else {
             throw CodexBridgeError.protocolViolation("turn/start returned no turn id.")
         }

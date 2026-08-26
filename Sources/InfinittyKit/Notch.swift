@@ -717,6 +717,7 @@ final class SessionListController: NSViewController {
                 btn.isBordered = false
                 btn.font = notchAppearance.font(size: 10, bold: true)
                 btn.contentTintColor = .systemBlue
+                btn.toolTip = "Expand/collapse subagent sessions"
                 btn.identifier = NSUserInterfaceItemIdentifier(s.id)
                 let wrap = NSStackView(views: [btn])
                 wrap.edgeInsets = NSEdgeInsets(top: 0, left: 24, bottom: 0, right: 0)

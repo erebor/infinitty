@@ -219,7 +219,7 @@ final class HeadlessChatRuntimeTests: XCTestCase {
 
     func testNativeProvidersShareDocumentedTimeoutPolicy() {
         XCTAssertEqual(
-            AssistantTurnTimeoutPolicy.defaultInactivitySeconds, 300)
+            AssistantTurnTimeoutPolicy.defaultInactivitySeconds, 60)
         XCTAssertEqual(
             AssistantTurnTimeoutPolicy.maximumTurnDurationSeconds, 30 * 60)
     }

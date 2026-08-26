@@ -25,7 +25,14 @@ enum UISurfaceTheme {
         // whether the app reads light or dark, and a panel must not flip with
         // the system appearance while the terminal beside it stays put.
         var theme = ShadcnTheme(light: spec, dark: spec)
-        theme.typography = ShadcnTypography(sansFamily: config.interfaceFontName)
+        // ShadKit's `.weight()` is absolute and overrides the selected face.
+        // Map the style name to a Font.Weight so SwiftUI respects the user's
+        // choice in Settings (SwiftUI) while AppKit uses the face name directly.
+        theme.typography = ShadcnTypography(
+            sansFamily: InterfaceTypography.faceName(
+                family: config.interfaceFontName,
+                style: config.interfaceFontStyle),
+            sansWeight: InterfaceTypography.fontWeight(for: config.interfaceFontStyle))
         return theme
     }
 

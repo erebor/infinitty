@@ -29,6 +29,9 @@ final class ModelDiscoveryTests: XCTestCase {
             {"reasoningEffort": "ultra", "description": "Maximum reasoning"}
           ],
           "defaultReasoningEffort": "low",
+          "serviceTiers": [
+            {"id": "priority", "name": "Fast", "description": "Lower latency"}
+          ],
           "isDefault": true
         },
         {
@@ -66,6 +69,8 @@ final class ModelDiscoveryTests: XCTestCase {
         XCTAssertFalse(models[1].isDefault)
         XCTAssertEqual(models[0].efforts, ["low", "high", "ultra"])
         XCTAssertEqual(models[0].defaultEffort, "low")
+        XCTAssertEqual(models[0].serviceTiers, ["priority"])
+        XCTAssertTrue(models[1].serviceTiers.isEmpty)
         XCTAssertNil(models[0].group, "codex names carry no provider prefix")
     }
 
@@ -299,7 +304,8 @@ final class ModelDiscoveryTests: XCTestCase {
         let models = [
             DiscoveredModel(id: "gpt-5.6-sol", name: "GPT-5.6-Sol", description: "d",
                             isDefault: true, efforts: ["low", "high"],
-                            defaultEffort: "low", group: nil),
+                            defaultEffort: "low", serviceTiers: ["priority"],
+                            group: nil),
         ]
         ModelCatalogCache.store(models, for: .codex, at: cacheURL)
 

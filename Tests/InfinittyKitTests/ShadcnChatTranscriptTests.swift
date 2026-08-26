@@ -33,6 +33,25 @@ final class ShadcnChatTranscriptTests: XCTestCase {
         XCTAssertEqual(model.messages.first?.role, .user)
     }
 
+    func testStatusRolesMapToSystemMessages() {
+        let model = ShadcnTranscriptModel()
+        model.apply([
+            AssistantChatMessage(role: "System", text: "queued"),
+            AssistantChatMessage(role: "Failure", text: "backend timed out"),
+        ])
+
+        XCTAssertEqual(model.messages.map(\.role), [.system, .system])
+    }
+
+    func testStatusMessagesUseCompactTypography() {
+        let normal = TitermChatTypography.messageSize(for: 15)
+        let status = TitermChatTypography.statusMessageSize(for: 15)
+
+        XCTAssertLessThan(status, normal)
+        XCTAssertEqual(status, 12.6, accuracy: 0.001)
+        XCTAssertLessThan(TitermChatTypography.statusMessageOpacity, 1)
+    }
+
     func testIdentitiesAreStableAcrossAppends() {
         let model = ShadcnTranscriptModel()
         model.apply([AssistantChatMessage(role: "You", text: "one")])
@@ -553,6 +572,23 @@ final class AssistantPanelModelTests: XCTestCase {
         model.submit()
         XCTAssertEqual(sent?.1, "opus")
         XCTAssertEqual(sent?.2, "High")
+    }
+
+    func testFastModeSelectionIsIndependentFromThinkingEffort() {
+        let state = AssistantRunPresentationState()
+        var changes: [Bool] = []
+        state.onFastModeChange = { changes.append($0) }
+
+        state.setFastMode(available: true, enabled: false)
+        state.selectFastMode(true)
+
+        XCTAssertTrue(state.fastModeEnabled)
+        XCTAssertEqual(changes, [true])
+
+        state.setFastMode(available: false, enabled: true)
+        state.selectFastMode(true)
+        XCTAssertFalse(state.fastModeEnabled)
+        XCTAssertEqual(changes, [true], "an unavailable model cannot enable Fast mode")
     }
 
         func testStreamTokenRespondsToEveryVisibleChange() {

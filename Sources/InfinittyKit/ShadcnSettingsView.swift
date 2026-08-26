@@ -12,6 +12,9 @@ struct ShadcnSettingsView: View {
     @State private var panel: SettingsPanel = SettingsPanel(
         rawValue: ProcessInfo.processInfo.environment["INFINITTY_SETTINGS_PANEL"] ?? ""
     ) ?? .appearance
+    // No Save button: every control saves as it changes, debounced so a
+    // slider drag doesn't write the config file dozens of times a second.
+    @State private var saveTask: Task<Void, Never>?
     private let onSave: (AppConfig) -> Void
 
     init(config: AppConfig, onSave: @escaping (AppConfig) -> Void) {
@@ -47,9 +50,23 @@ struct ShadcnSettingsView: View {
             monospacedOnly: true)
     }
 
+    /// Faces the chosen interface family actually ships, same derivation as
+    /// the terminal's style list. A fixed weight list would offer weights the
+    /// family does not have and silently render Regular instead.
+    private var interfaceFontStyleOptions: [(value: String, label: String)] {
+        Self.styleOptions(
+            family: config.interfaceFontName, configured: config.interfaceFontStyle)
+    }
+
     private var terminalFontStyleOptions: [(value: String, label: String)] {
+        Self.styleOptions(family: config.fontName, configured: config.fontStyle)
+    }
+
+    private static func styleOptions(
+        family: String?, configured: String?
+    ) -> [(value: String, label: String)] {
         var styles = ["Regular"]
-        if let family = config.fontName,
+        if let family,
            !family.isEmpty,
            let members = NSFontManager.shared.availableMembers(ofFontFamily: family) {
             styles.append(contentsOf: members.compactMap { member in
@@ -60,7 +77,7 @@ struct ShadcnSettingsView: View {
                 return style
             })
         }
-        if let configured = config.fontStyle,
+        if let configured,
            !configured.isEmpty,
            !styles.contains(where: { $0.caseInsensitiveCompare(configured) == .orderedSame }) {
             styles.append(configured)
@@ -90,6 +107,31 @@ struct ShadcnSettingsView: View {
             set: { value in
                 let family = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 config.interfaceFontName = family.isEmpty ? nil : family
+                // A weight from the previous family may not exist in the new
+                // one; keeping it would render Regular while the picker still
+                // claimed otherwise.
+                if let style = config.interfaceFontStyle,
+                   !interfaceFontStyleOptions.contains(where: { $0.value == style }) {
+                    config.interfaceFontStyle = nil
+                }
+            }
+        )
+    }
+
+    private var interfaceFontStyleSelection: Binding<String?> {
+        Binding(
+            get: {
+                guard let style = config.interfaceFontStyle,
+                      style.caseInsensitiveCompare("Regular") != .orderedSame
+                else { return "" }
+                return style
+            },
+            set: { value in
+                let style = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                config.interfaceFontStyle = style.isEmpty
+                    || style.caseInsensitiveCompare("Regular") == .orderedSame
+                    ? nil
+                    : style
             }
         )
     }
@@ -119,6 +161,19 @@ struct ShadcnSettingsView: View {
         }
         .frame(width: 760, height: 560)
         .shadcnSurface(theme)
+        .onChange(of: config) { _, _ in scheduleSave() }
+    }
+
+    /// Coalesces rapid changes (slider drags, color-panel scrubbing) into one
+    /// config write, mirroring the legacy AppKit settings window's debounce.
+    private func scheduleSave() {
+        saveTask?.cancel()
+        let snapshot = config
+        saveTask = Task {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            onSave(snapshot)
+        }
     }
 
     // MARK: Sidebar
@@ -145,14 +200,6 @@ struct ShadcnSettingsView: View {
                 .padding(Space.x6)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-
-            ShadcnSeparator()
-
-            HStack {
-                Spacer()
-                ShadcnButton("Save", size: .small) { onSave(config) }
-            }
-            .padding(Space.x4)
         }
     }
 
@@ -168,6 +215,15 @@ struct ShadcnSettingsView: View {
                         width: 240,
                         maxVisibleRows: 8,
                         options: interfaceFontFamilyOptions
+                    )
+                }
+                SettingsRow("Weight") {
+                    ShadcnSelect(
+                        "Regular",
+                        selection: interfaceFontStyleSelection,
+                        width: 240,
+                        maxVisibleRows: 8,
+                        options: interfaceFontStyleOptions
                     )
                 }
                 ShadcnSliderRow(
@@ -300,6 +356,74 @@ struct ShadcnSettingsView: View {
             SettingsSection("Suggestions") {
                 SettingsToggleRow("Inline command hints", isOn: $config.hints)
             }
+            SettingsSection("Approvals") {
+                SettingsRow("When an agent asks") {
+                    ShadcnSelect(
+                        "Permission mode",
+                        selection: Binding(
+                            get: { Optional(config.aiPermissionMode) },
+                            set: { config.aiPermissionMode = $0 ?? "ask" }
+                        ),
+                        width: 180,
+                        options: AssistantPermissionMode.allCases.map {
+                            ($0.rawValue, $0.title)
+                        }
+                    )
+                }
+                Text(
+                    AssistantPermissionMode(rawValue: config.aiPermissionMode)?
+                        .summary ?? ""
+                )
+                .font(theme.typography.sans(theme.typography.sm))
+                .foregroundStyle(mutedForeground)
+                .fixedSize(horizontal: false, vertical: true)
+
+                SettingsRow("Decide on its own after") {
+                    ShadcnSelect(
+                        "Approval timeout",
+                        selection: Binding(
+                            get: {
+                                Optional(String(Int(
+                                    config.aiApprovalTimeout ?? 600)))
+                            },
+                            set: {
+                                config.aiApprovalTimeout =
+                                    Double($0 ?? "600") ?? 600
+                            }
+                        ),
+                        width: 180,
+                        options: [
+                            ("0", "Never — wait for me"), ("30", "30 seconds"),
+                            ("60", "1 minute"), ("300", "5 minutes"),
+                            ("600", "10 minutes"), ("1800", "30 minutes"),
+                        ]
+                    )
+                }
+                SettingsRow("And then") {
+                    ShadcnSelect(
+                        "Timeout action",
+                        selection: Binding(
+                            get: { Optional(config.aiApprovalTimeoutAction) },
+                            set: { config.aiApprovalTimeoutAction = $0 ?? "cancel" }
+                        ),
+                        width: 180,
+                        options: [
+                            ("cancel", "Cancel the request"),
+                            ("deny", "Deny it"),
+                            ("allow-once", "Approve once"),
+                            ("allow-session", "Approve for the session"),
+                        ]
+                    )
+                }
+                Text(
+                    "An unanswered prompt resolves this way on its own. If the "
+                        + "provider cannot honor the choice, the request is "
+                        + "cancelled rather than upgraded."
+                )
+                .font(theme.typography.sans(theme.typography.sm))
+                .foregroundStyle(mutedForeground)
+                .fixedSize(horizontal: false, vertical: true)
+            }
             SettingsSection("Terminal agents") {
                 SettingsToggleRow(
                     "Install Channel context hooks",
@@ -328,6 +452,7 @@ struct ShadcnSettingsView: View {
                     ShadcnButton("Edit config", variant: .outline, size: .small) {
                         NSWorkspace.shared.open(URL(fileURLWithPath: config.writePath))
                     }
+                    .help("Open the configuration file in your default editor")
                 }
             }
         }

@@ -284,6 +284,7 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
     private let commitField = NSTextField()
     private let commitButton = NSButton()
     private let pathLabel = NSTextField(labelWithString: "")
+    private let openFolderButton = NSButton()
     private let stageAllButton = NSButton()
     private let outlineView = NSOutlineView()
     private let textView = NSTextView()
@@ -304,6 +305,9 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
     /// Structural observers use this to distinguish Files from Changes
     /// without treating Changes as a separate split pane.
     var onPageChanged: ((String) -> Void)?
+    /// A Files pane changed projects through the folder picker. The app uses
+    /// this to offer sibling chats and terminals the same folder, opt-in.
+    var onProjectFolderOpened: ((String) -> Void)?
     private var selectedChange: CodeChange?
     private var headerTopToSearch: NSLayoutConstraint?
     private var headerTopToCommit: NSLayoutConstraint?
@@ -343,6 +347,7 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
     private var previewRaw: String?
     private var markdownRendered = true
     private var previewGeneration = 0 // guards stale async diff callbacks
+    private var pendingFileLinkPath: String?
 
     // Diff viewer state
     private var parsedDiff: [DiffLine] = []
@@ -384,8 +389,8 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
                 fontSize: 10, fontWeight: .medium, squared: true, neutralSelection: true)
         }
         super.init(nibName: nil, bundle: nil)
-        pageControl.applyInterfaceFont(config.interfaceFontName)
-        markdownToggle.applyInterfaceFont(config.interfaceFontName)
+        pageControl.applyInterfaceFont(config.interfaceFontFace)
+        markdownToggle.applyInterfaceFont(config.interfaceFontFace)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -412,7 +417,7 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
 
         searchField.placeholderString = "Search files"
         searchField.font = InterfaceTypography.appKitFont(
-            family: config.interfaceFontName, size: NSFont.systemFontSize)
+            family: config.interfaceFontFace, size: NSFont.systemFontSize)
         searchField.controlSize = .regular
         searchField.isBezeled = false
         searchField.drawsBackground = true
@@ -438,30 +443,46 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         commitButton.target = self
         commitButton.action = #selector(commitTapped(_:))
         commitButton.isEnabled = false
+        commitButton.toolTip = "Commit staged changes"
         commitRow.addSubview(commitField)
         commitRow.addSubview(commitButton)
         commitRow.isHidden = true
 
         // Header: current folder (files) or repo • branch (changes) + refresh.
         pathLabel.font = InterfaceTypography.appKitFont(
-            family: config.interfaceFontName, size: NSFont.systemFontSize, weight: .medium)
+            family: config.interfaceFontFace, size: NSFont.systemFontSize, weight: .medium)
         pathLabel.textColor = .secondaryLabelColor
         pathLabel.lineBreakMode = .byTruncatingMiddle
+        openFolderButton.title = ""
+        openFolderButton.image = NSImage(
+            systemSymbolName: "folder.badge.plus",
+            accessibilityDescription: "Open project folder")
+        openFolderButton.imagePosition = .imageOnly
+        openFolderButton.bezelStyle = .inline
+        openFolderButton.isBordered = false
+        openFolderButton.target = self
+        openFolderButton.action = #selector(openProjectFolderTapped(_:))
+        openFolderButton.toolTip = "Open project folder"
+        openFolderButton.setAccessibilityLabel("Open project folder")
         let refreshButton = NSButton(
             image: NSImage(systemSymbolName: "arrow.clockwise",
                            accessibilityDescription: "Refresh") ?? NSImage(),
             target: self, action: #selector(refreshTapped(_:)))
+        refreshButton.title = ""
         refreshButton.bezelStyle = .inline
         refreshButton.isBordered = false
+        refreshButton.toolTip = "Refresh"
         stageAllButton.title = "Stage All"
         stageAllButton.bezelStyle = .rounded
         stageAllButton.controlSize = .small
         stageAllButton.target = self
         stageAllButton.action = #selector(stageAllTapped(_:))
         stageAllButton.isHidden = true
+        stageAllButton.toolTip = "Stage all changes"
         let headerHairline = Self.hairline()
         header.addSubview(pathLabel)
         header.addSubview(stageAllButton)
+        header.addSubview(openFolderButton)
         header.addSubview(refreshButton)
         header.addSubview(headerHairline)
 
@@ -486,7 +507,7 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         // Preview header: file name + markdown Rendered/Raw toggle.
         let previewHeader = NSView()
         previewTitle.font = InterfaceTypography.appKitFont(
-            family: config.interfaceFontName, size: NSFont.systemFontSize, weight: .medium)
+            family: config.interfaceFontFace, size: NSFont.systemFontSize, weight: .medium)
         previewTitle.textColor = .secondaryLabelColor
         previewTitle.lineBreakMode = .byTruncatingMiddle
         markdownToggle.onChange = { [weak self] index in
@@ -499,6 +520,7 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         stageButton.target = self
         stageButton.action = #selector(stageTapped(_:))
         stageButton.isHidden = true
+        stageButton.toolTip = "Stage this change"
         let previewHairline = Self.hairline()
         previewHeader.addSubview(previewTitle)
         previewHeader.addSubview(markdownToggle)
@@ -526,10 +548,13 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         unifiedButton.image = NSImage(
             systemSymbolName: "list.bullet",
             accessibilityDescription: "Combined diff")
+        unifiedButton.toolTip = "Combined diff view"
         splitDiffButton.image = NSImage(
             systemSymbolName: "rectangle.split.2x1",
             accessibilityDescription: "Side-by-side diff")
+        splitDiffButton.toolTip = "Side-by-side diff view"
         for button in [unifiedButton, splitDiffButton] {
+            button.title = ""
             button.bezelStyle = .inline
             button.isBordered = false
             button.target = self
@@ -538,10 +563,12 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         splitDiffButton.action = #selector(splitTapped(_:))
         updateDiffModeIcons()
         fontDownButton.title = "A−"
+        fontDownButton.toolTip = "Decrease font size"
         fontUpButton.title = "A+"
+        fontUpButton.toolTip = "Increase font size"
         for button in [fontDownButton, fontUpButton] {
             button.font = InterfaceTypography.appKitFont(
-                family: config.interfaceFontName, size: 10, weight: .medium)
+                family: config.interfaceFontFace, size: 10, weight: .medium)
             button.bezelStyle = .inline
             button.isBordered = false
             button.contentTintColor = .secondaryLabelColor
@@ -550,7 +577,7 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         fontDownButton.action = #selector(fontDownTapped(_:))
         fontUpButton.action = #selector(fontUpTapped(_:))
         fontSizeLabel.font = InterfaceTypography.appKitFont(
-            family: config.interfaceFontName, size: 9, weight: .medium)
+            family: config.interfaceFontFace, size: 9, weight: .medium)
         fontSizeLabel.textColor = .secondaryLabelColor
         fontSizeLabel.alignment = .center
         fontSizeLabel.stringValue = "\(Int(diffFontSize))"
@@ -684,10 +711,11 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         branchButton.bezelStyle = .inline
         branchButton.isBordered = false
         branchButton.font = InterfaceTypography.appKitFont(
-            family: config.interfaceFontName, size: NSFont.systemFontSize, weight: .medium)
+            family: config.interfaceFontFace, size: NSFont.systemFontSize, weight: .medium)
         branchButton.contentTintColor = .secondaryLabelColor
         branchButton.target = self
         branchButton.action = #selector(showBranchMenu(_:))
+        branchButton.toolTip = "Switch branch"
         branchFooter.addSubview(branchButton)
         branchFooter.addSubview(footerHairline)
         branchFooter.isHidden = true
@@ -711,6 +739,7 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         branchButton.translatesAutoresizingMaskIntoConstraints = false
         footerHairline.translatesAutoresizingMaskIntoConstraints = false
         stageAllButton.translatesAutoresizingMaskIntoConstraints = false
+        openFolderButton.translatesAutoresizingMaskIntoConstraints = false
         stageButton.translatesAutoresizingMaskIntoConstraints = false
         pathLabel.translatesAutoresizingMaskIntoConstraints = false
         refreshButton.translatesAutoresizingMaskIntoConstraints = false
@@ -760,10 +789,18 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
 
             pathLabel.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 8),
             pathLabel.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            pathLabel.trailingAnchor.constraint(lessThanOrEqualTo: stageAllButton.leadingAnchor, constant: -4),
+            pathLabel.trailingAnchor.constraint(
+                lessThanOrEqualTo: stageAllButton.leadingAnchor, constant: -4),
 
-            stageAllButton.trailingAnchor.constraint(equalTo: refreshButton.leadingAnchor, constant: -8),
+            stageAllButton.trailingAnchor.constraint(
+                equalTo: openFolderButton.leadingAnchor, constant: -6),
             stageAllButton.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+
+            openFolderButton.trailingAnchor.constraint(
+                equalTo: refreshButton.leadingAnchor, constant: -4),
+            openFolderButton.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            openFolderButton.widthAnchor.constraint(equalToConstant: 24),
+            openFolderButton.heightAnchor.constraint(equalToConstant: 24),
 
             refreshButton.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -8),
             refreshButton.centerYAnchor.constraint(equalTo: header.centerYAnchor),
@@ -804,7 +841,7 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         } else {
             setPage(.files)
         }
-        container.applyInterfaceFontRecursively(config.interfaceFontName)
+        container.applyInterfaceFontRecursively(config.interfaceFontName, style: config.interfaceFontStyle)
     }
 
     func applyConfig(_ newConfig: AppConfig) {
@@ -812,7 +849,7 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         pageControl.applyInterfaceFont(newConfig.interfaceFontName)
         markdownToggle.applyInterfaceFont(newConfig.interfaceFontName)
         guard isViewLoaded else { return }
-        view.applyInterfaceFontRecursively(newConfig.interfaceFontName)
+        view.applyInterfaceFontRecursively(newConfig.interfaceFontName, style: newConfig.interfaceFontStyle)
         guard let previewRaw, let previewedURL else { return }
         if ["md", "markdown"].contains(previewedURL.pathExtension.lowercased())
             && markdownRendered {
@@ -969,7 +1006,7 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
             item.state = branch == changesBranch ? .on : .off
             menu.addItem(item)
         }
-        menu.applyInterfaceFontRecursively(config.interfaceFontName)
+        menu.applyInterfaceFontRecursively(config.interfaceFontName, style: config.interfaceFontStyle)
         menu.popUp(
             positioning: nil,
             at: NSPoint(x: 0, y: branchButton.bounds.height + 4),
@@ -1072,6 +1109,7 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         notARepo = false
         statusError = nil
         selectedChange = nil
+        pendingFileLinkPath = nil
         updateStageButton()
         updateBranchFooter()
         updateHeader()
@@ -1088,6 +1126,7 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         page = newPage
         pageControl.setSelectedIndex(newPage.rawValue)
         searchField.isHidden = newPage != .files
+        openFolderButton.isHidden = newPage != .files
         commitRow.isHidden = newPage != .changes
         let showingChat = newPage == .chat
         // Warm the AI bridge the moment the chat tab is shown so its cold
@@ -1146,6 +1185,76 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         if let query { searchField.stringValue = query }
         searchResults = searchNodes(from: paths)
         outlineView.reloadData()
+    }
+
+    /// Open a local link from Chat in the in-app file surface. Changed files
+    /// use the Changes page's diff table; clean files use the Files preview.
+    /// Returning false lets the caller fall back to the system URL handler.
+    @discardableResult
+    func openFileLink(_ url: URL) -> Bool {
+        let targetPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+        guard !targetPath.isEmpty else { return false }
+
+        // A deleted file is still a valid diff target, so check the loaded git
+        // changes before requiring the path to exist on disk.
+        if let changesRepo,
+           let relative = Self.relativePath(targetPath, to: changesRepo),
+           let change = changes.first(where: { $0.path == relative }) {
+            setPage(.changes)
+            selectedChange = change
+            updateStageButton()
+            outlineView.reloadData()
+            if let row = changes.firstIndex(of: change) {
+                outlineView.selectRowIndexes(
+                    IndexSet(integer: row), byExtendingSelection: false)
+            } else {
+                previewChange(change)
+            }
+            return true
+        }
+
+        // The initial git probe is asynchronous. Hold the link in the diff
+        // surface until that probe finishes so the first click is just as
+        // reliable as later clicks.
+        if changesRepo == nil, !notARepo,
+           let rootPath,
+           Self.relativePath(targetPath, to: rootPath) != nil {
+            pendingFileLinkPath = targetPath
+            setPage(.changes)
+            showPlaceholder("Loading changes…")
+            refreshChanges()
+            return true
+        }
+
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(
+            atPath: targetPath, isDirectory: &isDirectory),
+            !isDirectory.boolValue,
+            let rootPath,
+            let relative = Self.relativePath(targetPath, to: rootPath)
+        else { return false }
+
+        setPage(.files)
+        searchField.stringValue = ""
+        searchResults = searchNodes(from: [relative])
+        outlineView.reloadData()
+        if !searchResults!.isEmpty {
+            outlineView.selectRowIndexes(
+                IndexSet(integer: 0), byExtendingSelection: false)
+        }
+        return true
+    }
+
+    private static func relativePath(_ path: String, to root: String) -> String? {
+        let normalizedPath = URL(fileURLWithPath: path)
+            .resolvingSymlinksInPath().standardizedFileURL.path
+        let normalizedRoot = URL(fileURLWithPath: root, isDirectory: true)
+            .resolvingSymlinksInPath().standardizedFileURL.path
+        let prefix = normalizedRoot.hasSuffix("/")
+            ? normalizedRoot : normalizedRoot + "/"
+        guard normalizedPath.hasPrefix(prefix) else { return nil }
+        let relative = String(normalizedPath.dropFirst(prefix.count))
+        return relative.isEmpty ? nil : relative
     }
 
     private func updateHeader() {
@@ -1259,6 +1368,10 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         updateCommitControls()
         updateBranchFooter()
         updateHeader()
+        if let pendingFileLinkPath {
+            self.pendingFileLinkPath = nil
+            _ = openFileLink(URL(fileURLWithPath: pendingFileLinkPath))
+        }
         if page == .changes {
             outlineView.reloadData()
             if let previousPath,
@@ -1525,7 +1638,7 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         textView.string = ""
         let attrs: [NSAttributedString.Key: Any] = [
             .font: InterfaceTypography.appKitFont(
-                family: config.interfaceFontName, size: config.interfaceFontSize),
+                family: config.interfaceFontFace, size: config.interfaceFontSize),
             .foregroundColor: NSColor.secondaryLabelColor,
         ]
         textView.textStorage?.append(NSAttributedString(string: text, attributes: attrs))
@@ -1575,7 +1688,7 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
                 MarkdownRender.attributed(
                     raw, width: width, style: .preview,
                     bodySize: config.interfaceFontSize,
-                    bodyFontName: config.interfaceFontName))
+                    bodyFontName: config.interfaceFontFace))
         } else {
             let styled = NSMutableAttributedString(string: raw, attributes: [
                 .font: previewFont(),
@@ -1612,6 +1725,47 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         case .chat:
             break
         }
+    }
+
+    @objc private func openProjectFolderTapped(_ sender: Any?) {
+        let picker = NSOpenPanel()
+        picker.title = "Open Project Folder"
+        picker.prompt = "Open"
+        picker.canChooseFiles = false
+        picker.canChooseDirectories = true
+        picker.allowsMultipleSelection = false
+        picker.resolvesAliases = true
+        if let rootPath {
+            picker.directoryURL = URL(fileURLWithPath: rootPath, isDirectory: true)
+        }
+        let complete: (NSApplication.ModalResponse) -> Void = { [weak self, weak picker] response in
+            guard response == .OK, let path = picker?.url?.path else { return }
+            self?.openProjectFolder(path)
+        }
+        if let window = view.window {
+            picker.beginSheetModal(for: window, completionHandler: complete)
+        } else {
+            complete(picker.runModal())
+        }
+    }
+
+    private func openProjectFolder(_ path: String) {
+        var isDirectory: ObjCBool = false
+        let normalized = URL(fileURLWithPath: path, isDirectory: true)
+            .standardizedFileURL.path
+        guard FileManager.default.fileExists(
+            atPath: normalized, isDirectory: &isDirectory),
+            isDirectory.boolValue else { return }
+        stopTrackingSession()
+        reRoot(normalized)
+        onProjectFolderOpened?(normalized)
+    }
+
+    private func stopTrackingSession() {
+        pendingReRoot?.cancel()
+        if let cwdObserver { NotificationCenter.default.removeObserver(cwdObserver) }
+        cwdObserver = nil
+        session = nil
     }
 
     private func rootPathBeforeReset() -> String? {
@@ -1676,9 +1830,9 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
             let textField = NSTextField(labelWithString: "")
             textField.lineBreakMode = .byTruncatingMiddle
             textField.font = InterfaceTypography.appKitFont(
-                family: config.interfaceFontName, size: NSFont.systemFontSize)
+                family: config.interfaceFontFace, size: NSFont.systemFontSize)
             cell.badge.font = InterfaceTypography.appKitFont(
-                family: config.interfaceFontName, size: 9, weight: .semibold)
+                family: config.interfaceFontFace, size: 9, weight: .semibold)
             cell.addSubview(imageView)
             cell.addSubview(textField)
             cell.addSubview(cell.badge)
@@ -1705,7 +1859,7 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         if let change = item as? CodeChange {
             let color = statusColor(change)
             cell.textField?.font = InterfaceTypography.appKitFont(
-                family: config.interfaceFontName, size: NSFont.systemFontSize)
+                family: config.interfaceFontFace, size: NSFont.systemFontSize)
             cell.textField?.textColor = .labelColor
             cell.textField?.stringValue = change.path
             cell.badge.stringValue = change.label
@@ -1727,7 +1881,7 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         guard let node = item as? CodeFileNode else { return nil }
         cell.badge.isHidden = true
         cell.textField?.font = InterfaceTypography.appKitFont(
-            family: config.interfaceFontName, size: NSFont.systemFontSize)
+            family: config.interfaceFontFace, size: NSFont.systemFontSize)
         cell.textField?.textColor = .labelColor
         cell.textField?.stringValue = node.nameOverride ?? node.url.lastPathComponent
         cell.imageView?.image = CodeIcon.image(
@@ -1798,6 +1952,10 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         self.assistant === assistant
     }
     var headerTextForTesting: String { pathLabel.stringValue }
+    var openFolderAccessibilityLabelForTesting: String {
+        openFolderButton.accessibilityLabel() ?? ""
+    }
+    var openFolderButtonHiddenForTesting: Bool { openFolderButton.isHidden }
     var previewTitleForTesting: String { previewTitle.stringValue }
     var markdownToggleHiddenForTesting: Bool { markdownToggle.isHidden }
     var markdownToggleFrameForTesting: NSRect { markdownToggle.frame }
@@ -1845,9 +2003,11 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
     /// Point this panel at `path` (pane-connection path sync). Unlike
     /// `track(session:)` this is an explicit, user-driven move.
     func navigateToConnectedPath(_ path: String) {
+        stopTrackingSession()
         reRoot(path)
     }
 
+    func openProjectFolderForTesting(_ path: String) { openProjectFolder(path) }
     func reRootForTesting(_ path: String) { reRoot(path) }
     func loadPreviewForTesting(_ url: URL) { loadPreview(for: url) }
     func setMarkdownRenderedForTesting(_ rendered: Bool) {

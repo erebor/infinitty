@@ -16,7 +16,7 @@ final class ShadcnToolCallGroupingTests: XCTestCase {
         let projection = ToolCallGroupProjection(tools: tools)
 
         XCTAssertTrue(projection.shouldSummarize)
-        XCTAssertEqual(projection.summaryLabel, "Called 4 tools")
+        XCTAssertEqual(projection.summaryLabel, "4 tools")
         XCTAssertEqual(projection.groups.map(\.name), ["Terminal", "Grep"])
         XCTAssertEqual(projection.groups.map(\.label), ["2 × Terminal", "2 × Grep"])
         XCTAssertEqual(
@@ -57,7 +57,7 @@ final class ShadcnToolCallGroupingTests: XCTestCase {
 
         XCTAssertFalse(projection.shouldSummarize)
         XCTAssertEqual(projection.groups.count, 1)
-        XCTAssertEqual(projection.summaryLabel, "Called 1 tool")
+        XCTAssertEqual(projection.summaryLabel, "1 tool")
     }
 
     func testSummaryStatusSurfacesTheMostImportantLiveState() {
@@ -99,5 +99,57 @@ final class ShadcnToolCallGroupingTests: XCTestCase {
             state: state,
             input: input,
             output: output)
+    }
+
+    // MARK: Provider name normalisation
+
+    /// The regression that put a raw `CommandExecution` chip on screen: the
+    /// `command execution` alias existed, but camelCase never reached it.
+    func testCodexCamelCaseItemTypesReachTheAliasTable() {
+        XCTAssertEqual(
+            ToolCallGroupProjection.displayName(for: "commandExecution"), "Terminal")
+        XCTAssertEqual(
+            ToolCallGroupProjection.displayName(for: "fileChange"), "Edit")
+        XCTAssertEqual(
+            ToolCallGroupProjection.displayName(for: "webSearch"), "Web Search")
+        XCTAssertEqual(
+            ToolCallGroupProjection.displayName(for: "todoList"), "Plan")
+    }
+
+    func testEveryProviderSpellingOfTheShellToolSharesOneGroup() {
+        let names = ["commandExecution", "Bash", "BashOutput", "terminal: ls -la"]
+        let keys = Set(
+            names.map {
+                ToolCallGroupProjection.groupKey(
+                    for: ToolCallGroupProjection.groupName(for: $0))
+            })
+        XCTAssertEqual(keys, ["terminal"])
+    }
+
+    func testAcronymRunsAreNotShattered() {
+        XCTAssertEqual(
+            ToolCallGroupProjection.splitCamelCase("HTTPRequest"), "HTTP Request")
+        XCTAssertEqual(
+            ToolCallGroupProjection.splitCamelCase("MCPToolCall"), "MCP Tool Call")
+        XCTAssertEqual(
+            ToolCallGroupProjection.splitCamelCase("commandExecution"),
+            "command Execution")
+    }
+
+    func testAcronymsAreUppercasedInTheDefaultBranch() {
+        XCTAssertEqual(
+            ToolCallGroupProjection.displayName(for: "mcpToolCall"), "MCP Tool")
+        XCTAssertEqual(
+            ToolCallGroupProjection.displayName(for: "api_fetch"), "API Fetch")
+    }
+
+    func testColonSuffixSurvivesNormalisation() {
+        XCTAssertEqual(
+            ToolCallGroupProjection.displayName(for: "terminal: ls -la"),
+            "Terminal · ls -la")
+    }
+
+    func testEmptyNameStillYieldsALabel() {
+        XCTAssertEqual(ToolCallGroupProjection.displayName(for: "   "), "Tool")
     }
 }

@@ -12,7 +12,8 @@ enum MarkdownRender {
         width: CGFloat = 420,
         style: Style = .preview,
         bodySize: CGFloat? = nil,
-        bodyFontName: String? = nil
+        bodyFontName: String? = nil,
+        linkColor: NSColor? = nil
     ) -> NSAttributedString {
         let resolvedBodySize = bodySize.flatMap { value in
             value.isFinite && value > 0 ? value : nil
@@ -26,6 +27,7 @@ enum MarkdownRender {
         let codeBG = style == .chat
             ? CodePalette.paneFocusAccent.withAlphaComponent(0.12)
             : NSColor.quaternaryLabelColor.withAlphaComponent(0.35)
+        let resolvedLinkColor = linkColor ?? CodePalette.selectionAccent
 
         let out = NSMutableAttributedString()
         var inFence = false
@@ -88,7 +90,7 @@ enum MarkdownRender {
                     header: header, rows: rows, alignments: alignments,
                     to: out, body: body, mono: mono, text: text, dim: dim,
                     codeBG: codeBG, style: style, bodyFontName: bodyFontName,
-                    paragraph: para)
+                    linkColor: resolvedLinkColor, paragraph: para)
                 continue
             }
 
@@ -111,7 +113,8 @@ enum MarkdownRender {
                 let content = String(line[hashes.upperBound...])
                 out.append(inline(content, base: InterfaceTypography.appKitFont(
                     family: bodyFontName, size: size, weight: .bold),
-                    color: text, mono: mono, codeBG: codeBG, paragraph: para(6)))
+                    color: text, mono: mono, codeBG: codeBG,
+                    linkColor: resolvedLinkColor, paragraph: para(6)))
                 out.append(NSAttributedString(string: "\n"))
                 lineIndex += 1
                 continue
@@ -120,7 +123,8 @@ enum MarkdownRender {
             if line.hasPrefix("- ") || line.hasPrefix("* ") {
                 let content = "•  " + String(line.dropFirst(2))
                 out.append(inline(content, base: body, color: text, mono: mono,
-                    codeBG: codeBG, paragraph: para(3, head: 14)))
+                    codeBG: codeBG, linkColor: resolvedLinkColor,
+                    paragraph: para(3, head: 14)))
                 out.append(NSAttributedString(string: "\n"))
                 lineIndex += 1
                 continue
@@ -129,7 +133,8 @@ enum MarkdownRender {
             if let marker = line.range(of: "^\\d+\\. ", options: .regularExpression) {
                 let content = String(line[..<marker.upperBound]) + String(line[marker.upperBound...])
                 out.append(inline(content, base: body, color: text, mono: mono,
-                    codeBG: codeBG, paragraph: para(3, head: 18)))
+                    codeBG: codeBG, linkColor: resolvedLinkColor,
+                    paragraph: para(3, head: 18)))
                 out.append(NSAttributedString(string: "\n"))
                 lineIndex += 1
                 continue
@@ -139,7 +144,8 @@ enum MarkdownRender {
                 let content = String(line.dropFirst(2))
                 out.append(inline(content, base: NSFontManager.shared.convert(
                     body, toHaveTrait: .italicFontMask), color: dim, mono: mono,
-                    codeBG: codeBG, paragraph: para(5, head: 12)))
+                    codeBG: codeBG, linkColor: resolvedLinkColor,
+                    paragraph: para(5, head: 12)))
                 out.append(NSAttributedString(string: "\n"))
                 lineIndex += 1
                 continue
@@ -156,7 +162,7 @@ enum MarkdownRender {
             }
             // Paragraph
             out.append(inline(line, base: body, color: dim, mono: mono,
-                codeBG: codeBG, paragraph: para(6)))
+                codeBG: codeBG, linkColor: resolvedLinkColor, paragraph: para(6)))
             out.append(NSAttributedString(string: "\n"))
             lineIndex += 1
         }
@@ -165,6 +171,39 @@ enum MarkdownRender {
             out.deleteCharacters(in: NSRange(location: out.length - 1, length: 1))
         }
         return out
+    }
+
+    /// Resolve a markdown link target into the URL that the chat surface can
+    /// hand to SwiftUI's `openURL` action. Local paths are deliberately made
+    /// file URLs so the app can open them in its Files/diff viewer, while
+    /// network URLs keep their normal system behavior.
+    static func linkURL(for target: String) -> URL? {
+        let target = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return nil }
+
+        if let url = URL(string: target), let scheme = url.scheme?.lowercased(),
+           !scheme.isEmpty {
+            guard scheme == "file" else { return url }
+            return URL(fileURLWithPath: pathWithoutLineSuffix(url.path))
+        }
+        if target.hasPrefix("#") || target.hasPrefix("//") {
+            return URL(string: target)
+        }
+
+        // Assistant responses commonly use `path.swift:42` or
+        // `path.swift:42:8`. The viewer currently opens the file, so discard
+        // the location suffix instead of treating it as part of the filename.
+        let path = target.split(separator: "#", maxSplits: 1,
+                                omittingEmptySubsequences: false)
+            .first.map(String.init) ?? target
+        return URL(fileURLWithPath: pathWithoutLineSuffix(path))
+    }
+
+    private static func pathWithoutLineSuffix(_ path: String) -> String {
+        guard let range = path.range(
+            of: #":\d+(?::\d+)?$"#, options: .regularExpression)
+        else { return path }
+        return String(path[..<range.lowerBound])
     }
 
     /// GFM table cell parser: optional outer pipes are stripped and escaped
@@ -254,7 +293,7 @@ enum MarkdownRender {
         header: [String], rows: [[String]], alignments: [NSTextAlignment],
         to output: NSMutableAttributedString, body: NSFont, mono: NSFont,
         text: NSColor, dim: NSColor, codeBG: NSColor, style: Style,
-        bodyFontName: String?,
+        bodyFontName: String?, linkColor: NSColor,
         paragraph: (CGFloat, CGFloat) -> NSParagraphStyle
     ) {
         let table = NSTextTable()
@@ -290,7 +329,7 @@ enum MarkdownRender {
                 let color = isHeader ? text : dim
                 let attributedCell = NSMutableAttributedString(attributedString: inline(
                     cellText, base: base, color: color, mono: mono,
-                    codeBG: codeBG, paragraph: cellParagraph))
+                    codeBG: codeBG, linkColor: linkColor, paragraph: cellParagraph))
                 attributedCell.append(NSAttributedString(string: "\n", attributes: [
                     .font: body, .paragraphStyle: cellParagraph,
                 ]))
@@ -305,7 +344,7 @@ enum MarkdownRender {
     /// Inline **bold**, *italic*, `code`, and [links](https://example.com).
     private static func inline(
         _ s: String, base: NSFont, color: NSColor, mono: NSFont,
-        codeBG: NSColor, paragraph: NSParagraphStyle
+        codeBG: NSColor, linkColor: NSColor, paragraph: NSParagraphStyle
     ) -> NSAttributedString {
         let result = NSMutableAttributedString()
         var i = s.startIndex
@@ -331,9 +370,9 @@ enum MarkdownRender {
                 let title = String(s[s.index(after: i)..<middle.lowerBound])
                 let target = String(s[middle.upperBound..<end.lowerBound])
                 var linkAttrs = attrs(base)
-                linkAttrs[.foregroundColor] = CodePalette.paneFocusAccent
+                linkAttrs[.foregroundColor] = linkColor
                 linkAttrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
-                if let url = URL(string: target) { linkAttrs[.link] = url }
+                if let url = linkURL(for: target) { linkAttrs[.link] = url }
                 result.append(NSAttributedString(string: title, attributes: linkAttrs))
                 i = end.upperBound
             } else if s[i] == "*",

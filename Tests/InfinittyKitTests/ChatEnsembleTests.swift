@@ -12,14 +12,50 @@ final class ChatEnsembleTests: XCTestCase {
     ]
 
     func testAddAgentParserAcceptsProviderAndRejectsMissingValue() {
-        XCTAssertEqual(
-            try? ChatEnsemble.addAgentArgument(in: "/add-agent claude")?.get(),
-            "claude")
+        let parsed = try? ChatEnsemble.addAgentArgument(in: "/add-agent claude")?.get()
+        XCTAssertEqual(parsed?.query, "claude")
+        XCTAssertNil(parsed?.alias)
         XCTAssertEqual(
             ChatEnsemble.addAgentArgument(in: "please add claude"), nil)
         XCTAssertEqual(
             ChatEnsemble.addAgentArgument(in: "/add-agent")?.failure,
             .missingAgent)
+    }
+
+    func testAddAgentParserReadsAnExplicitName() {
+        let named = try? ChatEnsemble.addAgentArgument(
+            in: "/add-agent claude opus 5 as Architect")?.get()
+        XCTAssertEqual(named?.query, "claude opus 5")
+        XCTAssertEqual(named?.alias, "architect")
+
+        // "as" only separates as a whole word, so a model named Atlas survives.
+        let atlas = try? ChatEnsemble.addAgentArgument(in: "/add-agent atlas")?.get()
+        XCTAssertEqual(atlas?.query, "atlas")
+        XCTAssertNil(atlas?.alias)
+
+        // A name with no alphanumerics cannot be mentioned, so it is refused
+        // rather than silently falling back to the derived alias.
+        XCTAssertEqual(
+            ChatEnsemble.addAgentArgument(in: "/add-agent claude as ***")?.failure,
+            .invalidAlias("***"))
+        XCTAssertEqual(
+            ChatEnsemble.addAgentArgument(in: "/add-agent as bob")?.failure,
+            .missingAgent)
+    }
+
+    /// Naming is pointless if two agents on one model cannot coexist, so the
+    /// alias has to participate in identity — while an unnamed pair still
+    /// dedupes exactly as before.
+    func testExplicitNamesGiveSameModelAgentsDistinctIdentities() {
+        func agent(_ alias: String?) -> ConfiguredChatAgent {
+            ConfiguredChatAgent(
+                provider: "claude", modelID: "claude-opus-5",
+                modelTitle: "Claude Opus 5", effort: "high", alias: alias)
+        }
+        XCTAssertNotEqual(agent("architect").id, agent("reviewer").id)
+        XCTAssertEqual(agent("architect").id, agent("architect").id)
+        XCTAssertEqual(agent(nil).id, agent(nil).id)
+        XCTAssertEqual(agent("architect").alias, "architect")
     }
 
     func testGeneratedAliasesUseModelIdentityInsteadOfProviderOrder() {
@@ -107,22 +143,37 @@ final class ChatEnsembleTests: XCTestCase {
             "Agent @claude is disabled. Use the agent control to re-enable it.")
     }
 
-    func testProductionChatStartsWithOneToggleableAutoAgent() throws {
-        var backendCalls = 0
-        let assistant = PetAssistant(
-            config: AppConfig(),
-            requestRunner: { _, _, _, _ in backendCalls += 1 })
+    func testDefaultAutoAgentCannotBeDisabled() throws {
+        var auto = ConfiguredChatAgent(
+            provider: "auto", modelTitle: "Auto", effort: "Auto", alias: "auto",
+            isEnabled: false)
+        XCTAssertTrue(auto.isDefault)
+        XCTAssertTrue(auto.isEnabled)
+
+        auto.isEnabled = false
+        XCTAssertTrue(auto.isEnabled)
+    }
+
+    func testProductionChatKeepsDefaultAutoAgentEnabled() throws {
+        let assistant = PetAssistant(config: AppConfig())
         let primary = try XCTUnwrap(assistant.configuredAgentsForTesting.first)
         XCTAssertEqual(assistant.controlState().ensembleAgents, ["Auto"])
         XCTAssertTrue(primary.isEnabled)
 
         assistant.toggleAgentForTesting(primary.id)
-        assistant.submitFromControl("do not run")
 
-        XCTAssertEqual(backendCalls, 0)
-        XCTAssertTrue(
-            assistant.controlState().threads[0].messages.last?.text
-                .contains("Every agent") == true)
+        XCTAssertTrue(assistant.configuredAgentsForTesting.first?.isEnabled == true)
+    }
+
+    func testSingleExplicitAgentCannotBeDisabled() throws {
+        let assistant = PetAssistant(
+            config: AppConfig(), availableChoices: [.auto] + choices)
+        assistant.submitFromControl("/add-agent claude")
+        let agent = try XCTUnwrap(assistant.configuredAgentsForTesting.first)
+
+        assistant.toggleAgentForTesting(agent.id)
+
+        XCTAssertTrue(assistant.configuredAgentsForTesting.first?.isEnabled == true)
     }
 
     func testPeerContextIsBoundedAndMarkedUntrusted() {
@@ -181,6 +232,82 @@ final class ChatEnsembleTests: XCTestCase {
         starts[0].completion("first answer", [], nil)
         XCTAssertEqual(
             starts.map(\.model), ["Claude · Sonnet", "Claude · Sonnet"])
+    }
+
+    func testQueuedMessageCanHandoffToAnIdleLoadedAgentInParallel() throws {
+        ShadcnChatFeature.overrideForTesting = true
+        defer { ShadcnChatFeature.overrideForTesting = nil }
+
+        var starts: [(prompt: String, model: String, completion: PetAssistant.AskCompletion)] = []
+        let assistant = PetAssistant(
+            config: AppConfig(), availableChoices: [.auto] + choices,
+            requestRunner: { prompt, model, _, completion in
+                starts.append((prompt, model, completion))
+            })
+        let panel = assistant.makeSidebarPanelView()
+        assistant.submitFromControl("/add-agent claude")
+        assistant.submitFromControl("/add-agent codex")
+
+        assistant.submitFromControl("@claude first")
+        assistant.submitFromControl("@claude hand this off")
+        let queued = try XCTUnwrap(
+            panel.queuedPromptGroupsForTesting.first(where: {
+                $0.text == "@claude hand this off"
+            }))
+
+        panel.handoffQueuedPromptForTesting(queued.id)
+
+        XCTAssertEqual(
+            starts.map(\.model), ["Claude · Sonnet", "Codex · GPT-5"])
+        XCTAssertTrue(starts[1].prompt.contains("@codex hand this off"))
+        XCTAssertFalse(starts[1].prompt.contains("@claude hand this off"))
+        XCTAssertTrue(
+            panel.transcriptForTesting.contains("Handed queued message to @codex."))
+    }
+
+    func testHandoffAddsABackgroundAgentWhenNoSpareIsLoaded() throws {
+        ShadcnChatFeature.overrideForTesting = true
+        defer { ShadcnChatFeature.overrideForTesting = nil }
+
+        var starts: [String] = []
+        let assistant = PetAssistant(
+            config: AppConfig(), availableChoices: [.auto] + choices,
+            requestRunner: { _, model, _, _ in starts.append(model) })
+        let panel = assistant.makeSidebarPanelView()
+        assistant.submitFromControl("/add-agent claude")
+        assistant.submitFromControl("@claude first")
+        assistant.submitFromControl("@claude hand this off")
+        let queued = try XCTUnwrap(
+            panel.queuedPromptGroupsForTesting.first(where: {
+                $0.text == "@claude hand this off"
+            }))
+
+        panel.handoffQueuedPromptForTesting(queued.id)
+
+        XCTAssertEqual(starts, ["Claude · Sonnet", "Codex · GPT-5"])
+        XCTAssertTrue(
+            assistant.configuredAgentsForTesting.contains { $0.alias == "handoff" })
+    }
+
+    func testHandoffCanSpawnASecondAgentOnTheOnlyLoadedModel() throws {
+        ShadcnChatFeature.overrideForTesting = true
+        defer { ShadcnChatFeature.overrideForTesting = nil }
+
+        var starts: [String] = []
+        let assistant = PetAssistant(
+            config: AppConfig(), availableChoices: [.auto, choices[0]],
+            requestRunner: { _, model, _, _ in starts.append(model) })
+        let panel = assistant.makeSidebarPanelView()
+        assistant.submitFromControl("/add-agent claude")
+        assistant.submitFromControl("@claude first")
+        assistant.submitFromControl("@claude hand this off")
+        let queued = try XCTUnwrap(panel.queuedPromptGroupsForTesting.first)
+
+        panel.handoffQueuedPromptForTesting(queued.id)
+
+        XCTAssertEqual(starts, ["Claude · Sonnet", "Claude · Sonnet"])
+        XCTAssertTrue(
+            assistant.configuredAgentsForTesting.contains { $0.alias == "handoff" })
     }
 
     func testAFanoutTurnStaysSequentialAcrossItsOwnAgents() {

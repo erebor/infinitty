@@ -73,7 +73,7 @@ struct TitermAgentReceiptStack: View {
     private func avatar(_ agent: TitermAgentReceipt, index: Int) -> some View {
         let color = chartColor(at: index)
         return ZStack(alignment: .bottomTrailing) {
-            ShadcnAvatar(initials: Self.initials(for: agent.name), size: .small)
+            ShadcnAvatar(initials: Self.initials(for: agent.name), size: .small, tint: color)
                 .opacity(agent.isRead ? 1 : 0.42)
                 .overlay {
                     Circle()

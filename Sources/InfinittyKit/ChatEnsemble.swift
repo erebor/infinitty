@@ -9,7 +9,17 @@ struct ConfiguredChatAgent: Equatable, Sendable, Identifiable {
     let modelID: String?
     let modelTitle: String
     let effort: String
-    var isEnabled: Bool
+    private var enabledStorage: Bool
+
+    /// The implicit Auto participant is the chat's default and must always be
+    /// available as a fallback. Keep that invariant even if a caller tries to
+    /// restore or mutate an older disabled value.
+    var isDefault: Bool { provider == "auto" }
+
+    var isEnabled: Bool {
+        get { enabledStorage }
+        set { enabledStorage = isDefault ? true : newValue }
+    }
 
     init(
         provider: String, modelID: String? = nil, modelTitle: String, effort: String,
@@ -30,8 +40,13 @@ struct ConfiguredChatAgent: Equatable, Sendable, Identifiable {
         self.alias = requestedAlias.isEmpty
             ? ChatEnsemble.normalizedAlias(generatedAlias)
             : requestedAlias
-        self.isEnabled = isEnabled
-        self.id = "\(providerKey)|\(modelKey)|\(effort.lowercased())"
+        self.enabledStorage = providerKey == "auto" ? true : isEnabled
+        // The alias is part of the identity so two agents on the same model can
+        // coexist under different names — @architect and @reviewer both on
+        // Opus. Without it the second is rejected as a duplicate, which is the
+        // whole point of naming. Auto-generated aliases are deterministic from
+        // provider+model, so unnamed agents keep exactly the id they had.
+        self.id = "\(providerKey)|\(modelKey)|\(effort.lowercased())|\(self.alias)"
     }
 
     var displayName: String {
@@ -53,10 +68,14 @@ enum ChatEnsembleError: Error, Equatable, CustomStringConvertible {
     case unknownMention(String)
     case disabledMention(String)
     case noEnabledAgents
+    case invalidAlias(String)
 
     var description: String {
         switch self {
-        case .missingAgent: return "Usage: /add-agent <provider-or-model>"
+        case .missingAgent:
+            return "Usage: /add-agent <provider-or-model> [as <name>]"
+        case .invalidAlias(let value):
+            return "“\(value)” is not a usable agent name. Use letters and numbers, e.g. /add-agent claude as architect."
         case .unknownAgent(let value): return "No configured agent or model matches “\(value)”."
         case .duplicateAgent(let value): return "\(value) is already in this Chat roster."
         case .unknownMention(let value): return "Unknown agent mention @\(value)."
@@ -122,14 +141,42 @@ enum ChatEnsemble {
         return providerKey.isEmpty ? "agent" : providerKey
     }
 
+    /// A parsed `/add-agent` command: which model, and what to call it.
+    struct AddAgentCommand: Equatable {
+        let query: String
+        /// nil means "derive a name from the model", the historical behaviour.
+        let alias: String?
+    }
+
     /// Returns nil for an ordinary prompt and the command argument otherwise.
-    static func addAgentArgument(in text: String) -> Result<String, ChatEnsembleError>? {
+    ///
+    /// Accepts `/add-agent <model>` and `/add-agent <model> as <name>`. The
+    /// separator is matched case-insensitively on a whole word so model names
+    /// containing "as" (Atlas, Cassandra) are not split apart.
+    static func addAgentArgument(
+        in text: String
+    ) -> Result<AddAgentCommand, ChatEnsembleError>? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let pieces = trimmed.split(maxSplits: 1, whereSeparator: \.isWhitespace)
         guard pieces.first?.lowercased() == "/add-agent" else { return nil }
         guard pieces.count == 2 else { return .failure(.missingAgent) }
         let value = pieces[1].trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty ? .failure(.missingAgent) : .success(value)
+        guard !value.isEmpty else { return .failure(.missingAgent) }
+
+        // Split on the LAST " as " so `/add-agent claude as x as y` names the
+        // agent "y" rather than silently folding the rest into the model query.
+        let words = value.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard let separator = words.lastIndex(where: {
+            $0.caseInsensitiveCompare("as") == .orderedSame
+        }) else {
+            return .success(AddAgentCommand(query: value, alias: nil))
+        }
+        let query = words[..<separator].joined(separator: " ")
+        let requested = words[(separator + 1)...].joined(separator: " ")
+        guard !query.isEmpty else { return .failure(.missingAgent) }
+        let alias = normalizedAlias(requested)
+        guard !alias.isEmpty else { return .failure(.invalidAlias(requested)) }
+        return .success(AddAgentCommand(query: query, alias: alias))
     }
 
     /// Resolve exact display/model aliases first, then a provider alias. A

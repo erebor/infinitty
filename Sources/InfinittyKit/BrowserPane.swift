@@ -875,18 +875,18 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
         ])
         rebuildWebView(reloading: nil)
         configureAnnotationToolbar()
-        root.applyInterfaceFontRecursively(config.interfaceFontName)
+        root.applyInterfaceFontRecursively(config.interfaceFontFace)
     }
 
     func applyConfig(_ newConfig: AppConfig) {
         config = newConfig
         guard isViewLoaded else { return }
-        view.applyInterfaceFontRecursively(newConfig.interfaceFontName)
+        view.applyInterfaceFontRecursively(newConfig.interfaceFontName, style: newConfig.interfaceFontStyle)
         if let content = siteSettingsPopover?.contentViewController?.viewIfLoaded {
-            content.applyInterfaceFontRecursively(newConfig.interfaceFontName)
+            content.applyInterfaceFontRecursively(newConfig.interfaceFontName, style: newConfig.interfaceFontStyle)
         }
         if let content = annotationEditorPopover?.contentViewController?.viewIfLoaded {
-            content.applyInterfaceFontRecursively(newConfig.interfaceFontName)
+            content.applyInterfaceFontRecursively(newConfig.interfaceFontName, style: newConfig.interfaceFontStyle)
         }
     }
 
@@ -931,7 +931,7 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
 
         addressField.placeholderString = "Search or enter website address"
         addressField.font = InterfaceTypography.appKitFont(
-            family: config.interfaceFontName, size: 13)
+            family: config.interfaceFontFace, size: 13)
         addressField.bezelStyle = .roundedBezel
         addressField.delegate = self
         addressField.translatesAutoresizingMaskIntoConstraints = false
@@ -1343,7 +1343,7 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
             withTitle: "Show imported bookmarks (\(BrowserProfileStore.importedBookmarks.count))",
             action: #selector(showImportedBookmarks), keyEquivalent: "")
         bookmarks.target = self
-        menu.applyInterfaceFontRecursively(config.interfaceFontName)
+        menu.applyInterfaceFontRecursively(config.interfaceFontFace)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: securityButton.bounds.height), in: securityButton)
     }
 
@@ -1404,7 +1404,7 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
         }
         popover.contentViewController = content
         content.loadViewIfNeeded()
-        content.view.applyInterfaceFontRecursively(config.interfaceFontName)
+        content.view.applyInterfaceFontRecursively(config.interfaceFontFace)
         siteSettingsPopover = popover
         popover.show(relativeTo: settingsButton.bounds, of: settingsButton, preferredEdge: .maxY)
     }
@@ -1621,7 +1621,7 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
         }
         popover.contentViewController = editor
         editor.loadViewIfNeeded()
-        editor.view.applyInterfaceFontRecursively(config.interfaceFontName)
+        editor.view.applyInterfaceFontRecursively(config.interfaceFontFace)
         annotationEditorPopover = popover
         self.rearmInspectorWhenAnnotationEditorCloses = rearmInspectorWhenClosed
         popover.show(relativeTo: anchor, of: webView, preferredEdge: .maxY)

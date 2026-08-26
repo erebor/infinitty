@@ -15,6 +15,7 @@ import Foundation
 /// aliases are both accepted:
 ///   font / font-family
 ///   interface-font-family / ui-font-family / chat-font-family
+///   interface-font-weight / ui-font-weight / chat-font-weight
 ///   font-size
 ///   margin / padding / window-padding-x / window-padding-y
 ///   line-spacing / line-height / adjust-cell-height  (1.1 | 10% | 3)
@@ -27,7 +28,7 @@ import Foundation
 /// Environment overrides: INFINITTY_FONT, INFINITTY_INTERFACE_FONT,
 /// INFINITTY_FONT_SIZE, INFINITTY_MARGIN, INFINITTY_LINE_SPACING,
 /// INFINITTY_KERNING.
-struct AppConfig {
+struct AppConfig: Equatable {
     var fontName: String?
     var fontStyle: String? // face style: Thin, Light, Medium, ... (font-style)
     var fontThicken = false // ghostty font-thicken: stroke glyphs slightly
@@ -49,6 +50,17 @@ struct AppConfig {
     /// to return to the platform UI font. Terminal glyphs continue to use
     /// `fontName`.
     var interfaceFontName: String? = BundledTypography.interfaceFontFamily
+    /// Named face within `interfaceFontName` — "Medium", "SemiBold" and so on.
+    /// nil means the family's Regular face. Mirrors `fontStyle` for the
+    /// terminal: a face *name* rather than a weight enum, because the set of
+    /// real faces is a property of the chosen family, not a fixed list.
+    var interfaceFontStyle: String?
+    /// `interfaceFontName` narrowed to the selected face, for the AppKit and
+    /// SwiftUI surfaces that take a single font name.
+    var interfaceFontFace: String? {
+        InterfaceTypography.faceName(
+            family: interfaceFontName, style: interfaceFontStyle)
+    }
     /// Shared type size for Chat and ShadKit interface chrome. The complete
     /// typography ramp scales with it; terminal glyph size remains `fontSize`.
     var interfaceFontSize: CGFloat = 15
@@ -57,8 +69,16 @@ struct AppConfig {
     var pet: String? = "infinitty" // built-in name, codex pet name, or directory path
     var petScale: CGFloat = 0.5
     var petMode = "window" // window = one pet (follows focus) | pane = every split
-    var backgroundOpacity: CGFloat = 1.0
-    var backgroundBlur = false // frosted behind-window blur
+    // Background styling: opacity and blur effect
+    var backgroundOpacity: CGFloat = 1.0 // 0.0 (transparent) to 1.0 (opaque)
+    var backgroundBlurRadius: CGFloat = 0 // 0 (disabled) to 20+ (blur strength)
+    /// Compatibility shim for the call sites that predate the radius model
+    /// (Settings, Renderer, TerminalView, the window translucency check).
+    /// The radius stays authoritative; this only asks "is blur on".
+    var backgroundBlur: Bool {
+        get { backgroundBlurRadius > 0 }
+        set { backgroundBlurRadius = newValue ? 10 : 0 }
+    }
     var notch = false // live-activity widget beside the MacBook notch
     var notchDisplay = "builtin" // builtin | external | primary | all
     var markdownCommand = "glow -p" // cmd-click on a .md path runs this
@@ -89,6 +109,14 @@ struct AppConfig {
     /// default (300s) when nil. Productive provider/tool events extend a turn;
     /// a silent child still fails at this bound instead of looking hung.
     var aiTurnTimeout: Double?
+    /// Seconds an approval prompt waits before deciding on its own.
+    /// nil or 0 keeps the prompt up indefinitely.
+    var aiApprovalTimeout: Double?
+    /// What an unanswered approval resolves to once `aiApprovalTimeout` passes.
+    /// One of: deny, cancel, allow-once, allow-session.
+    var aiApprovalTimeoutAction: String = "cancel"
+    /// Ask / auto / always / yolo. See AssistantPermissionMode.
+    var aiPermissionMode: String = "ask"
     /// Recently typed custom model ids (most-recent first), shown at the
     /// top of the model picker. Persisted so gateway/preview models
     /// survive relaunch. Stored comma-joined.
@@ -232,6 +260,12 @@ struct AppConfig {
                 accentColor = AppConfig.parseColor(value)
             case "interface-font-size", "ui-font-size", "chat-font-size":
                 if let v = Double(value) { interfaceFontSize = CGFloat(v) }
+            case "interface-font-style", "interface-font-weight",
+                 "ui-font-weight", "chat-font-weight":
+                let style = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                interfaceFontStyle = style.isEmpty
+                    || style.caseInsensitiveCompare("Regular") == .orderedSame
+                    ? nil : style
             case "palette":
                 if let (index, color) = AppConfig.parsePaletteEntry(value) {
                     palette[index] = color
@@ -255,9 +289,11 @@ struct AppConfig {
                 if let v = Double(value) { backgroundOpacity = CGFloat(v) }
             case "background-blur", "background-blur-radius", "blur":
                 if let v = Double(value) {
-                    backgroundBlur = v > 0
+                    backgroundBlurRadius = CGFloat(max(0, v)) // clamp to >= 0
+                } else if AppConfig.parseBool(value) {
+                    backgroundBlurRadius = 10 // default blur strength when enabled as boolean
                 } else {
-                    backgroundBlur = AppConfig.parseBool(value)
+                    backgroundBlurRadius = 0 // disabled
                 }
             case "notch", "live-activity":
                 notch = AppConfig.parseBool(value)
@@ -308,6 +344,15 @@ struct AppConfig {
                 ampModel = value
             case "ai-turn-timeout":
                 if let t = Double(value), t > 0 { aiTurnTimeout = t }
+            case "ai-approval-timeout":
+                if let t = Double(value), t >= 0 { aiApprovalTimeout = t }
+            case "ai-approval-timeout-action":
+                let allowed = ["deny", "cancel", "allow-once", "allow-session"]
+                if allowed.contains(value) { aiApprovalTimeoutAction = value }
+            case "ai-permission-mode":
+                if AssistantPermissionMode(rawValue: value) != nil {
+                    aiPermissionMode = value
+                }
             case "recent-custom-models":
                 recentCustomModels = value
                     .split(separator: ",")
@@ -402,7 +447,7 @@ struct AppConfig {
         out += "line-spacing = \(Double(lineSpacing))\n"
         out += "kerning = \(Double(kerning))\n"
         if backgroundOpacity < 1 { out += "background-opacity = \(Double(backgroundOpacity))\n" }
-        if backgroundBlur { out += "background-blur = true\n" }
+        if backgroundBlurRadius > 0 { out += "background-blur-radius = \(Double(backgroundBlurRadius))\n" }
         out += "traffic-lights = \(trafficLights)\n"
         if let c = foreground { out += "foreground = \(Self.hex(c))\n" }
         if let c = background { out += "background = \(Self.hex(c))\n" }
@@ -430,6 +475,9 @@ struct AppConfig {
         }
         if let f = interfaceFontName, !f.isEmpty {
             out += "interface-font-family = \(f)\n"
+        }
+        if let s = interfaceFontStyle, !s.isEmpty {
+            out += "interface-font-weight = \(s)\n"
         }
         if interfaceFontSize != 15 {
             out += "interface-font-size = \(Double(interfaceFontSize))\n"
@@ -459,6 +507,9 @@ struct AppConfig {
         if let v = hermesModel, !v.isEmpty { out += "hermes-model = \(v)\n" }
         if let v = ampModel, !v.isEmpty { out += "amp-model = \(v)\n" }
         if let v = aiTurnTimeout { out += "ai-turn-timeout = \(v)\n" }
+        if let v = aiApprovalTimeout { out += "ai-approval-timeout = \(v)\n" }
+        out += "ai-approval-timeout-action = \(aiApprovalTimeoutAction)\n"
+        out += "ai-permission-mode = \(aiPermissionMode)\n"
         if !recentCustomModels.isEmpty {
             out += "recent-custom-models = \(recentCustomModels.joined(separator: ","))\n"
         }

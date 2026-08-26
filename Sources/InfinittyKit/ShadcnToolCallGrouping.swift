@@ -28,7 +28,7 @@ struct ToolCallGroupProjection {
     var shouldSummarize: Bool { tools.count >= 3 }
 
     var summaryLabel: String {
-        "Called \(tools.count) \(tools.count == 1 ? "tool" : "tools")"
+        "\(tools.count) \(tools.count == 1 ? "tool" : "tools")"
     }
 
     var summaryState: AIToolState {
@@ -142,27 +142,70 @@ struct ToolCallGroupProjection {
         return candidate
     }
 
+    /// `commandExecution` -> `command Execution`; `HTTPRequest` -> `HTTP Request`.
+    ///
+    /// The three providers spell the same tool three ways — Claude sends
+    /// `BashOutput`, Codex sends its item type `commandExecution`, ACP sends
+    /// `terminal` — and the alias table below is written in words. Without this
+    /// split, `commandExecution` lowercases to `commandexecution`, misses the
+    /// `command execution` alias that was already there for it, and falls
+    /// through to the default branch as a raw `CommandExecution` chip.
+    static func splitCamelCase(_ value: String) -> String {
+        let characters = Array(value)
+        var result = ""
+        for (index, character) in characters.enumerated() {
+            if character.isUppercase, index > 0 {
+                let previous = characters[index - 1]
+                // Break after a word (`fileChange`) and at the tail of an
+                // acronym run (`MCPToolCall` -> `MCP Tool Call`), but never
+                // inside one (`HTTP` must not become `H T T P`).
+                let startsWord = previous.isLowercase || previous.isNumber
+                let endsAcronym = previous.isUppercase
+                    && index + 1 < characters.count
+                    && characters[index + 1].isLowercase
+                if startsWord || endsAcronym { result.append(" ") }
+            }
+            result.append(character)
+        }
+        return result
+    }
+
+    /// Words that read wrong in title case.
+    private static let acronyms: Set<String> = ["mcp", "api", "url", "http", "cli", "ai", "id"]
+
     private static func friendlyName(_ rawName: String) -> String {
-        let normalized = rawName
-            .replacingOccurrences(of: "_", with: " ")
-            .replacingOccurrences(of: "-", with: " ")
-            .replacingOccurrences(of: ".", with: " ")
+        let normalized = splitCamelCase(
+            rawName
+                .replacingOccurrences(of: "_", with: " ")
+                .replacingOccurrences(of: "-", with: " ")
+                .replacingOccurrences(of: ".", with: " "))
         let lowercased = normalized.lowercased()
         switch lowercased {
-        case "bash", "shell", "terminal", "exec", "command", "command execution":
+        case "bash", "shell", "terminal", "exec", "command", "command execution",
+             "bash output", "run command", "local shell":
             return "Terminal"
         case "browser", "web browser", "web":
             return "Browser"
-        case "read", "file read":
+        case "read", "file read", "view":
             return "Read"
-        case "write", "file write":
+        case "write", "file write", "create file":
             return "Write"
-        case "edit", "file edit":
+        case "edit", "file edit", "multi edit", "file change", "patch apply",
+             "apply patch":
             return "Edit"
+        case "web search", "websearch":
+            return "Web Search"
+        case "mcp tool call", "mcp tool":
+            return "MCP Tool"
+        case "todo write", "todo list", "todo read":
+            return "Plan"
         default:
             return normalized.split(whereSeparator: { $0.isWhitespace })
                 .map { word in
                     guard let first = word.first else { return "" }
+                    if acronyms.contains(word.lowercased()) {
+                        return word.uppercased()
+                    }
                     return String(first).uppercased() + word.dropFirst()
                 }
                 .joined(separator: " ")

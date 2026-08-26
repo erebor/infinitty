@@ -99,7 +99,7 @@ final class GlobalHotKey {
     }
 }
 
-enum QuickTerminalScreen: String {
+enum QuickTerminalScreen: String, Equatable {
     case main
     case mouse
     case menuBar = "macos-menu-bar"
@@ -602,8 +602,8 @@ final class QuickTerminalController: NSObject, NSWindowDelegate {
     func applyConfig(_ config: AppConfig) {
         self.config = config
         configureWindow()
-        tabsView?.applyInterfaceFont(config.interfaceFontName)
-        window?.contentView?.applyInterfaceFontRecursively(config.interfaceFontName)
+        tabsView?.applyInterfaceFont(config.interfaceFontFace)
+        window?.contentView?.applyInterfaceFontRecursively(config.interfaceFontFace)
         if visible, let window, let screen = config.quickTerminalScreen.screen {
             window.setFrame(
                 QuickTerminalLayout.visibleFrame(
@@ -988,11 +988,11 @@ final class QuickTerminalController: NSObject, NSWindowDelegate {
         guard let (window, session) = makeWindow() else { return nil }
         guard let initialContent = window.contentView else { return nil }
         let tabsView = QuickTerminalTabsView(frame: initialContent.frame)
-        tabsView.applyInterfaceFont(config.interfaceFontName)
+        tabsView.applyInterfaceFont(config.interfaceFontFace)
         window.contentView = tabsView
         let firstPage = QuickTerminalTabPageView(content: initialContent)
         tabsView.install(firstPage)
-        tabsView.applyInterfaceFont(config.interfaceFontName)
+        tabsView.applyInterfaceFont(config.interfaceFontFace)
         tabs = [Tab(page: firstPage, automaticTitle: session.title)]
         selectedIndex = 0
         self.tabsView = tabsView

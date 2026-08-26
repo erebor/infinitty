@@ -52,7 +52,7 @@ final class AssistantRunStatusTests: XCTestCase {
         XCTAssertEqual(status.effortLabel, "Max")
         XCTAssertEqual(status.visibleEffortLabel, "Effort Max")
         XCTAssertEqual(status.estimatedVisibleTokens, 3)
-        XCTAssertEqual(status.visibleTokenLabel, "~3 visible tokens")
+        XCTAssertEqual(status.visibleTokenLabel, "0%")
         XCTAssertTrue(status.accessibilityValue.contains("approximately 3"))
     }
 
@@ -92,19 +92,19 @@ final class AssistantRunStatusTests: XCTestCase {
         model.applyTool(id: "tool", name: "search", state: .inputAvailable)
         var status = AssistantRunStatusSnapshot(model: model)
         XCTAssertEqual(status.phase, .usingTool)
-        XCTAssertEqual(status.activityLabel, "USING search")
+        XCTAssertEqual(status.activityLabel, "Agent is using search")
 
         model.applyTool(id: "tool", name: "search", state: .approvalRequested)
         status = AssistantRunStatusSnapshot(model: model)
         XCTAssertEqual(status.phase, .awaitingApproval)
-        XCTAssertEqual(status.activityLabel, "APPROVE search")
+        XCTAssertEqual(status.activityLabel, "Agent is approving search")
 
         model.applyTool(id: "tool", name: "search", state: .outputError)
         model.streamingText = nil
         model.isThinking = false
         status = AssistantRunStatusSnapshot(model: model)
         XCTAssertEqual(status.phase, .toolFailed)
-        XCTAssertEqual(status.activityLabel, "FAILED search")
+        XCTAssertEqual(status.activityLabel, "Agent failed search")
 
         model.applyTool(id: "tool", name: "search", state: .outputAvailable)
         XCTAssertEqual(AssistantRunStatusSnapshot(model: model).phase, .queued)
@@ -153,11 +153,11 @@ final class AssistantRunStatusTests: XCTestCase {
 
         XCTAssertEqual(content.phase, .ready)
         XCTAssertNil(content.activityLabel)
-        XCTAssertEqual(content.usageLabel, "~0 visible tokens")
-        XCTAssertEqual(content.compactUsageLabel, "~0 tokens")
+        XCTAssertEqual(content.usageLabel, "0%")
+        XCTAssertEqual(content.compactUsageLabel, "0%")
         XCTAssertNil(content.costLabel)
         XCTAssertNil(content.queuedLabel)
-        XCTAssertEqual(content.compactMetricsLabel, "~0 tokens")
+        XCTAssertEqual(content.compactMetricsLabel, "0%")
         XCTAssertTrue(content.accessibilityValue.contains("Codex · Sol"))
         XCTAssertTrue(content.accessibilityValue.contains("High effort"))
         XCTAssertTrue(content.accessibilityValue.contains("CHAT"))
@@ -190,11 +190,11 @@ final class AssistantRunStatusTests: XCTestCase {
             content.costLabel,
             content.queuedLabel,
         ].compactMap { $0 }, [
-            "THINKING", "512 / 16.4K context", "USD 0.01", "2 queued",
+            "Agent is thinking", "512 / 16.4K context", "USD 0.01",
         ])
         XCTAssertEqual(
             content.compactMetricsLabel,
-            "512/16.4K ctx · USD 0.01 · 2 queued")
+            "512/16.4K ctx · USD 0.01")
     }
 
     func testComplete320PointTopBarProtectsActualStatusBeforeThreadTitle() {
@@ -254,7 +254,7 @@ final class AssistantRunStatusTests: XCTestCase {
 
         XCTAssertTrue(measured)
         XCTAssertEqual(host.frame.width, 320, accuracy: 0.5)
-        let compactStatusText = "512/16.4K ctx · USD 0.01 · 2 queued"
+        let compactStatusText = "512/16.4K ctx · USD 0.01"
         let minimumReadableStatusWidth =
             (compactStatusText as NSString).size(withAttributes: [
                 .font: NSFont.systemFont(ofSize: 12),
@@ -280,7 +280,7 @@ final class AssistantRunStatusTests: XCTestCase {
             model: model, runState: runState)
 
         XCTAssertEqual(status.phase, .awaitingApproval)
-        XCTAssertEqual(status.activityLabel, "APPROVE Write")
+        XCTAssertEqual(status.activityLabel, "Agent is approving Write")
     }
 
     func testIncludesToolPayloadsAndAgentCounts() {
@@ -307,12 +307,12 @@ final class AssistantRunStatusTests: XCTestCase {
 
         var status = AssistantRunStatusSnapshot(model: model)
         XCTAssertEqual(status.phase, .usingTool)
-        XCTAssertEqual(status.activityLabel, "USING build")
+        XCTAssertEqual(status.activityLabel, "Agent is using build")
 
         model.applyTool(id: "approval", name: "write", state: .approvalRequested)
         status = AssistantRunStatusSnapshot(model: model)
         XCTAssertEqual(status.phase, .awaitingApproval)
-        XCTAssertEqual(status.activityLabel, "APPROVE write")
+        XCTAssertEqual(status.activityLabel, "Agent is approving write")
     }
 
     func testDenialIsNotReportedAsFailure() {
@@ -321,7 +321,7 @@ final class AssistantRunStatusTests: XCTestCase {
 
         let status = AssistantRunStatusSnapshot(model: model)
         XCTAssertEqual(status.phase, .toolDenied)
-        XCTAssertEqual(status.activityLabel, "DENIED write")
+        XCTAssertEqual(status.activityLabel, "Agent denied write")
     }
 
     func testRuntimeFailureDoesNotMasqueradeAsReady() {
@@ -332,7 +332,7 @@ final class AssistantRunStatusTests: XCTestCase {
         var status = AssistantRunStatusSnapshot(
             model: model, runState: runState)
         XCTAssertEqual(status.phase, .runFailed)
-        XCTAssertEqual(status.activityLabel, "RUN FAILED")
+        XCTAssertEqual(status.activityLabel, "Run failed")
 
         model.queued = ["retry"]
         status = AssistantRunStatusSnapshot(

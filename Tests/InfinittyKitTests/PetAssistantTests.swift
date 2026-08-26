@@ -135,6 +135,26 @@ final class PetAssistantTests: XCTestCase {
         XCTAssertTrue(rendered.string.contains("•  Sources"))
     }
 
+    func testChatMarkdownLinksUseThemeColorAndNormalizeFileLocations() {
+        let themeColor = NSColor.systemPink
+        let rendered = MarkdownRender.attributed(
+            "See [CodeView.swift](/tmp/project/Sources/CodeView.swift:42:8)",
+            style: .chat,
+            linkColor: themeColor)
+        let titleRange = (rendered.string as NSString).range(of: "CodeView.swift")
+        let link = rendered.attribute(.link, at: titleRange.location, effectiveRange: nil)
+            as? URL
+        let color = rendered.attribute(
+            .foregroundColor, at: titleRange.location, effectiveRange: nil) as? NSColor
+
+        XCTAssertEqual(link?.isFileURL, true)
+        XCTAssertEqual(link?.path, "/tmp/project/Sources/CodeView.swift")
+        XCTAssertTrue(color?.isEqual(themeColor) == true)
+        XCTAssertEqual(
+            MarkdownRender.linkURL(for: "file:///tmp/project/Sources/CodeView.swift:42")?.path,
+            "/tmp/project/Sources/CodeView.swift")
+    }
+
     func testChatMarkdownRendersPipeTableAsNativeTable() {
         let rendered = MarkdownRender.attributed(
             """
@@ -808,6 +828,57 @@ final class PetAssistantTests: XCTestCase {
         XCTAssertEqual(dispatchedEffort, "Max")
     }
 
+    func testFastBoltOnlyEnablesForCatalogSupportedCodexModels() {
+        ShadcnChatFeature.overrideForTesting = true
+        defer { ShadcnChatFeature.overrideForTesting = nil }
+
+        let codex = PetAssistant.AgentChoice(
+            kind: .codex,
+            modelID: "gpt-fast",
+            displayName: "Codex · GPT Fast",
+            symbolName: "o.circle",
+            supportedServiceTiers: ["priority"])
+        var dispatchedFastModes: [Bool] = []
+        let assistant = PetAssistant(
+            config: AppConfig(),
+            availableChoices: [.auto, codex],
+            backendRunner: { _, _, _, _, _, _, _, done in done(.text("ok")) },
+            fastModeInvocationObserver: { _, enabled in
+                dispatchedFastModes.append(enabled)
+            },
+            backendWorkScheduler: { $0() })
+        let panel = assistant.makeSidebarPanelView()
+        let fastThreadID = assistant.controlState().activeThreadID
+
+        XCTAssertEqual(panel.shadcnFastModeAvailableForTesting, false)
+        panel.selectModelForTesting(1)
+        XCTAssertEqual(panel.shadcnFastModeAvailableForTesting, true)
+
+        panel.selectShadcnFastModeForTesting(true)
+        XCTAssertEqual(panel.shadcnFastModeEnabledForTesting, true)
+        XCTAssertTrue(assistant.activeLastSelectedFastModeForTesting)
+        panel.submitForTesting("use fast mode")
+        XCTAssertEqual(dispatchedFastModes, [true])
+
+        assistant.startNewChat()
+        panel.selectModelForTesting(0)
+        XCTAssertEqual(panel.shadcnFastModeAvailableForTesting, false)
+        XCTAssertEqual(panel.shadcnFastModeEnabledForTesting, false)
+        XCTAssertFalse(assistant.activeLastSelectedFastModeForTesting)
+
+        XCTAssertTrue(assistant.selectThreadFromControl(fastThreadID))
+        XCTAssertEqual(panel.shadcnFastModeAvailableForTesting, false)
+        XCTAssertFalse(
+            assistant.activeLastSelectedFastModeForTesting,
+            "restoring Fast onto an unsupported model must clear the stored flag")
+
+        panel.selectModelForTesting(1)
+        XCTAssertEqual(panel.shadcnFastModeAvailableForTesting, true)
+        XCTAssertEqual(panel.shadcnFastModeEnabledForTesting, false)
+        panel.submitForTesting("use standard mode")
+        XCTAssertEqual(dispatchedFastModes, [true, false])
+    }
+
     func testPrewarmPreservesTheActiveThreadsLastClaudeEffort() {
         var config = AppConfig()
         config.aiProvider = "claude"
@@ -925,16 +996,65 @@ final class PetAssistantTests: XCTestCase {
             groups.map(\.id),
             "editing keeps the queued turn in its original position")
 
+        // "Send now" must actually send. A queue only exists while a turn is
+        // running, and the lane guard blocks anything behind that turn — so
+        // reordering alone left the button doing nothing in the one situation
+        // it is pressed. The running turn is interrupted and the expedited
+        // turn starts.
+        let startedBefore = started.count
         panel.sendQueuedPromptNowForTesting(groups[1].id)
         XCTAssertEqual(
+            started.count, startedBefore + 1,
+            "send-now must start the turn, not merely reorder the queue")
+        XCTAssertTrue(
+            started.last?.contains("third") == true,
+            "the expedited turn is the one that starts")
+        XCTAssertEqual(
             panel.queuedPromptGroupsForTesting.map(\.text),
-            ["third", "edited second"])
+            ["edited second"],
+            "the expedited turn leaves the queue once it is running")
 
         panel.deleteQueuedPromptForTesting(groups[0].id)
-        XCTAssertEqual(panel.queuedPromptGroupsForTesting.map(\.text), ["third"])
+        XCTAssertEqual(panel.queuedPromptGroupsForTesting.map(\.text), [])
 
         completions[0]("active answer", [], nil)
         XCTAssertEqual(started, ["active", "third"])
+    }
+
+    func testSendNowAdvancesStatefulConversationAndBootstrapsHistory() throws {
+        ShadcnChatFeature.overrideForTesting = true
+        defer { ShadcnChatFeature.overrideForTesting = nil }
+
+        let codex = PetAssistant.AgentChoice(
+            kind: .codex, modelID: "gpt-send-now",
+            displayName: "Codex send now", symbolName: "o.circle")
+        var conversationIDs: [String] = []
+        var users: [String] = []
+        var registrations: [String] = []
+        var releases: [String] = []
+        let assistant = PetAssistant(
+            config: AppConfig(), availableChoices: [.auto, codex],
+            backendRunner: { _, _, user, _, conversationID, _, _, _ in
+                users.append(user)
+                conversationIDs.append(conversationID ?? "")
+            },
+            backendWorkScheduler: { $0() },
+            conversationRegistrar: { _, _, _, id in registrations.append(id) },
+            conversationReleaser: { releases.append($0) })
+        let panel = assistant.makeSidebarPanelView()
+        panel.selectModelForTesting(1)
+
+        panel.submitForTesting("active stateful turn")
+        panel.submitForTesting("expedited stateful turn")
+        let queued = try XCTUnwrap(panel.queuedPromptGroupsForTesting.first)
+        panel.sendQueuedPromptNowForTesting(queued.id)
+
+        XCTAssertEqual(conversationIDs.count, 2)
+        XCTAssertNotEqual(conversationIDs[0], conversationIDs[1])
+        XCTAssertEqual(releases, [conversationIDs[0]])
+        XCTAssertEqual(registrations, conversationIDs)
+        XCTAssertTrue(users[1].contains("active stateful turn"))
+        XCTAssertTrue(users[1].contains("expedited stateful turn"))
     }
 
     func testVisibleShadKitStopCancelsActiveAndQueuedWork() {
@@ -1138,7 +1258,7 @@ final class PetAssistantTests: XCTestCase {
         XCTAssertEqual(panel.shadcnUsageLabelForTesting, "512 / 16.4K context")
 
         assistant.startNewChat()
-        XCTAssertEqual(panel.shadcnUsageLabelForTesting, "~0 visible tokens")
+        XCTAssertEqual(panel.shadcnUsageLabelForTesting, "0%")
         assistant.selectThreadForTesting(originalThread)
         XCTAssertEqual(panel.shadcnUsageLabelForTesting, "512 / 16.4K context")
         XCTAssertEqual(

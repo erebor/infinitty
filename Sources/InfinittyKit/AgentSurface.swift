@@ -182,7 +182,7 @@ final class SurfacePaneController: NSObject, WKScriptMessageHandler {
     }
 
     func applyConfig(_ config: AppConfig) {
-        interfaceFontName = config.interfaceFontName
+        interfaceFontName = config.interfaceFontFace
         interfaceFontSize = config.interfaceFontSize
         if let markdownSource, let markdownTextView {
             let width = markdownTextView.enclosingScrollView?.contentSize.width ?? 420

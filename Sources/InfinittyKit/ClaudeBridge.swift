@@ -179,6 +179,7 @@ final class ClaudeBridge: @unchecked Sendable {
               profile: AgentExecutionProfile = .workspaceChat,
               onPartial: ((String) -> Void)? = nil) async throws -> String {
         if let conversationID {
+            PetLog.log("ClaudeBridge.turn using child bridge conv=\(conversationID.prefix(8))")
             return try await conversationBridgeForTurn(
                 for: conversationID
             ).turnLocally(
@@ -191,6 +192,7 @@ final class ClaudeBridge: @unchecked Sendable {
                 timeout: timeout,
                 onPartial: onPartial)
         }
+        PetLog.log("ClaudeBridge.turn using SHARED bridge (no conversationID)")
         return try await turnLocally(
             prompt: prompt,
             system: system,

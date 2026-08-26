@@ -508,6 +508,61 @@ for line in sys.stdin:
         XCTAssertEqual(reply, "OK")
     }
 
+    func testCodexBridgeSendsAndClearsFastServiceTierPerTurn() async throws {
+        let executable = try makePythonExecutable(#"""
+import json
+import sys
+
+thread_id = "thread-speed"
+turn_number = 0
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    if method == "initialize":
+        result = {"userAgent": "fake-codex"}
+    elif method == "thread/start":
+        result = {"thread": {"id": thread_id}}
+    elif method == "turn/start":
+        turn_number += 1
+        turn_id = "turn-" + str(turn_number)
+        tier = request["params"].get("serviceTier", "missing")
+        text = "null" if tier is None else str(tier)
+        result = {"turn": {"id": turn_id}}
+        sys.stdout.write(json.dumps({"id": request["id"], "result": result}) + "\n")
+        sys.stdout.write(json.dumps({
+            "method": "item/completed",
+            "params": {"threadId": thread_id, "turnId": turn_id,
+                       "item": {"type": "agentMessage", "id": "message-" + str(turn_number),
+                                "text": text}},
+        }) + "\n")
+        sys.stdout.write(json.dumps({
+            "method": "turn/completed",
+            "params": {"threadId": thread_id,
+                       "turn": {"id": turn_id, "status": "completed"}},
+        }) + "\n")
+        sys.stdout.flush()
+        continue
+    else:
+        result = {}
+    sys.stdout.write(json.dumps({"id": request["id"], "result": result}) + "\n")
+    sys.stdout.flush()
+"""#)
+        defer { try? FileManager.default.removeItem(at: executable.deletingLastPathComponent()) }
+
+        let bridge = CodexAppServer(executableURL: executable)
+        defer { bridge.stop() }
+
+        let fast = try await bridge.turn(
+            prompt: "fast", cwd: FileManager.default.currentDirectoryPath,
+            model: "test-model", serviceTier: "priority", timeout: 2)
+        let standard = try await bridge.turn(
+            prompt: "standard", cwd: FileManager.default.currentDirectoryPath,
+            model: "test-model", serviceTier: nil, timeout: 2)
+
+        XCTAssertEqual(fast, "priority")
+        XCTAssertEqual(standard, "null")
+    }
+
     func testCodexBridgeGivesThreadStartALongerBudgetThanHandshakeRPCs() async throws {
         // Cold-start regression: `thread/start` can take 30-40s on a real
         // codex (plugin/marketplace refresh) while the other handshake RPCs

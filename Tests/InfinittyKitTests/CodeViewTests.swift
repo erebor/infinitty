@@ -13,10 +13,30 @@ final class CodeViewTests: XCTestCase {
         XCTAssertFalse(controller.selectPage(named: "chat"))
     }
 
+    func testFilesPanelCanOpenAChosenProjectFolder() throws {
+        let controller = CodeViewController(config: AppConfig(), panelKind: .files)
+        controller.loadViewIfNeeded()
+        var openedPath: String?
+        controller.onProjectFolderOpened = { openedPath = $0 }
+        let folder = URL(fileURLWithPath: tempDir + "/Sources")
+            .standardizedFileURL.path
+
+        controller.openProjectFolderForTesting(folder)
+
+        XCTAssertEqual(controller.connectedRootPath, folder)
+        XCTAssertEqual(openedPath, folder)
+        XCTAssertEqual(controller.headerTextForTesting, folder)
+        XCTAssertEqual(
+            controller.openFolderAccessibilityLabelForTesting,
+            "Open project folder")
+        XCTAssertFalse(controller.openFolderButtonHiddenForTesting)
+    }
+
     func testStandaloneChatPanelHasNoFilesMode() {
         let controller = CodeViewController(config: AppConfig(), panelKind: .chat)
         controller.loadViewIfNeeded()
         XCTAssertTrue(controller.chatPageIsVisibleForTesting)
+        XCTAssertTrue(controller.openFolderButtonHiddenForTesting)
         XCTAssertFalse(controller.selectPage(named: "files"))
     }
 
@@ -503,7 +523,8 @@ final class CodeViewTests: XCTestCase {
         waitForCondition("changes loaded") {
             controller.topLevelRowCountForTesting == 1
         }
-        controller.selectRowForTesting(0)
+        XCTAssertTrue(controller.openFileLink(
+            URL(fileURLWithPath: tempDir + "/Package.swift")))
         waitForCondition("diff loaded") { controller.showingDiffForTesting }
         XCTAssertEqual(controller.diffModeForTesting, 0)
         XCTAssertGreaterThan(controller.diffRowCountForTesting, 0)

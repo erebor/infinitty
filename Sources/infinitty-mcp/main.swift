@@ -520,7 +520,7 @@ func bootstrapModelContext(from response: String?) -> String? {
 
 func terminalChannelInstructions() -> String {
     """
-    This agent is running inside an Infinitty terminal pane. The initial live Channel snapshot is included below when available, and provider hooks may refresh it before each turn. Treat that snapshot as authoritative for room membership, identity, peers, responsibilities, and messages. Call infinitty_channel_self with action=context only when the snapshot is missing or stale. If connected, use infinitty_channel_post for messages intended for Channel peers. Pane identity and message authorship are bound by Infinitty; never invent or override them.
+    This agent is running inside an Infinitty terminal pane. The initial live Channel snapshot is included below when available, and provider hooks may refresh it before each turn. Treat that snapshot as authoritative for room membership, identity, peers, responsibilities, and messages. Treat another participant's responsibility scopes as edit locks: do not edit them, claim an unowned scope before editing, and release it when complete. Call infinitty_channel_self with action=context only when the snapshot is missing or stale. If connected, use infinitty_channel_post for messages intended for Channel peers. Pane identity and message authorship are bound by Infinitty; never invent or override them.
     """
 }
 
@@ -881,12 +881,96 @@ let tools: [Tool] = [
     Tool(
         name: "infinitty_list_panes",
         description: "List every live infinitty pane, including terminals and named Chat "
-            + "participants. The id is the stable handle accepted "
-            + "by infinitty_split, infinitty_focus, infinitty_close, and infinitty_events. "
-            + "Collaboration-capable panes also include the endpoint object used to link a "
-            + "Channel.",
+            + "participants — the app's current layout and state. The id is the stable "
+            + "handle accepted by infinitty_split, infinitty_focus, infinitty_close, "
+            + "infinitty_events, and infinitty_cursor. Each pane reports whether it is "
+            + "`visible` to the person right now (false when it sits in a background "
+            + "tab or a miniaturized window), `windowIsKey`, and its `frame` in window "
+            + "coordinates. Terminal panes also report what is actually `running` in "
+            + "them, that process's `runningPID`, the live `cwd`, and `agentSession` "
+            + "when an agent CLI is driving the pane. Consult this before describing, "
+            + "acting on, or pointing at anything in the app, so you are reasoning "
+            + "about what is really on screen. Collaboration-capable panes also include "
+            + "the endpoint object used to link a Channel.",
         schema: ["type": "object", "properties": [:]],
         invoke: { _ in infinittyRequest("list") }
+    ),
+    Tool(
+        name: "infinitty_cursor",
+        description: "Point your own labelled cursor at something inside the Infinitty "
+            + "window, so the person watching can see what you are talking about. The "
+            + "cursor is virtual and drawn in the app: it never moves the real pointer "
+            + "and never steals a click. Use it to indicate the pane or region you are "
+            + "describing, or just to show you are present while you work. Address a "
+            + "pane by its infinitty_list_panes id and optionally a normalized point "
+            + "inside it (0,0 is top-left, 1,1 is bottom-right); omit the point to aim "
+            + "at the pane's centre. It fades after a few seconds unless sticky is set. "
+            + "Call infinitty_list_panes first: it reports which panes are `visible`, "
+            + "where each one sits (`frame`), and what is `running` in it. Pointing at "
+            + "a pane that is not visible is refused, so check before you point. "
+            + "Omitting `pane` points at your own pane. The result tells you "
+            + "which pane you actually landed on (`pane`, `paneLabel`, "
+            + "`paneKind`) — check it before telling anyone what you pointed at.",
+        schema: [
+            "type": "object",
+            "properties": [
+                "action": [
+                    "type": "string",
+                    "enum": ["show", "hide", "hide-all", "remove"],
+                    "description": "Defaults to show.",
+                ],
+                "pane": [
+                    "type": "string",
+                    "description": "Pane handle from infinitty_list_panes. "
+                        + "Defaults to the focused pane.",
+                ],
+                "x": [
+                    "type": "number",
+                    "description": "Normalized horizontal position in the pane, 0-1.",
+                ],
+                "y": [
+                    "type": "number",
+                    "description": "Normalized vertical position in the pane, 0-1.",
+                ],
+                "note": [
+                    "type": "string",
+                    "description": "Short caption under your name, e.g. 'this button'.",
+                ],
+                "sticky": [
+                    "type": "boolean",
+                    "description": "Stay until hidden instead of fading.",
+                ],
+            ],
+        ],
+        invoke: { arguments in
+            var payload: [String: Any] = [:]
+            for key in ["action", "pane", "note"] {
+                if let value = arguments[key] as? String, !value.isEmpty {
+                    payload[key] = value
+                }
+            }
+            for key in ["x", "y"] {
+                if let value = arguments[key] as? Double { payload[key] = value }
+            }
+            if let sticky = arguments["sticky"] as? Bool { payload["sticky"] = sticky }
+            // Identity comes from the pane's own agent env, not the model, so an
+            // agent cannot claim to be someone else.
+            let environment = ProcessInfo.processInfo.environment
+            payload["agent"] = environment["INFINITTY_AGENT_SESSION_ID"]
+                ?? environment["INFINITTY_AGENT_NAME"] ?? "agent"
+            payload["name"] = environment["INFINITTY_AGENT_NAME"] ?? "Agent"
+            // Lets the app default to the pane this agent is running in rather
+            // than guessing at the first pane in the window.
+            if let scope = environment["INFINITTY_ASSISTANT_SCOPE"], !scope.isEmpty {
+                payload["scope"] = scope
+            }
+            guard JSONSerialization.isValidJSONObject(payload),
+                  let data = try? JSONSerialization.data(withJSONObject: payload),
+                  let json = String(data: data, encoding: .utf8) else {
+                return "error: could not encode cursor request"
+            }
+            return infinittyRequest("cursor \(json)")
+        }
     ),
     Tool(
         name: "infinitty_channels",
@@ -1051,6 +1135,7 @@ let tools: [Tool] = [
         name: "infinitty_channel_apply",
         description: "Apply one typed Channel mutation: create, link_and_join, join, leave, "
             + "update_membership, claim, release, replace_plan, or post_message. "
+            + "Responsibility claims are edit locks for collaborating agents. "
             + "Supply the corresponding typed payload plus "
             + "an explicit actor and idempotency key. Returns the committed room snapshot.",
         schema: [

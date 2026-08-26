@@ -67,7 +67,8 @@ final class SettingsWindowController: NSWindowController {
     private let kernValue = NSTextField(labelWithString: "")
     private let opacitySlider = NSSlider(value: 1, minValue: 0.3, maxValue: 1, target: nil, action: nil)
     private let opacityValue = NSTextField(labelWithString: "")
-    private let blurCheck = NSButton(checkboxWithTitle: "Frosted blur behind window", target: nil, action: nil)
+    private let blurRadiusSlider = NSSlider(value: 0, minValue: 0, maxValue: 20, target: nil, action: nil)
+    private let blurValue = NSTextField(labelWithString: "")
     private let glowCheck = NSButton(checkboxWithTitle: "Glow while an agent is in control", target: nil, action: nil)
     private let hintsCheck = NSButton(checkboxWithTitle: "Inline AI hints (ghost text)", target: nil, action: nil)
     private let mcpCheck = NSButton(
@@ -118,7 +119,8 @@ final class SettingsWindowController: NSWindowController {
         super.init(window: window)
         buildUI()
         populate()
-        window.contentView?.applyInterfaceFontRecursively(config.interfaceFontName)
+        window.contentView?.applyInterfaceFontRecursively(
+            config.interfaceFontName, style: config.interfaceFontStyle)
         window.center()
     }
 
@@ -248,7 +250,7 @@ final class SettingsWindowController: NSWindowController {
             popup.target = self
             popup.action = #selector(controlChanged(_:))
         }
-        for check in [blurCheck, glowCheck, hintsCheck, mcpCheck, notchCheck] {
+        for check in [glowCheck, hintsCheck, mcpCheck, notchCheck] {
             check.controlSize = .regular
             check.font = .systemFont(ofSize: SettingsMetrics.bodyFontSize)
             check.target = self
@@ -320,6 +322,7 @@ final class SettingsWindowController: NSWindowController {
         updateButton.bezelStyle = .rounded
         updateButton.controlSize = .regular
         updateButton.font = .systemFont(ofSize: SettingsMetrics.detailFontSize)
+        updateButton.toolTip = "Check for new versions of Infinitty"
         let editConfigButton = NSButton(title: "Edit Config…", target: self,
             action: #selector(editConfig))
         editConfigButton.bezelStyle = .rounded
@@ -376,7 +379,7 @@ final class SettingsWindowController: NSWindowController {
                 sliderRow("Kerning", kernSlider, kernValue),
                 section("Window"),
                 sliderRow("Opacity", opacitySlider, opacityValue),
-                row("", blurCheck),
+                sliderRow("Blur radius", blurRadiusSlider, blurValue),
                 row("Traffic lights", lightsPopup, width: 160),
                 section("Keyboard"),
                 row("Option key", optionKeyPopup, width: 220),
@@ -511,7 +514,7 @@ final class SettingsWindowController: NSWindowController {
         lineSlider.doubleValue = Double(current.lineSpacing)
         kernSlider.doubleValue = Double(current.kerning)
         opacitySlider.doubleValue = Double(current.backgroundOpacity)
-        blurCheck.state = current.backgroundBlur ? .on : .off
+        blurRadiusSlider.doubleValue = Double(current.backgroundBlurRadius)
         glowCheck.state = current.agentGlow ? .on : .off
         hintsCheck.state = current.hints ? .on : .off
         mcpCheck.state = current.mcpAutoRegister ? .on : .off
@@ -588,6 +591,7 @@ final class SettingsWindowController: NSWindowController {
         lineValue.stringValue = String(format: "%.2f×", lineSlider.doubleValue)
         kernValue.stringValue = String(format: "%.2f×", kernSlider.doubleValue)
         opacityValue.stringValue = String(format: "%.0f%%", opacitySlider.doubleValue * 100)
+        blurValue.stringValue = String(format: "%.0f", blurRadiusSlider.doubleValue)
         petScaleValue.stringValue = String(format: "%.2f×", petScaleSlider.doubleValue)
     }
 
@@ -616,7 +620,7 @@ final class SettingsWindowController: NSWindowController {
         c.lineSpacing = CGFloat((lineSlider.doubleValue * 100).rounded() / 100)
         c.kerning = CGFloat((kernSlider.doubleValue * 100).rounded() / 100)
         c.backgroundOpacity = CGFloat((opacitySlider.doubleValue * 100).rounded() / 100)
-        c.backgroundBlur = blurCheck.state == .on
+        c.backgroundBlurRadius = CGFloat(blurRadiusSlider.doubleValue.rounded())
         c.agentGlow = glowCheck.state == .on
         c.hints = hintsCheck.state == .on
         c.mcpAutoRegister = mcpCheck.state == .on
@@ -646,6 +650,15 @@ final class SettingsWindowController: NSWindowController {
         onSave(c)
     }
 
+    /// Drive the blur slider the way a drag would, so the live-apply path
+    /// (slider -> sliderMoved -> save) stays covered now that the blur control
+    /// is a slider rather than a checkbox.
+    func setBlurRadiusForTesting(_ value: Double) {
+        blurRadiusSlider.doubleValue = value
+        blurRadiusSlider.sendAction(
+            blurRadiusSlider.action, to: blurRadiusSlider.target)
+    }
+
     var contentSizeForTesting: NSSize {
         window?.contentView?.bounds.size ?? .zero
     }
@@ -658,7 +671,4 @@ final class SettingsWindowController: NSWindowController {
     }
     var fontControlSizeForTesting: NSControl.ControlSize { fontCombo.controlSize }
     var fontControlPointSizeForTesting: CGFloat { fontCombo.font?.pointSize ?? 0 }
-    /// Clicks the blur checkbox exactly as a user would, exercising the
-    /// debounced live-apply path.
-    func clickBlurCheckboxForTesting() { blurCheck.performClick(nil) }
 }

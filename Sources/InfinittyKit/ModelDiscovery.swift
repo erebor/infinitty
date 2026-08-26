@@ -55,6 +55,9 @@ struct DiscoveredModel: Equatable {
     /// nothing, in which case the effort chip keeps its fixed list.
     let efforts: [String]
     let defaultEffort: String?
+    /// Extra provider service tiers accepted by this model. Codex currently
+    /// reports `priority` here for its Fast mode.
+    var serviceTiers: [String] = []
     /// Sub-provider parsed from a provider-prefixed label (`prefix/Name` or
     /// `Provider · Name`). Only used to add a grouping level when a provider
     /// returns too many models to list flat.
@@ -164,6 +167,9 @@ actor ModelDiscovery {
             else { return nil }
             let efforts = (entry["supportedReasoningEfforts"] as? [[String: Any]] ?? [])
                 .compactMap { $0["reasoningEffort"] as? String }
+            let serviceTiers = (entry["serviceTiers"] as? [[String: Any]] ?? [])
+                .compactMap { $0["id"] as? String }
+                + ((entry["additionalSpeedTiers"] as? [String]) ?? [])
             return DiscoveredModel(
                 id: id,
                 name: (entry["displayName"] as? String) ?? id,
@@ -171,6 +177,7 @@ actor ModelDiscovery {
                 isDefault: (entry["isDefault"] as? Bool) ?? false,
                 efforts: efforts,
                 defaultEffort: entry["defaultReasoningEffort"] as? String,
+                serviceTiers: serviceTiers,
                 group: nil)
         }
     }
@@ -402,6 +409,7 @@ enum ModelCatalogCache {
         var entry: [String: Any] = [
             "id": model.id, "name": model.name,
             "isDefault": model.isDefault, "efforts": model.efforts,
+            "serviceTiers": model.serviceTiers,
         ]
         if let description = model.description { entry["description"] = description }
         if let defaultEffort = model.defaultEffort { entry["defaultEffort"] = defaultEffort }
@@ -417,6 +425,7 @@ enum ModelCatalogCache {
             isDefault: (entry["isDefault"] as? Bool) ?? false,
             efforts: (entry["efforts"] as? [String]) ?? [],
             defaultEffort: entry["defaultEffort"] as? String,
+            serviceTiers: (entry["serviceTiers"] as? [String]) ?? [],
             group: entry["group"] as? String)
     }
 }

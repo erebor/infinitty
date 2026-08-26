@@ -1150,6 +1150,55 @@ final class NavigationTests: XCTestCase {
             "files-sync")
     }
 
+    func testOpeningProjectFolderOffersEachChatAnOptInSwitch() throws {
+        _ = NSApplication.shared
+        let delegate = AppDelegate()
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1_000, height: 700),
+            styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.tabbingIdentifier = "infinitty"
+        window.isReleasedWhenClosed = false
+        let chrome = TerminalChromeView(frame: window.contentView?.bounds ?? .zero)
+        delegate.installPaneHostForTesting(chrome, in: window)
+        chrome.layoutSubtreeIfNeeded()
+        defer {
+            delegate.windowWillClose(Notification(
+                name: NSWindow.willCloseNotification, object: window))
+            window.close()
+        }
+
+        let anchor = UtilityPaneView(
+            kind: .chat, contentView: NSView(), background: .black)
+        anchor.frame = chrome.body.bounds
+        chrome.body.addSubview(anchor)
+        let files = try XCTUnwrap(delegate.openUtilityPaneForTesting(
+            .files, in: window, relativeTo: anchor))
+        let reopenedFiles = try XCTUnwrap(delegate.openUtilityPaneForTesting(
+            .files, in: window, relativeTo: anchor))
+        XCTAssertTrue(reopenedFiles === files)
+        let chat = try XCTUnwrap(delegate.openUtilityPaneForTesting(
+            .chat, in: window, relativeTo: files, forceNewInstance: true))
+        let assistant = try XCTUnwrap(
+            delegate.utilityPaneAssistantForTesting(chat))
+        let path = NSTemporaryDirectory()
+
+        let filesController = try XCTUnwrap(
+            delegate.utilityPaneControllerForTesting(files))
+        filesController.openProjectFolderForTesting(path)
+
+        XCTAssertEqual(
+            chat.projectFolderSwitchPromptForTesting?.pathForTesting,
+            URL(fileURLWithPath: path).standardizedFileURL.path)
+        XCTAssertNil(files.projectFolderSwitchPromptForTesting)
+
+        chat.projectFolderSwitchPromptForTesting?.acceptForTesting()
+        XCTAssertEqual(
+            URL(fileURLWithPath: assistant.workspaceDirectoryForChat())
+                .standardizedFileURL.path,
+            URL(fileURLWithPath: path).standardizedFileURL.path)
+        XCTAssertNil(chat.projectFolderSwitchPromptForTesting)
+    }
+
     /// A Browser pane connected to a terminal/chat scopes that browser to the
     /// sibling's agent as a drivable tool, in either drag direction.
     func testBrowserConnectionRoutesToToolScopingInEitherDirection() {

@@ -189,12 +189,14 @@ private final class BrowserControlOperation {
 
 /// Manages windows, native tabs, and split panes. Every pane is a
 /// self-contained TerminalSession; the delegate only does plumbing.
-public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
+    NSGestureRecognizerDelegate
+{
     override public init() {
         super.init()
         BundledTypography.registerInterfaceFont()
-        FullDiskAccessAssistant.shared.applyInterfaceFont(config.interfaceFontName)
-        ScreenRecordingPermissionAssistant.shared.applyInterfaceFont(config.interfaceFontName)
+        FullDiskAccessAssistant.shared.applyInterfaceFont(config.interfaceFontFace)
+        ScreenRecordingPermissionAssistant.shared.applyInterfaceFont(config.interfaceFontFace)
         installTitlebarDoubleClickMonitor()
         installModifierHintMonitor()
         installForegroundProcessMonitor()
@@ -265,7 +267,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     private var config = AppConfig.load()
-    private var sessions: [TerminalSession] = []
+    private(set) var sessions: [TerminalSession] = []
     /// Durable, per-main-tab history for tracking pane structural changes
     /// across a crash. IDs are intentionally app-assigned rather than raw
     /// object pointers so successive records can be correlated.
@@ -432,7 +434,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             }
         }
         CodePalette.apply(config)
-        NSApp.mainMenu?.applyInterfaceFontRecursively(config.interfaceFontName)
+        ProviderPermissionPolicy.apply(config)
+        // Don't apply interface font to native macOS menu bar - use system font
         openWindow(cwd: initialWorkingDirectory)
         launchCompleted = true
         watchConfigFile()
@@ -504,7 +507,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         center.paragraphSpacing = 6
         let base: [NSAttributedString.Key: Any] = [
             .font: InterfaceTypography.appKitFont(
-                family: config.interfaceFontName, size: 11),
+                family: config.interfaceFontFace, size: 11),
             .foregroundColor: NSColor.secondaryLabelColor,
             .paragraphStyle: center,
         ]
@@ -514,7 +517,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             NSAttributedString(string: text, attributes: [
                 .link: url,
                 .font: InterfaceTypography.appKitFont(
-                    family: config.interfaceFontName, size: 11),
+                    family: config.interfaceFontFace, size: 11),
                 .paragraphStyle: center,
             ])
         }
@@ -537,7 +540,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             guard let content = win.contentView,
                   updateIndicators[ObjectIdentifier(win)] == nil else { continue }
             let pill = UpdateIndicatorView(
-                version: version, interfaceFontFamily: config.interfaceFontName)
+                version: version, interfaceFontFamily: config.interfaceFontFace)
             pill.onClick = { [weak self] in self?.updater.showPendingPrompt() }
             let topInset = sessions.first { $0.view.window === win }?.renderer.topInsetPoints ?? 0
             pill.place(in: content, topInset: topInset)
@@ -2131,7 +2134,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             chrome.autoresizingMask = [.width, .height]
             chrome.sideTabs = config.sideTabs
             chrome.body.addSubview(session.view)
-            chrome.applyInterfaceFont(config.interfaceFontName)
+            chrome.applyInterfaceFont(config.interfaceFontFace)
             chrome.setBacking(
                 color: session.renderer.chromeBackgroundColor
                     .withAlphaComponent(PaneTint.chromeOpacity(config.backgroundOpacity)),
@@ -2144,8 +2147,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 ? wrapInBackgroundBlur(session.view)
                 : session.view
         }
-        session.view.applyInterfaceFont(config.interfaceFontName)
-        window.contentView?.applyInterfaceFontRecursively(config.interfaceFontName)
+        session.view.applyInterfaceFont(config.interfaceFontFace)
+        window.contentView?.applyInterfaceFontRecursively(config.interfaceFontFace)
 
         if customLights, let shape = TrafficLightsView.Shape(rawValue: config.trafficLights) {
             let lights = TrafficLightsView(shape: shape)
@@ -2322,7 +2325,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     // MARK: - splits
 
     private func showSplitChooser(sourceView: NSView, vertical: Bool) {
-        guard sourceView.window != nil else { return }
+        guard let win = sourceView.window else { return }
         restorePaneZoom(containing: sourceView, refocus: false)
         let menu = NSMenu(title: vertical ? "Split Right" : "Split Down")
         for choice in PaneType.allCases {
@@ -2332,9 +2335,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             item.tag = choice.rawValue
             item.image = NSImage(
                 systemSymbolName: choice.symbol, accessibilityDescription: choice.title)
+            if choice == .files,
+               utilityRecord(
+                   .files, in: win,
+                   rootedAt: terminalRoot(of: win, containing: sourceView)) != nil
+            {
+                item.isEnabled = false
+                item.toolTip = "This tab already has a Files pane"
+            }
             menu.addItem(item)
         }
-        menu.applyInterfaceFontRecursively(config.interfaceFontName)
+        menu.applyInterfaceFontRecursively(config.interfaceFontFace)
         pendingSplitContext = (sourceView, vertical)
         menu.popUp(
             positioning: nil,
@@ -2730,7 +2741,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         PaneLog.log("drag begin title=\(title) source=\(ObjectIdentifier(sourceView)) "
             + "point=\(NSStringFromPoint(point))")
         let badge = PaneDragBadgeView(
-            title: title, interfaceFontFamily: config.interfaceFontName)
+            title: title, interfaceFontFamily: config.interfaceFontFace)
         content.addSubview(badge, positioned: .above, relativeTo: nil)
         paneDragState = PaneDragState(sourceView: sourceView, title: title, badge: badge)
         updatePaneDrag(at: point)
@@ -2829,7 +2840,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     // MARK: - collaboration Channels
 
-    private func collaborationEndpoint(for view: NSView) -> CollaborationEndpoint {
+    func collaborationEndpoint(for view: NSView) -> CollaborationEndpoint {
         let paneID = paneLedgerPaneID(for: view)
         let kind: CollaborationEndpoint.Kind
         let label: String
@@ -2928,7 +2939,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         return nil
     }
 
-    private func liveCollaborationPanes() -> [NSView] {
+    func liveCollaborationPanes() -> [NSView] {
         NSApp.windows.flatMap { paneLeafViews(in: $0) }
     }
 
@@ -3069,6 +3080,66 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         (path as NSString).abbreviatingWithTildeInPath
     }
 
+    /// A folder picked in Files becomes that panel's root immediately. Every
+    /// terminal and Chat in standard project windows then gets its own compact, opt-in
+    /// proposal so one pane can switch without silently moving the others.
+    private func offerProjectFolderSwitch(
+        from files: UtilityPaneView, path: String
+    ) {
+        guard files.window != nil else { return }
+        let panes = NSApp.windows
+            .filter {
+                $0.tabbingIdentifier == "infinitty"
+                    && $0 !== quickTerminal.window
+            }
+            .flatMap { paneLeafViews(in: $0) }
+        for pane in panes where pane !== files {
+            if let terminal = pane as? TerminalView,
+               let session = sessions.first(where: { $0.view === terminal })
+            {
+                terminal.dismissProjectFolderSwitchPrompt()
+                guard !sameProjectPath(session.currentDirectory(), path) else { continue }
+                terminal.showProjectFolderSwitchPrompt(
+                    path: path,
+                    interfaceFontFamily: config.interfaceFontFace
+                ) {
+                    [weak self, weak session] in
+                    guard let self, let session else { return false }
+                    return self.applyPathToPane(session.view, path: path)
+                }
+                continue
+            }
+            guard let utility = pane as? UtilityPaneView,
+                  utility.kind == .chat,
+                  let record = utilityRecord(forPane: utility),
+                  let assistant = record.assistant
+            else { continue }
+            utility.dismissProjectFolderSwitchPrompt()
+            guard !sameProjectPath(assistant.workspaceDirectoryForChat(), path)
+            else { continue }
+            utility.showProjectFolderSwitchPrompt(
+                path: path,
+                interfaceFontFamily: config.interfaceFontFace
+            ) {
+                [weak record] in
+                record?.assistant?.setWorkspaceDirectory(path)
+                record?.controller?.navigateToConnectedPath(path)
+                return true
+            }
+        }
+    }
+
+    private func sameProjectPath(_ lhs: String?, _ rhs: String) -> Bool {
+        guard let lhs, !lhs.isEmpty else { return false }
+        let left = URL(fileURLWithPath: lhs, isDirectory: true)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL.path
+        let right = URL(fileURLWithPath: rhs, isDirectory: true)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL.path
+        return left == right
+    }
+
     /// The folder a connected pane currently represents: a terminal's live
     /// cwd, or another panel's displayed root.
     private func connectedPanePath(_ view: NSView) -> String? {
@@ -3082,19 +3153,26 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     /// Move a connected pane to `path`: terminals cd, panels re-root.
-    private func applyPathToPane(_ view: NSView, path: String) {
+    @discardableResult
+    private func applyPathToPane(_ view: NSView, path: String) -> Bool {
         if let terminal = view as? TerminalView,
            let session = sessions.first(where: { $0.view === terminal })
         {
+            let foreground = ForegroundProcessTracker.foregroundProcess(
+                of: session.pty.pid)
+            guard foreground == nil || foreground?.pid == session.pty.pid
+            else { return false }
             let quoted = "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
             session.terminal.userDidInput()
             session.pty.write(Array("cd \(quoted)".utf8) + [0x0D])
-            return
+            return true
         }
         if let utility = view as? UtilityPaneView {
             utilityRecord(forPane: utility)?.controller?
                 .navigateToConnectedPath(path)
+            return true
         }
+        return false
     }
 
     /// A connected Browser is already drivable through the infinitty_browser_*
@@ -4156,17 +4234,32 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         let state = channel(for: endpoint.id)
         let stack = NSStackView()
         stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 9
-        stack.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
+        stack.alignment = .width
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
 
         func label(_ text: String, size: CGFloat, weight: NSFont.Weight) -> NSTextField {
             let field = NSTextField(wrappingLabelWithString: text)
             field.font = InterfaceTypography.appKitFont(
-                family: config.interfaceFontName, size: size, weight: weight)
+                family: config.interfaceFontFace, size: size, weight: weight)
             field.textColor = .labelColor
             field.maximumNumberOfLines = 0
-            field.preferredMaxLayoutWidth = 316
+            field.preferredMaxLayoutWidth = 320
+            return field
+        }
+
+        func separator() -> NSView {
+            let view = NSView()
+            view.wantsLayer = true
+            view.layer?.backgroundColor = NSColor.separatorColor
+                .withAlphaComponent(0.55).cgColor
+            view.heightAnchor.constraint(equalToConstant: 1).isActive = true
+            return view
+        }
+
+        func sectionTitle(_ text: String) -> NSTextField {
+            let field = label(text, size: 11, weight: .semibold)
+            field.textColor = .secondaryLabelColor
             return field
         }
 
@@ -4176,38 +4269,154 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             stack.addArrangedSubview(error)
         }
         if let state {
-            let title = label(state.name, size: 16, weight: .semibold)
-            title.textColor = collaborationColor(hex: state.colorHex)
-            stack.addArrangedSubview(title)
-            stack.addArrangedSubview(label(
-                "\(connectedPaneCount(state)) connected panes · revision \(state.revision)",
-                size: 11, weight: .regular))
-            stack.addArrangedSubview(label(
-                state.endpoints
-                    .filter { $0.kind != .channel }
-                    .map { "\($0.label) · \($0.kind.rawValue)" }
-                    .joined(separator: "\n"),
-                size: 12, weight: .regular))
-            if !state.participants.isEmpty {
-                stack.addArrangedSubview(label(
-                    "Roles\n" + state.participants.map {
-                        "\($0.displayName) · \($0.role)"
-                    }.joined(separator: "\n"),
-                    size: 12, weight: .medium))
+            let projection = ChannelPopoverProjection(channel: state)
+            let titleRow = NSStackView()
+            titleRow.orientation = .horizontal
+            titleRow.alignment = .centerY
+            titleRow.spacing = 8
+            let color = collaborationColor(hex: state.colorHex)
+            let channelDot = NSView()
+            channelDot.wantsLayer = true
+            channelDot.layer?.backgroundColor = color.cgColor
+            channelDot.layer?.cornerRadius = 4
+            channelDot.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                channelDot.widthAnchor.constraint(equalToConstant: 8),
+                channelDot.heightAnchor.constraint(equalToConstant: 8),
+            ])
+            let title = label(projection.title, size: 16, weight: .semibold)
+            titleRow.addArrangedSubview(channelDot)
+            titleRow.addArrangedSubview(title)
+            stack.addArrangedSubview(titleRow)
+            let summary = label(projection.summary, size: 11, weight: .regular)
+            summary.textColor = .secondaryLabelColor
+            stack.addArrangedSubview(summary)
+            stack.setCustomSpacing(12, after: summary)
+            stack.addArrangedSubview(separator())
+            stack.setCustomSpacing(10, after: stack.arrangedSubviews.last!)
+            stack.addArrangedSubview(sectionTitle("Members · \(projection.members.count)"))
+
+            for member in projection.members {
+                let itemStack = NSStackView()
+                itemStack.orientation = .horizontal
+                itemStack.spacing = 8
+                itemStack.alignment = .centerY
+                itemStack.edgeInsets = NSEdgeInsets(top: 5, left: 4, bottom: 5, right: 2)
+                itemStack.wantsLayer = true
+                itemStack.layer?.cornerRadius = 6
+
+                let icon = NSImageView(image: NSImage(
+                    systemSymbolName: member.symbolName,
+                    accessibilityDescription: nil) ?? NSImage())
+                icon.contentTintColor = .secondaryLabelColor
+                icon.symbolConfiguration = NSImage.SymbolConfiguration(
+                    pointSize: 12, weight: .regular)
+                icon.translatesAutoresizingMaskIntoConstraints = false
+                NSLayoutConstraint.activate([
+                    icon.widthAnchor.constraint(equalToConstant: 18),
+                    icon.heightAnchor.constraint(equalToConstant: 18),
+                ])
+                itemStack.addArrangedSubview(icon)
+
+                let copy = NSStackView()
+                copy.orientation = .vertical
+                copy.alignment = .leading
+                copy.spacing = 2
+                let name = label(member.name, size: 12, weight: .semibold)
+                name.maximumNumberOfLines = 1
+                let detail = label(member.detail, size: 10, weight: .regular)
+                detail.textColor = .secondaryLabelColor
+                detail.maximumNumberOfLines = 1
+                let statusRow = NSStackView()
+                statusRow.orientation = .horizontal
+                statusRow.alignment = .centerY
+                statusRow.spacing = 4
+                let statusIcon = NSImageView(image: NSImage(
+                    systemSymbolName: member.statusSymbolName,
+                    accessibilityDescription: nil) ?? NSImage())
+                statusIcon.contentTintColor = member.isWaiting
+                    ? .systemOrange : .tertiaryLabelColor
+                statusIcon.symbolConfiguration = NSImage.SymbolConfiguration(
+                    pointSize: 8, weight: .regular)
+                statusIcon.translatesAutoresizingMaskIntoConstraints = false
+                statusIcon.widthAnchor.constraint(equalToConstant: 10).isActive = true
+                statusIcon.heightAnchor.constraint(equalToConstant: 10).isActive = true
+                let status = label(member.statusText, size: 10, weight: .regular)
+                status.textColor = member.isWaiting
+                    ? .systemOrange : .secondaryLabelColor
+                status.maximumNumberOfLines = 1
+                status.lineBreakMode = .byTruncatingTail
+                statusRow.addArrangedSubview(statusIcon)
+                statusRow.addArrangedSubview(status)
+                copy.addArrangedSubview(name)
+                copy.addArrangedSubview(detail)
+                copy.addArrangedSubview(statusRow)
+                copy.setContentHuggingPriority(.defaultLow, for: .horizontal)
+                itemStack.addArrangedSubview(copy)
+
+                let focusBtn = NSButton()
+                focusBtn.title = ""
+                focusBtn.image = NSImage(
+                    systemSymbolName: "arrow.up.right",
+                    accessibilityDescription: "Focus \(member.name)")
+                focusBtn.imagePosition = .imageOnly
+                focusBtn.isBordered = false
+                focusBtn.contentTintColor = .secondaryLabelColor
+                focusBtn.widthAnchor.constraint(equalToConstant: 20).isActive = true
+                focusBtn.heightAnchor.constraint(equalToConstant: 20).isActive = true
+                focusBtn.toolTip = "Focus \(member.name)"
+                focusBtn.setAccessibilityLabel("Focus \(member.name)")
+                focusBtn.target = self
+                focusBtn.action = #selector(focusEndpointButton(_:))
+                focusBtn.identifier = NSUserInterfaceItemIdentifier(member.endpointID)
+                itemStack.addArrangedSubview(focusBtn)
+
+                let removeBtn = NSButton()
+                removeBtn.title = ""
+                removeBtn.image = NSImage(
+                    systemSymbolName: "xmark",
+                    accessibilityDescription: "Remove \(member.name) from Channel")
+                removeBtn.imagePosition = .imageOnly
+                removeBtn.isBordered = false
+                removeBtn.contentTintColor = .secondaryLabelColor
+                removeBtn.widthAnchor.constraint(equalToConstant: 20).isActive = true
+                removeBtn.heightAnchor.constraint(equalToConstant: 20).isActive = true
+                removeBtn.toolTip = "Remove \(member.name) from Channel"
+                removeBtn.setAccessibilityLabel("Remove \(member.name) from Channel")
+                removeBtn.target = self
+                removeBtn.action = #selector(removeEndpointFromChannel(_:))
+                removeBtn.identifier = NSUserInterfaceItemIdentifier(member.endpointID)
+                itemStack.addArrangedSubview(removeBtn)
+
+                let gesture = NSClickGestureRecognizer(target: self, action: #selector(jumpToEndpoint(_:)))
+                gesture.delegate = self
+                itemStack.addGestureRecognizer(gesture)
+                itemStack.identifier = NSUserInterfaceItemIdentifier(member.endpointID)
+                itemStack.toolTip = "Focus \(member.name)"
+
+                stack.addArrangedSubview(itemStack)
             }
-            if !state.plan.isEmpty {
-                stack.addArrangedSubview(label(
-                    "Plan\n" + state.plan.map {
-                        "\($0.status.rawValue) · \($0.title)"
-                    }.joined(separator: "\n"),
-                    size: 12, weight: .medium))
-            }
-            if !state.messages.isEmpty {
-                stack.addArrangedSubview(label(
-                    "Recent\n" + state.messages.suffix(4).map {
-                        "\($0.authorID): \($0.text)"
-                    }.joined(separator: "\n"),
-                    size: 12, weight: .regular))
+            if !projection.activity.isEmpty {
+                stack.setCustomSpacing(10, after: stack.arrangedSubviews.last!)
+                stack.addArrangedSubview(separator())
+                stack.setCustomSpacing(10, after: stack.arrangedSubviews.last!)
+                stack.addArrangedSubview(sectionTitle("Recent activity"))
+                for activity in projection.activity {
+                    let activityStack = NSStackView()
+                    activityStack.orientation = .vertical
+                    activityStack.alignment = .leading
+                    activityStack.spacing = 2
+                    activityStack.edgeInsets = NSEdgeInsets(
+                        top: 3, left: 4, bottom: 3, right: 4)
+                    let author = label(activity.author, size: 10, weight: .semibold)
+                    author.textColor = .secondaryLabelColor
+                    let body = label(activity.text, size: 11, weight: .regular)
+                    body.maximumNumberOfLines = 2
+                    body.lineBreakMode = .byTruncatingTail
+                    activityStack.addArrangedSubview(author)
+                    activityStack.addArrangedSubview(body)
+                    stack.addArrangedSubview(activityStack)
+                }
             }
         } else {
             stack.addArrangedSubview(label(
@@ -4217,7 +4426,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 size: 12, weight: .regular))
         }
 
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 348, height: 300))
+        let contentHeight = min(max(stack.fittingSize.height, 150), 460)
+        let scroll = NSScrollView(
+            frame: NSRect(x: 0, y: 0, width: 356, height: contentHeight))
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.documentView = stack
@@ -4240,6 +4451,64 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             of: header.channelAnchorView,
             preferredEdge: .maxY)
         channelPopover = popover
+    }
+
+    @objc private func jumpToEndpoint(_ sender: NSGestureRecognizer) {
+        guard let endpointID = sender.view?.identifier?.rawValue else { return }
+        focusEndpoint(endpointID)
+    }
+
+    @objc private func focusEndpointButton(_ sender: NSButton) {
+        guard let endpointID = sender.identifier?.rawValue else { return }
+        focusEndpoint(endpointID)
+    }
+
+    private func focusEndpoint(_ endpointID: String) {
+        guard
+              let (window, pane) = paneForEndpoint(endpointID)
+        else { return }
+        window.makeFirstResponder(pane)
+        window.makeKeyAndOrderFront(nil)
+        channelPopover?.close()
+    }
+
+    /// Locate the live pane backing a Channel endpoint, in whichever window it
+    /// currently sits.
+    private func paneForEndpoint(_ endpointID: String) -> (NSWindow, NSView)? {
+        for window in NSApp.windows {
+            for pane in paneLeafViews(in: window)
+            where collaborationEndpoint(for: pane).id == endpointID {
+                return (window, pane)
+            }
+        }
+        return nil
+    }
+
+    /// A row-wide click gesture would otherwise consume clicks aimed at the
+    /// buttons inside the row, so the remove button never fired.
+    public func gestureRecognizer(
+        _ gestureRecognizer: NSGestureRecognizer,
+        shouldAttemptToRecognizeWith event: NSEvent
+    ) -> Bool {
+        guard let view = gestureRecognizer.view,
+              let parent = view.superview else { return true }
+        let point = parent.convert(event.locationInWindow, from: nil)
+        return !(view.hitTest(point) is NSControl)
+    }
+
+    @objc private func removeEndpointFromChannel(_ sender: NSButton) {
+        guard let endpointID = sender.identifier?.rawValue, !endpointID.isEmpty
+        else { return }
+        let request = CollaborationControlRequest(
+            op: .leave,
+            actor: orchestrationActor(),
+            endpointID: endpointID)
+        guard let snapshot = try? executeOrchestrationMutation(request) else {
+            channelPopover?.close()
+            return
+        }
+        applyCollaborationProjection(snapshot)
+        channelPopover?.close()
     }
 
     private func movePaneView(_ source: NSView, relativeTo target: NSView, zone: PaneDropZone) {
@@ -4986,6 +5255,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         utilityRecord(forPane: pane)?.controller
     }
 
+    func offerProjectFolderSwitchForTesting(
+        from files: UtilityPaneView, path: String
+    ) {
+        offerProjectFolderSwitch(from: files, path: path)
+    }
+
     func sessionDidExitForTesting(_ session: TerminalSession) {
         sessionDidExit(session)
     }
@@ -5120,7 +5395,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 : (color?.isEqual(tabTints[id]) == true ? .on : .off)
             item.representedObject = TabPinColorChoice(window: tabWin, color: color)
         }
-        menu.applyInterfaceFontRecursively(config.interfaceFontName)
+        menu.applyInterfaceFontRecursively(config.interfaceFontFace)
         return menu
     }
 
@@ -5253,7 +5528,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             contentView: contentView,
             background: background,
             blurred: config.backgroundBlur,
-            interfaceFontName: config.interfaceFontName)
+            interfaceFontName: config.interfaceFontFace)
         let ledgerID: String
         switch kind {
         case .browser:
@@ -5295,6 +5570,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 else { return }
                 self.recordPaneLedgerNote(
                     in: win, paneID: record.ledgerID, reason: "page-\(page)", origin: "sidebar")
+            }
+            if kind == .files {
+                controller.onProjectFolderOpened = { [weak self, weak pane] path in
+                    guard let self, let pane else { return }
+                    self.offerProjectFolderSwitch(from: pane, path: path)
+                }
             }
         }
         if let browser = browserController {
@@ -5348,6 +5629,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 // This Chat surface owns the conversation — drop the pet bubble.
                 assistant.dismissPopover()
                 record.assistant = assistant
+                assistant.onOpenLink = { [weak self, weak win, weak sourceSession, weak assistant] url in
+                    guard let self, let win, let assistant else { return false }
+                    return self.openAssistantFileLink(
+                        url,
+                        in: win,
+                        session: sourceSession,
+                        workspace: assistant.workspaceDirectoryForChat())
+                }
                 if let chatTitle {
                     let title = chatTitle.trimmingCharacters(
                         in: .whitespacesAndNewlines)
@@ -5475,7 +5764,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     ) -> String {
         let controller = SurfacePaneController(
             request: request,
-            interfaceFontName: config.interfaceFontName,
+            interfaceFontName: config.interfaceFontFace,
             interfaceFontSize: config.interfaceFontSize)
         let ledgerID = "surface-\(nextSurfaceLedgerID)"
         nextSurfaceLedgerID += 1
@@ -5527,7 +5816,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         let pane = UtilityPaneView(
             kind: .surface, contentView: controller.view,
             background: .clear, blurred: false,
-            interfaceFontName: config.interfaceFontName)
+            interfaceFontName: config.interfaceFontFace)
         if let title = request.title { pane.paneHeader.title = title }
         let record = UtilityPanelRecord(surface: controller, pane: pane, ledgerID: ledgerID)
         record.ownerWindow = win
@@ -5877,6 +6166,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             guard let self, let session else { return }
             self.showAssistantResults(paths, query: query, for: session)
         }
+        assistant.onOpenLink = { [weak self, weak session] url in
+            guard let self, let session else { return false }
+            return self.openAssistantFileLink(url, for: session)
+        }
         assistant.onPetMessage = { [weak self, weak session] answer in
             guard let self, let session else { return }
             self.presentPetMessage(PetSpeechText.notification(answer), for: session)
@@ -6040,6 +6333,45 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         controller.showSearchResults(paths, query: query)
     }
 
+    /// Handle a local markdown link from Chat without leaving the app. The
+    /// Files pane owns both ordinary source previews and git's diff viewer;
+    /// HTTP and other non-file URLs deliberately stay with SwiftUI's default
+    /// browser handling.
+    private func openAssistantFileLink(_ url: URL, for session: TerminalSession) -> Bool {
+        guard let win = session.view.window else { return false }
+        return openAssistantFileLink(
+            url,
+            in: win,
+            session: session,
+            workspace: session.currentDirectory())
+    }
+
+    private func openAssistantFileLink(
+        _ url: URL,
+        in win: NSWindow,
+        session: TerminalSession?,
+        workspace: String?
+    ) -> Bool {
+        guard url.isFileURL, !url.path.isEmpty,
+              win.tabbingIdentifier == "infinitty",
+              win !== quickTerminal.window else { return false }
+
+        let rawPath = (url.path as NSString).expandingTildeInPath
+        let targetPath: String
+        if rawPath.hasPrefix("/") {
+            targetPath = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+        } else if let cwd = workspace {
+            targetPath = URL(fileURLWithPath: cwd, isDirectory: true)
+                .appendingPathComponent(rawPath).standardizedFileURL.path
+        } else {
+            return false
+        }
+
+        guard let controller = openCodeView(in: win) else { return false }
+        if let session { controller.track(session: session) }
+        return controller.openFileLink(URL(fileURLWithPath: targetPath))
+    }
+
     public func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(toggleCodeView(_:)) {
             let standard = standardKeyWindow()
@@ -6051,6 +6383,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         if item.action == #selector(openBrowserPane(_:))
             || item.action == #selector(newBrowserPane(_:)) {
             return standardKeyWindow() != nil
+        }
+        if item.action == #selector(openFilesPane(_:)) {
+            guard let window = standardKeyWindow() else { return false }
+            let root = focusedPaneLeaf(in: window).flatMap {
+                terminalRoot(of: window, containing: $0)
+            }
+            let hasFiles = utilityRecord(
+                .files, in: window, rootedAt: root) != nil
+            item.toolTip = hasFiles
+                ? "This tab already has a Files pane"
+                : "Open Files"
+            return !hasFiles
         }
         return true
     }
@@ -6093,6 +6437,60 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     /// Run work on the main thread from a socket thread, with a deadline.
+    /// `cursor` control verb: drive an agent's virtual pointer inside the app.
+    ///
+    /// Payload: {"action":"show"|"hide"|"hide-all"|"remove", "agent":"id",
+    ///           "name":"Label", "pane":"handle", "x":0..1, "y":0..1,
+    ///           "note":"this button", "sticky":false}
+    private func handleAgentCursorControl(_ arg: String) -> String {
+        let object = (try? JSONSerialization.jsonObject(
+            with: Data(arg.utf8))) as? [String: Any] ?? [:]
+        let action = (object["action"] as? String ?? "show").lowercased()
+        let agentID = (object["agent"] as? String).flatMap {
+            $0.isEmpty ? nil : $0
+        } ?? "agent"
+
+        let result = onMain { () -> String in
+            MainActor.assumeIsolated {
+                switch action {
+                case "hide":
+                    self.hideAgentCursor(agentID: agentID)
+                    return "ok"
+                case "hide-all":
+                    self.hideAllAgentCursors()
+                    return "ok"
+                case "remove":
+                    self.removeAgentCursor(agentID: agentID)
+                    return "ok"
+                case "show":
+                    var point: CGPoint?
+                    if let x = object["x"] as? Double,
+                       let y = object["y"] as? Double
+                    {
+                        point = CGPoint(x: x, y: y)
+                    }
+                    let outcome = self.pointAgentCursor(
+                        agentID: agentID,
+                        agentName: object["name"] as? String ?? agentID,
+                        paneID: object["pane"] as? String,
+                        callerScope: object["scope"] as? String,
+                        point: point,
+                        note: object["note"] as? String,
+                        sticky: object["sticky"] as? Bool ?? false)
+                    if let failure = outcome["error"] as? String {
+                        return "error: \(failure)"
+                    }
+                    let data = (try? JSONSerialization.data(
+                        withJSONObject: outcome)) ?? Data("{}".utf8)
+                    return String(decoding: data, as: UTF8.self)
+                default:
+                    return "error: unknown cursor action \(action)"
+                }
+            }
+        }
+        return result ?? "error: timed out"
+    }
+
     private func onMain<T>(_ work: @escaping () -> T) -> T? {
         if Thread.isMainThread { return work() }
         var result: T?
@@ -6804,6 +7202,32 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                             "instanceID": endpoint.instanceID ?? "",
                         ],
                     ]
+
+                    // Layout and visibility. An agent that is going to point at
+                    // something, or reason about what the person is looking at,
+                    // needs to know which panes are actually on screen — a pane
+                    // in a background tab or a miniaturized window is not.
+                    let window = pane.window
+                    let onScreen = (window?.isVisible ?? false)
+                        && !(window?.isMiniaturized ?? true)
+                    descriptor["visible"] = onScreen
+                        && !pane.isHiddenOrHasHiddenAncestor
+                        && pane.alphaValue > 0.01
+                    descriptor["windowIsKey"] = window === key
+                    if let content = window?.contentView {
+                        var rect = pane.convert(pane.bounds, to: content)
+                        // Report in the same top-left space infinitty_cursor uses.
+                        if !content.isFlipped {
+                            rect.origin.y = content.bounds.height - rect.maxY
+                        }
+                        descriptor["frame"] = [
+                            "x": Int(rect.minX.rounded()),
+                            "y": Int(rect.minY.rounded()),
+                            "width": Int(rect.width.rounded()),
+                            "height": Int(rect.height.rounded()),
+                        ]
+                    }
+
                     if let terminal = pane as? TerminalView,
                        let session = self.sessions.first(where: {
                            $0.view === terminal
@@ -6816,12 +7240,26 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                         descriptor["cols"] = session.terminal.cols
                         descriptor["rows"] = session.terminal.rows
                         descriptor["socket"] = session.control.path
+                        // What is actually running in the pane right now, so an
+                        // agent does not have to guess from the title.
+                        if let process = session.processTracker?.current {
+                            descriptor["running"] = process.displayName
+                            descriptor["runningPID"] = Int(process.pid)
+                        }
+                        if let cwd = session.processTracker?.currentCwd {
+                            descriptor["cwd"] = cwd
+                        }
+                        if let agent = session.agentSessionName {
+                            descriptor["agentSession"] = agent
+                        }
                     }
                     return descriptor
                 }
             } ?? []
             let data = (try? JSONSerialization.data(withJSONObject: panes)) ?? Data("[]".utf8)
             return String(decoding: data, as: UTF8.self)
+        case "cursor":
+            return handleAgentCursorControl(arg)
         case "new-window":
             let trimmed = arg.trimmingCharacters(in: .whitespaces)
             var cwd: String?
@@ -7196,9 +7634,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         config = AppConfig.load()
         if config.mcpAutoRegister { _ = MCPConfiguration.registerIfNeeded() }
         CodePalette.apply(config)
-        NSApp.mainMenu?.applyInterfaceFontRecursively(config.interfaceFontName)
-        FullDiskAccessAssistant.shared.applyInterfaceFont(config.interfaceFontName)
-        ScreenRecordingPermissionAssistant.shared.applyInterfaceFont(config.interfaceFontName)
+        ProviderPermissionPolicy.apply(config)
+        // Don't apply interface font to native macOS menu bar - use system font
+        FullDiskAccessAssistant.shared.applyInterfaceFont(config.interfaceFontFace)
+        ScreenRecordingPermissionAssistant.shared.applyInterfaceFont(config.interfaceFontFace)
         configureSessionNotch()
         quickTerminal.applyConfig(config)
         configureQuickTerminalHotKey()
@@ -7214,15 +7653,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             assistant.applyConfig(config)
         }
         (settings as? SettingsWindowController)?.applyInterfaceFont(
-            config.interfaceFontName)
-        settings?.window?.contentView?.applyInterfaceFontRecursively(config.interfaceFontName)
+            config.interfaceFontFace)
+        settings?.window?.contentView?.applyInterfaceFontRecursively(config.interfaceFontFace)
         var windows = Set<NSWindow>()
         for s in sessions {
             let scale = s.view.window?.backingScaleFactor
                 ?? NSScreen.main?.backingScaleFactor ?? 2
             s.renderer.applyConfig(config, scale: scale)
             s.applyMarkdownConfig(config)
-            s.view.applyInterfaceFont(config.interfaceFontName)
+            s.view.applyInterfaceFont(config.interfaceFontFace)
             s.view.needsLayout = true // re-derives cols/rows from new metrics
             s.terminal.touch()
             if let win = s.view.window { windows.insert(win) }
@@ -7237,7 +7676,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                         PaneTint.chromeOpacity(config.backgroundOpacity)),
                     blur: config.backgroundBlur)
                 utilityPanels[ObjectIdentifier(win)]?.forEach {
-                    $0.pane.applyInterfaceFont(config.interfaceFontName)
+                    $0.pane.applyInterfaceFont(config.interfaceFontFace)
                     $0.controller?.applyConfig(config)
                     $0.browser?.applyConfig(config)
                     $0.surface?.applyConfig(config)
@@ -7247,8 +7686,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                 }
             }
             terminalChromes[ObjectIdentifier(win)]?.applyInterfaceFont(
-                config.interfaceFontName)
-            win.contentView?.applyInterfaceFontRecursively(config.interfaceFontName)
+                config.interfaceFontFace)
+            win.contentView?.applyInterfaceFontRecursively(config.interfaceFontFace)
             applyTabTint(to: win)
             refreshTabStrips(in: win)
         }

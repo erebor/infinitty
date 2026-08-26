@@ -552,6 +552,7 @@ final class TerminalView: NSView {
 
     private func encodeKey(_ event: NSEvent) -> [UInt8]? {
         let flags = event.modifierFlags
+        // Command key is reserved for app shortcuts; pass through everything else.
         if flags.contains(.command) { return nil }
 
         func esc(_ s: String) -> [UInt8] { [0x1B] + Array(s.utf8) }
@@ -573,11 +574,40 @@ final class TerminalView: NSView {
             mod > 1 ? esc("[1;\(mod)\(ch)") : esc("O\(ch)")
         }
 
+        // Supported keyboard shortcuts:
+        // Arrow keys: ↑↓→← (with modifiers: shift/option/control/cmd)
+        // Ctrl+Left/Right: word navigation (readline compatible)
+        // Ctrl+Cmd+Left/Right: line start/end
+        // Ctrl+A/E: line start/end (readline)
+        // Ctrl+K/U: kill to end/start of line (readline)
+        // Ctrl+W: kill word backward (readline)
+        // Ctrl+D: delete forward or exit (readline)
+        // Ctrl+H: backspace (readline)
+        // Option key: can be configured as Alt/Meta via settings
+        // Shift+Return: encoded for TUI apps to distinguish from Return
+        // Ctrl+Return: encoded for TUI apps to distinguish from Return
+        // Shift+Tab: reverse tab completion
+        // All other Ctrl+letter: passed through as control characters
+
         switch event.keyCode {
         case 126: return arrow("A")
         case 125: return arrow("B")
-        case 124: return arrow("C")
-        case 123: return arrow("D")
+        // Right arrow: handle Ctrl+Right (word right) and Ctrl+Cmd+Right (line end)
+        case 124:
+            if flags.contains(.control) && flags.contains(.command) {
+                return esc("[F") // End of line
+            } else if flags.contains(.control) {
+                return esc("[1;5C") // Word right (readline compatible)
+            }
+            return arrow("C")
+        // Left arrow: handle Ctrl+Left (word left) and Ctrl+Cmd+Left (line start)
+        case 123:
+            if flags.contains(.control) && flags.contains(.command) {
+                return esc("[H") // Start of line
+            } else if flags.contains(.control) {
+                return esc("[1;5D") // Word left (readline compatible)
+            }
+            return arrow("D")
         case 115: return arrow("H") // home
         case 119: return arrow("F") // end
         case 116: return editKey(5) // page up
