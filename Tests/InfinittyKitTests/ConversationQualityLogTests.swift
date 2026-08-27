@@ -744,6 +744,15 @@ final class ConversationQualityLogTests: XCTestCase {
         encoder.dateEncodingStrategy = .iso8601
         var tailData = try encoder.encode(tailEvent)
         tailData.append(0x0A)
+        tailData.append(contentsOf: Data("damaged complete record\n".utf8))
+        let afterDamageEvent = ConversationQualityEvent(
+            timestamp: replacementDate.addingTimeInterval(2),
+            conversationID: "live", surface: "chat", kind: "message",
+            role: "You", text: "valid after damage", tool: nil,
+            toolPhase: nil, toolSucceeded: nil, toolErrorCode: nil,
+            argumentKeys: nil, signals: [])
+        tailData.append(contentsOf: try encoder.encode(afterDamageEvent))
+        tailData.append(0x0A)
         tailData.append(contentsOf: Data("damaged crash remainder".utf8))
         let tailHandle = try FileHandle(forWritingTo: segmentURL)
         try tailHandle.seekToEnd()
@@ -753,12 +762,12 @@ final class ConversationQualityLogTests: XCTestCase {
         let recovered = ConversationQualityLog(
             directoryURL: directory, maximumFileBytes: 1_024,
             maximumTotalBytes: 4_096)
-        XCTAssertEqual(recovered.summary().eventCount, 3)
+        XCTAssertEqual(recovered.summary().eventCount, 4)
         XCTAssertEqual(recovered.legacyUnresolvedSegmentCount(), 1)
         let recoveredAgain = ConversationQualityLog(
             directoryURL: directory, maximumFileBytes: 1_024,
             maximumTotalBytes: 4_096)
-        XCTAssertEqual(recoveredAgain.summary().eventCount, 3)
+        XCTAssertEqual(recoveredAgain.summary().eventCount, 4)
         XCTAssertEqual(recoveredAgain.legacyUnresolvedSegmentCount(), 1)
     }
 
@@ -1016,6 +1025,45 @@ final class ConversationQualityLogTests: XCTestCase {
 
         let restarted = ConversationQualityLog(directoryURL: directory)
         XCTAssertEqual(restarted.summary().eventCount, 1)
+        XCTAssertEqual(restarted.legacyUnresolvedSegmentCount(), 1)
+    }
+
+    func testInterveningValidEventAndLocalEventSurviveDamageBetweenThem() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
+        let externalEvent = ConversationQualityEvent(
+            timestamp: timestamp, conversationID: "external", surface: "chat",
+            kind: "message", role: "You", text: "valid before damage",
+            tool: nil, toolPhase: nil, toolSucceeded: nil, toolErrorCode: nil,
+            argumentKeys: nil, signals: [])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var interveningData = try encoder.encode(externalEvent)
+        interveningData.append(0x0A)
+        interveningData.append(contentsOf: Data("partial".utf8))
+        var injected = false
+        let log = ConversationQualityLog(
+            directoryURL: directory,
+            beforeDataFileAppend: { url in
+                guard !injected else { return }
+                injected = true
+                guard let handle = try? FileHandle(forWritingTo: url) else {
+                    return
+                }
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: interveningData)
+            })
+        log.recordMessage(
+            conversationID: "main", surface: "chat", role: "You",
+            text: "valid after damage", timestamp: timestamp)
+        XCTAssertEqual(log.summary().eventCount, 2)
+        XCTAssertEqual(log.legacyUnresolvedSegmentCount(), 1)
+
+        let restarted = ConversationQualityLog(directoryURL: directory)
+        XCTAssertEqual(restarted.summary().eventCount, 2)
         XCTAssertEqual(restarted.legacyUnresolvedSegmentCount(), 1)
     }
 

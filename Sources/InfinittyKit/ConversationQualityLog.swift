@@ -45,6 +45,11 @@ private struct ConversationQualityDiscardMarker: Codable {
     let phase: String?
 }
 
+private struct ConversationQualityRecordScan {
+    let events: [ConversationQualityEvent]
+    let hasDamage: Bool
+}
+
 enum ConversationQualityAnalyzer {
     static func signals(
         role: String, text: String, previousAssistantText: String?
@@ -369,8 +374,19 @@ final class ConversationQualityLog: @unchecked Sendable {
                 try handle.write(contentsOf: data)
                 let finalOffset = Int(handle.offsetInFile)
                 if finalOffset > expectedOffset + data.count {
-                    if !replayEvents(
+                    if let replay = scanEvents(
                         in: url, from: replayOffset, through: finalOffset) {
+                        replay.events.forEach(applyToAggregate)
+                        if replay.events.last != storedEvent {
+                            applyToAggregate(storedEvent)
+                            legacyUnresolvedSegments.insert(
+                                url.lastPathComponent)
+                        }
+                        if replay.hasDamage {
+                            legacyUnresolvedSegments.insert(
+                                url.lastPathComponent)
+                        }
+                    } else {
                         applyToAggregate(storedEvent)
                         legacyUnresolvedSegments.insert(
                             url.lastPathComponent)
@@ -489,39 +505,48 @@ final class ConversationQualityLog: @unchecked Sendable {
             let offset = min(max(0, processedBytes[name] ?? 0), data.count)
             guard offset < data.count else { continue }
             let suffix = data.subdata(in: offset..<data.count)
-            let lines = suffix.split(separator: 0x0A)
-            var decodedCount = 0
-            for line in lines {
-                if let event = try? decoder.decode(
-                    ConversationQualityEvent.self, from: Data(line)) {
-                    applyToAggregate(event)
-                    decodedCount += 1
-                }
-            }
-            if decodedCount != lines.count || suffix.last != 0x0A {
+            let scan = scanCompleteRecords(suffix, decoder: decoder)
+            scan.events.forEach(applyToAggregate)
+            if scan.hasDamage {
                 legacyUnresolvedSegments.insert(name)
             }
             processedBytes[name] = data.count
         }
     }
 
-    private func replayEvents(
+    private func scanEvents(
         in url: URL, from offset: Int, through end: Int
-    ) -> Bool {
+    ) -> ConversationQualityRecordScan? {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let data = try? readData(url) else { return false }
+        guard let data = try? readData(url) else { return nil }
         let lower = min(max(0, offset), data.count)
         let upper = min(max(lower, end), data.count)
-        guard lower < upper else { return false }
-        let lines = data.subdata(in: lower..<upper).split(separator: 0x0A)
-        let events = lines.compactMap {
-            try? decoder.decode(
-                ConversationQualityEvent.self, from: Data($0))
+        guard lower < upper, upper == end else { return nil }
+        return scanCompleteRecords(
+            data.subdata(in: lower..<upper), decoder: decoder)
+    }
+
+    private func scanCompleteRecords(
+        _ data: Data, decoder: JSONDecoder
+    ) -> ConversationQualityRecordScan {
+        var events: [ConversationQualityEvent] = []
+        var hasDamage = false
+        var lineStart = data.startIndex
+        while let newline = data[lineStart...].firstIndex(of: 0x0A) {
+            let line = data[lineStart..<newline]
+            if !line.isEmpty,
+               let event = try? decoder.decode(
+                ConversationQualityEvent.self, from: Data(line)) {
+                events.append(event)
+            } else {
+                hasDamage = true
+            }
+            lineStart = data.index(after: newline)
         }
-        guard !events.isEmpty, events.count == lines.count else { return false }
-        events.forEach(applyToAggregate)
-        return true
+        if lineStart != data.endIndex { hasDamage = true }
+        return ConversationQualityRecordScan(
+            events: events, hasDamage: hasDamage)
     }
 
     /// O_APPEND protects concurrent writers, but another process can leave an
@@ -921,7 +946,7 @@ final class ConversationQualityLog: @unchecked Sendable {
                 processedBytes[name] = size
                 return
             }
-            guard let suffix = replacementSuffixPrefix(
+            guard let suffix = replacementSuffixScan(
                 at: url, from: checkpointedOffset, through: size) else {
                 legacyUnresolvedSegments.insert(name)
                 processedBytes[name] = size
@@ -929,7 +954,7 @@ final class ConversationQualityLog: @unchecked Sendable {
             }
             suffix.events.forEach(applyToAggregate)
             processedBytes[name] = size
-            if suffix.fullyDecodable {
+            if !suffix.hasDamage {
                 legacyUnresolvedSegments.remove(name)
             } else {
                 legacyUnresolvedSegments.insert(name)
@@ -971,30 +996,20 @@ final class ConversationQualityLog: @unchecked Sendable {
         }
     }
 
-    private func replacementSuffixPrefix(
+    private func replacementSuffixScan(
         at url: URL, from offset: Int, through end: Int
-    ) -> (events: [ConversationQualityEvent], fullyDecodable: Bool)? {
-        guard offset < end else { return ([], true) }
+    ) -> ConversationQualityRecordScan? {
+        guard offset < end else {
+            return ConversationQualityRecordScan(events: [], hasDamage: false)
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard let data = try? readData(url) else { return nil }
         let lower = min(max(0, offset), data.count)
         let upper = min(max(lower, end), data.count)
         guard upper == end else { return nil }
-        let suffix = data.subdata(in: lower..<upper)
-        var events: [ConversationQualityEvent] = []
-        var lineStart = suffix.startIndex
-        while let newline = suffix[lineStart...].firstIndex(of: 0x0A) {
-            let line = suffix[lineStart..<newline]
-            guard !line.isEmpty,
-                  let event = try? decoder.decode(
-                    ConversationQualityEvent.self, from: Data(line)) else {
-                return (events, false)
-            }
-            events.append(event)
-            lineStart = suffix.index(after: newline)
-        }
-        return (events, lineStart == suffix.endIndex)
+        return scanCompleteRecords(
+            data.subdata(in: lower..<upper), decoder: decoder)
     }
 
     private func cleanupCompletedDiscardMarkers() -> Set<String> {
