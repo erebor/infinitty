@@ -357,6 +357,7 @@ final class ConversationQualityLog: @unchecked Sendable {
                 var selectedHandle: FileHandle?
                 var expectedOffset = 0
                 var replayOffset = 0
+                var requiresBoundaryCheckpoint = false
                 var shouldInvokeAppendHook = true
                 for _ in 0..<8 {
                     let candidateURL = logURL(
@@ -421,6 +422,7 @@ final class ConversationQualityLog: @unchecked Sendable {
                         selectedHandle = candidateHandle
                         expectedOffset = candidateExpectedOffset
                         replayOffset = candidateReplayOffset
+                        requiresBoundaryCheckpoint = ambiguousReplacement
                         break
                     }
 
@@ -449,6 +451,11 @@ final class ConversationQualityLog: @unchecked Sendable {
                     return
                 }
                 defer { try? handle.close() }
+                if requiresBoundaryCheckpoint {
+                    processedBytes[url.lastPathComponent] = expectedOffset
+                    checkpointReplacementIdentityIfNeeded(for: url)
+                    guard persistCheckpoint() else { return }
+                }
                 try handle.write(contentsOf: data)
                 let finalOffset = Int(handle.offsetInFile)
                 if replayOffset < expectedOffset
@@ -778,7 +785,8 @@ final class ConversationQualityLog: @unchecked Sendable {
                 + legacyDiscardedSegmentIDs.count)
     }
 
-    private func persistCheckpoint() {
+    @discardableResult
+    private func persistCheckpoint() -> Bool {
         do {
             let data = try JSONEncoder().encode(ConversationQualityCheckpoint(
                 summary: aggregateSummary(), processedBytes: processedBytes,
@@ -795,7 +803,7 @@ final class ConversationQualityLog: @unchecked Sendable {
             let markerIDsStillOnDisk = cleanupCompletedDiscardMarkers()
             let compactableIDs = legacyDiscardedSegmentIDs.subtracting(
                 markerIDsStillOnDisk)
-            guard !compactableIDs.isEmpty else { return }
+            guard !compactableIDs.isEmpty else { return true }
             legacyDiscardedBaselineCount += compactableIDs.count
             legacyDiscardedSegmentIDs.subtract(compactableIDs)
             let compacted = try JSONEncoder().encode(ConversationQualityCheckpoint(
@@ -809,8 +817,10 @@ final class ConversationQualityLog: @unchecked Sendable {
             try persistData(compacted, summaryURL)
             try fileManager.setAttributes(
                 [.posixPermissions: 0o600], ofItemAtPath: summaryURL.path)
+            return true
         } catch {
             // The raw event remains the source of truth if its summary fails.
+            return false
         }
     }
 
