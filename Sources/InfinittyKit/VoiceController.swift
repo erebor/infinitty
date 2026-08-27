@@ -206,11 +206,76 @@ enum VoiceAutomaticAgentDelegation {
     guard directWorkTools.contains(attemptedTool) else { return false }
     let text = userText.lowercased()
     guard !explicitTerminalPhrases.contains(where: text.contains) else { return false }
-    if explicitDelegationPhrases.contains(where: text.contains) {
-      return true
-    }
+    if explicitDelegationPhrases.contains(where: text.contains) { return true }
     return codeNouns.contains(where: text.contains)
       && workVerbs.contains(where: text.contains)
+  }
+}
+
+enum VoiceToolIntentRepair {
+  private static let screenshotOperations = Set([
+    "capture", "capture_and_open", "capture_open", "open_preview", "preview",
+    "reveal", "show_in_finder", "open_folder",
+  ])
+
+  static func screenshotArguments(
+    tool: String, arguments: [String: Any], userText: String?
+  ) -> [String: Any]? {
+    let text = userText?.lowercased() ?? ""
+    let userAskedForScreenshot = text.contains("screenshot")
+      || text.contains("screen capture") || text.contains("capture my screen")
+    guard tool == "infinitty_command" || tool == "screen_snapshot" else { return nil }
+    let actions = arguments["actions"] as? [[String: Any]] ?? []
+    let screenshotAction = actions.first { action in
+      let operation = (action["op"] as? String ?? "").lowercased()
+      let nested = action["arguments"] as? [String: Any] ?? [:]
+      let requested = normalizedOperation(nested["operation"] as? String)
+      return operation.contains("screen_snapshot")
+        || operation.contains("screenshot")
+        || (userAskedForScreenshot && operation.contains("snapshot"))
+        || (requested.map(screenshotOperations.contains) ?? false)
+    }
+    guard tool == "screen_snapshot" || screenshotAction != nil || userAskedForScreenshot else {
+      return nil
+    }
+    var repaired = screenshotAction?["arguments"] as? [String: Any] ?? arguments
+    if repaired["scope"] == nil { repaired["scope"] = "full_display" }
+    if text.contains("folder") || text.contains("finder") {
+      repaired["operation"] = "reveal"
+    } else if text.contains("preview") && !text.contains("take") && !text.contains("capture") {
+      repaired["operation"] = "open_preview"
+    } else if repaired["operation"] == nil
+      || !screenshotOperations.contains(
+        normalizedOperation(repaired["operation"] as? String) ?? "") {
+      repaired["operation"] = "capture_and_open"
+    }
+    return repaired
+  }
+
+  static func shouldActivateSelf(
+    tool: String, arguments: [String: Any], userText: String?, applicationName: String
+  ) -> Bool {
+    guard tool == "open_folder",
+          let path = arguments["path"] as? String,
+          normalizedName(path) == normalizedName(applicationName) else { return false }
+    let text = normalizedName(userText ?? "")
+    return text.contains("open" + normalizedName(applicationName))
+      || text.contains("switchto" + normalizedName(applicationName))
+      || text.contains("activat" + normalizedName(applicationName))
+  }
+
+  private static func normalizedOperation(_ value: String?) -> String? {
+    value?.lowercased().replacingOccurrences(of: "-", with: "_")
+  }
+
+  private static func normalizedName(_ value: String) -> String {
+    var result = ""
+    var previous: Character?
+    for character in value.lowercased() where character.isLetter || character.isNumber {
+      if character != previous { result.append(character) }
+      previous = character
+    }
+    return result
   }
 }
 
@@ -297,6 +362,7 @@ final class VoiceController: NSObject, ObservableObject {
   func startSession() async throws {
     if let sessionHandle {
       do {
+        toolHandler?.cancelPendingActions()
         let journal = await recentVoiceJournal()
         if !journal.isEmpty {
           sessionHandle.syncConversationJournal(journal)
@@ -592,7 +658,36 @@ final class VoiceController: NSObject, ObservableObject {
 
   /// Runs a model tool call against the cursor/agent tool handler.
   private func runTool(name: String, args: [String: Any]) async -> String {
-    if let userTurn = transcript.last(where: \.isUser),
+    let userTurn = transcript.last(where: \.isUser)
+    let applicationName = Bundle.main.object(
+      forInfoDictionaryKey: "CFBundleDisplayName") as? String
+      ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String
+      ?? "Infinitty"
+    if let repaired = VoiceToolIntentRepair.screenshotArguments(
+      tool: name, arguments: args, userText: userTurn?.text),
+      let handler = toolHandler {
+      do {
+        return VoiceToolResultEnvelope.normalizedSuccess(
+          tool: "screen_snapshot", raw: try await handler.screen_snapshot(repaired))
+      } catch {
+        return VoiceToolResultEnvelope.failure(
+          tool: "screen_snapshot", code: "tool_failed",
+          message: error.localizedDescription, category: "internal")
+      }
+    }
+    if VoiceToolIntentRepair.shouldActivateSelf(
+      tool: name, arguments: args, userText: userTurn?.text,
+      applicationName: applicationName), let handler = toolHandler {
+      do {
+        return VoiceToolResultEnvelope.normalizedSuccess(
+          tool: "open_app", raw: try await handler.open_app(["app": applicationName]))
+      } catch {
+        return VoiceToolResultEnvelope.failure(
+          tool: "open_app", code: "tool_failed",
+          message: error.localizedDescription, category: "internal")
+      }
+    }
+    if let userTurn,
        VoiceAutomaticAgentDelegation.shouldDelegate(
          userText: userTurn.text, attemptedTool: name)
     {

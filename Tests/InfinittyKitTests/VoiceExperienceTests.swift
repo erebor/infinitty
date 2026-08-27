@@ -3,6 +3,90 @@ import XCTest
 @testable import InfinittyKit
 
 final class VoiceExperienceTests: XCTestCase {
+    func testRealtimeResponseGateGivesPushToTalkExclusiveForegroundOwnership() {
+        var gate = RealtimeResponseGate()
+        gate.startInitialInput()
+        XCTAssertFalse(gate.requestResponse())
+        XCTAssertTrue(gate.pendingResponseCreate)
+
+        XCTAssertTrue(gate.finishInput())
+        gate.responseCreated()
+        XCTAssertFalse(gate.suppressAssistantOutput)
+
+        XCTAssertTrue(gate.beginInput())
+        XCTAssertTrue(gate.suppressAssistantOutput)
+        XCTAssertFalse(gate.requestResponse())
+
+        let completionWhileListening = gate.responseDone()
+        XCTAssertTrue(completionWhileListening.superseded)
+        XCTAssertFalse(completionWhileListening.createPending)
+        XCTAssertTrue(gate.isCapturingInput)
+
+        XCTAssertTrue(gate.finishInput())
+        XCTAssertTrue(gate.responseCreateIsOutstanding)
+    }
+
+    func testRealtimeResponseGateWaitsForCancelledResponseBeforeReplacement() {
+        var gate = RealtimeResponseGate()
+        gate.startInitialInput()
+        XCTAssertTrue(gate.finishInput())
+        gate.responseCreated()
+
+        XCTAssertTrue(gate.beginInput())
+        XCTAssertFalse(gate.finishInput())
+        XCTAssertTrue(gate.pendingResponseCreate)
+
+        let completion = gate.responseDone()
+        XCTAssertTrue(completion.superseded)
+        XCTAssertTrue(completion.createPending)
+        XCTAssertTrue(gate.responseCreateIsOutstanding)
+    }
+
+    func testVoiceDelegationUsesTheParkedWorkerToolPath() {
+        XCTAssertTrue(VoiceAutomaticAgentDelegation.shouldDelegate(
+            userText: "fix the voice screenshot bug", attemptedTool: "execute_command"))
+        XCTAssertTrue(VoiceAutomaticAgentDelegation.shouldDelegate(
+            userText: "delegate this to an agent", attemptedTool: "execute_command"))
+        XCTAssertFalse(VoiceAutomaticAgentDelegation.shouldDelegate(
+            userText: "delegate this to an agent", attemptedTool: "point_at"))
+    }
+
+    func testVoiceRepairsMalformedScreenshotCommandsFromRealtimeModel() throws {
+        let repaired = try XCTUnwrap(VoiceToolIntentRepair.screenshotArguments(
+            tool: "infinitty_command",
+            arguments: [
+                "domain": "inspect",
+                "actions": [[
+                    "op": "app.snapshot",
+                    "arguments": ["scope": "full_display"],
+                ]],
+            ],
+            userText: "Take a screenshot of my entire screen and open it"))
+        XCTAssertEqual(repaired["operation"] as? String, "capture_and_open")
+        XCTAssertEqual(repaired["scope"] as? String, "full_display")
+
+        let reveal = try XCTUnwrap(VoiceToolIntentRepair.screenshotArguments(
+            tool: "infinitty_command",
+            arguments: [
+                "actions": [[
+                    "op": "system.screen_snapshot",
+                    "arguments": ["operation": "capture_and_open"],
+                ]],
+            ],
+            userText: "Open the folder in Finder where the screenshot is"))
+        XCTAssertEqual(reveal["operation"] as? String, "reveal")
+        XCTAssertEqual(reveal["scope"] as? String, "full_display")
+    }
+
+    func testVoiceRepairsOpenInfinityFolderMistakeToSelfActivation() {
+        XCTAssertTrue(VoiceToolIntentRepair.shouldActivateSelf(
+            tool: "open_folder", arguments: ["path": "infinitty"],
+            userText: "OpenInfinity.", applicationName: "Infinitty"))
+        XCTAssertFalse(VoiceToolIntentRepair.shouldActivateSelf(
+            tool: "open_folder", arguments: ["path": "Downloads"],
+            userText: "Open Downloads", applicationName: "Infinitty"))
+    }
+
     @MainActor
     func testFloatingCursorDefaultsOnAndHonorsOptOut() throws {
         let suite = "VoiceExperienceTests.\(UUID().uuidString)"

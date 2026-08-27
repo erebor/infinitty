@@ -385,6 +385,8 @@ final class VoicePermissionAndCursorTests: XCTestCase {
             scope: nil, question: "Point to the Apple menu"))
         XCTAssertTrue(VoiceScreenQueryPolicy.requestsFullDisplay(
             scope: nil, question: "Where is the macOS Dock?"))
+        XCTAssertTrue(VoiceScreenQueryPolicy.requestsFullDisplay(
+            scope: nil, question: "Look at the browser on my other screen behind Infinitty"))
         XCTAssertFalse(VoiceScreenQueryPolicy.requestsFullDisplay(
             scope: "active_window", question: "Where is the Apple menu?"))
     }
@@ -423,6 +425,75 @@ final class VoicePermissionAndCursorTests: XCTestCase {
         XCTAssertEqual(
             VoiceScreenArtifactStore(directoryURL: directory).latestURL,
             url)
+    }
+
+    @MainActor
+    func testTwoDisplayCapturePersistsExactImagesCompositeAndManifest() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = VoiceScreenArtifactStore(directoryURL: directory)
+        let captures = [
+            VoiceScreenCapture(
+                imageData: try testJPEG(color: .red),
+                window: VoiceComputerUseWindowInfo(
+                    id: 1, pid: 2, owner: "Screen 1 of 2", name: "left",
+                    quartzBounds: CGRect(x: -1920, y: 0, width: 1920, height: 1080)),
+                pixelSize: CGSize(width: 20, height: 10)),
+            VoiceScreenCapture(
+                imageData: try testJPEG(color: .blue),
+                window: VoiceComputerUseWindowInfo(
+                    id: 2, pid: 2, owner: "Screen 2 of 2", name: "right",
+                    quartzBounds: CGRect(x: 0, y: 0, width: 2560, height: 1440)),
+                pixelSize: CGSize(width: 20, height: 10)),
+        ]
+
+        let combinedURL = try store.save(captures)
+
+        XCTAssertNotNil(NSImage(contentsOf: combinedURL))
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: directory.appendingPathComponent("Latest Screen 1.jpg").path))
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: directory.appendingPathComponent("Latest Screen 2.jpg").path))
+        let manifestData = try Data(contentsOf: directory.appendingPathComponent(
+            "Latest Screen.json"))
+        let manifest = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: manifestData) as? [String: Any])
+        let displays = try XCTUnwrap(manifest["displays"] as? [[String: Any]])
+        XCTAssertEqual(displays.count, 2)
+        XCTAssertEqual(displays[0]["file"] as? String, "Latest Screen 1.jpg")
+        XCTAssertEqual(displays[1]["file"] as? String, "Latest Screen 2.jpg")
+    }
+
+    func testScreenPixelCoordinatesMapThroughTheSelectedDisplayFrame() {
+        let capture = VoiceScreenCapture(
+            imageData: Data(),
+            window: VoiceComputerUseWindowInfo(
+                id: 2, pid: 2, owner: "Screen 2", name: "left",
+                quartzBounds: CGRect(x: -1920, y: 120, width: 1920, height: 1080)),
+            pixelSize: CGSize(width: 960, height: 540))
+
+        let target = capture.quartzTarget(
+            pixelRect: CGRect(x: 480, y: 270, width: 96, height: 54),
+            label: "Code")
+
+        XCTAssertEqual(target.quartzRect.origin.x, -960, accuracy: 0.001)
+        XCTAssertEqual(target.quartzRect.origin.y, 660, accuracy: 0.001)
+        XCTAssertEqual(target.quartzRect.width, 192, accuracy: 0.001)
+        XCTAssertEqual(target.quartzRect.height, 108, accuracy: 0.001)
+    }
+
+    @MainActor
+    private func testJPEG(color: NSColor) throws -> Data {
+        let image = NSImage(size: NSSize(width: 20, height: 10))
+        image.lockFocus()
+        color.setFill()
+        NSRect(x: 0, y: 0, width: 20, height: 10).fill()
+        image.unlockFocus()
+        let tiff = try XCTUnwrap(image.tiffRepresentation)
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: tiff))
+        return try XCTUnwrap(bitmap.representation(
+            using: .jpeg, properties: [.compressionFactor: 0.9]))
     }
 
     func testActiveWindowCapturePrefersExactWindowAndFallsBackOnlyToSameProcess() {

@@ -50,7 +50,7 @@ final class FloatingCursorToolHandler: NSObject {
       return "Error: A visible target is required"
     }
 
-    if NSApp.isActive,
+    if NSApp.isActive, !computerUse.hasFreshScreenCapture,
        let element = elementDetector?.detectElementByDescription(target) {
       guard FloatingCursorIntegration.point(
         atOverlayRect: element.bounds, caption: caption ?? target) else {
@@ -100,7 +100,7 @@ final class FloatingCursorToolHandler: NSObject {
     guard !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
       return "Error: A visible target, rectangle, or at least two points are required"
     }
-    if NSApp.isActive,
+    if NSApp.isActive, !computerUse.hasFreshScreenCapture,
        let element = elementDetector?.detectElementByDescription(target) {
       try FloatingCursorIntegration.annotate(
         overlayRect: element.bounds, shape: shapeStr, caption: caption)
@@ -119,6 +119,7 @@ final class FloatingCursorToolHandler: NSObject {
       scope: args["scope"] as? String, question: question)
     var result = try await computerUse.screenContext(
       question: question,
+      scope: fullDisplay ? .fullDisplay : .activeWindow,
       allowFullDisplayCloudAnalysis: fullDisplay)
     if let selection = onGetContext?()?.selectedText?.trimmingCharacters(
       in: .whitespacesAndNewlines), !selection.isEmpty {
@@ -138,12 +139,12 @@ final class FloatingCursorToolHandler: NSObject {
     switch operation {
     case "capture":
       let url = try await computerUse.captureScreenshot(scope: scope)
-      return "Captured the \(fullDisplay ? "full display" : "active window") at \(url.path)"
+      return "Captured the \(fullDisplay ? "full display" : "active window") at \(url.path). \(computerUse.latestCaptureArtifactDescription())"
     case "show", "capture_and_open", "capture_open":
       _ = try await computerUse.captureScreenshot(scope: scope)
       let url = try await computerUse.openLatestScreenshotInPreview(
         captureIfMissing: false, captureScope: scope)
-      return "Captured and opened the screenshot in Preview at \(url.path)"
+      return "Captured and opened the screenshot in Preview at \(url.path). \(computerUse.latestCaptureArtifactDescription())"
     case "open", "open_preview", "preview":
       let url = try await computerUse.openLatestScreenshotInPreview(
         captureIfMissing: true, captureScope: scope)
@@ -500,7 +501,7 @@ final class FloatingCursorToolHandler: NSObject {
 
     print("[VoiceTools] click_element: \(target)")
 
-    if NSApp.isActive,
+    if NSApp.isActive, !computerUse.hasFreshScreenCapture,
        let detector = elementDetector,
        let element = detector.detectElementByDescription(target),
        let view = detector.view(matching: target) {
@@ -722,6 +723,7 @@ protocol ElementDetectorProtocol {
 // Simple implementation for now (expanded in Phase 3)
 @MainActor
 class ElementDetector: NSObject, ElementDetectorProtocol {
+  private static let minimumSemanticMatchScore = 0.75
   private weak var appWindow: NSWindow?
 
   init(window: NSWindow? = nil) {
@@ -730,7 +732,8 @@ class ElementDetector: NSObject, ElementDetectorProtocol {
   }
 
   func detectElementByDescription(_ description: String) -> DetectedElement? {
-    guard let match = CursorViewScanner.bestMatch(for: description, in: searchWindow) else {
+    guard let match = CursorViewScanner.bestMatch(for: description, in: searchWindow),
+          match.score >= Self.minimumSemanticMatchScore else {
       print("[ElementDetector] no match for: \(description)")
       return nil
     }
@@ -753,7 +756,9 @@ class ElementDetector: NSObject, ElementDetectorProtocol {
 
   /// The live view behind a spoken description, so `click` can act on it.
   func view(matching description: String) -> NSView? {
-    CursorViewScanner.bestMatch(for: description, in: searchWindow)?.candidate.view
+    guard let match = CursorViewScanner.bestMatch(for: description, in: searchWindow),
+          match.score >= Self.minimumSemanticMatchScore else { return nil }
+    return match.candidate.view
   }
 
   /// Scan the window this detector was built for, or whatever is frontmost.

@@ -28,6 +28,70 @@ private final class VoiceToolTaskBox: @unchecked Sendable {
   }
 }
 
+/// Serializes the single foreground Realtime response around push-to-talk
+/// barge-in. Kept as a value type so the ownership rules are unit-testable
+/// without a microphone or WebSocket.
+struct RealtimeResponseGate: Equatable {
+  private(set) var isCapturingInput = false
+  private(set) var responseIsActive = false
+  private(set) var responseCreateIsOutstanding = false
+  private(set) var pendingResponseCreate = false
+  private(set) var cancellingResponseForBargeIn = false
+  private(set) var suppressAssistantOutput = false
+
+  mutating func startInitialInput() {
+    isCapturingInput = true
+    suppressAssistantOutput = true
+  }
+
+  /// Returns whether the caller must send `response.cancel`.
+  mutating func beginInput() -> Bool {
+    isCapturingInput = true
+    suppressAssistantOutput = true
+    pendingResponseCreate = false
+    guard responseIsActive || responseCreateIsOutstanding else { return false }
+    cancellingResponseForBargeIn = true
+    return true
+  }
+
+  /// Returns whether the caller may send `response.create` now.
+  mutating func finishInput() -> Bool {
+    isCapturingInput = false
+    return requestResponse()
+  }
+
+  mutating func requestResponse() -> Bool {
+    guard !isCapturingInput, !responseIsActive,
+          !responseCreateIsOutstanding, !cancellingResponseForBargeIn else {
+      pendingResponseCreate = true
+      return false
+    }
+    pendingResponseCreate = false
+    responseCreateIsOutstanding = true
+    return true
+  }
+
+  mutating func responseCreated() {
+    responseCreateIsOutstanding = false
+    responseIsActive = true
+    if !cancellingResponseForBargeIn && !isCapturingInput {
+      suppressAssistantOutput = false
+    }
+  }
+
+  /// Returns whether the completed response was superseded and whether a
+  /// queued response can now be created.
+  mutating func responseDone() -> (superseded: Bool, createPending: Bool) {
+    let superseded = cancellingResponseForBargeIn || isCapturingInput
+    responseIsActive = false
+    responseCreateIsOutstanding = false
+    cancellingResponseForBargeIn = false
+    let hadPendingResponse = pendingResponseCreate
+    let createPending = hadPendingResponse ? requestResponse() : false
+    return (superseded, createPending)
+  }
+}
+
 /// A live speech-to-speech session over the OpenAI Realtime wire protocol.
 ///
 /// Both providers we support speak the same protocol, so this one client drives
@@ -85,6 +149,7 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
   private var didNotifyStopped = false
   private var isFinishingInput = false
   private var shouldStopAfterResponse = false
+  private var responseGate = RealtimeResponseGate()
   private var handledCallIds = Set<String>()
   private let toolTasksLock = NSLock()
   private var toolTasks: [String: VoiceToolTaskBox] = [:]
@@ -129,6 +194,7 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
     sendSessionUpdate()
 
     try startAudio()
+    queue.sync { responseGate.startInitialInput() }
   }
 
   func stop() {
@@ -171,8 +237,19 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
     shouldStopAfterResponse = false
     micAppendCount = 0
     micByteCount = 0
-    sendJSON(["type": "input_audio_buffer.clear"])
+    // OpenClicky-style barge-in: key-down owns the conversation immediately.
+    // Stop local speech synchronously, cancel every foreground tool from the
+    // superseded turn, then cancel the server response before fresh mic bytes
+    // can be appended. Explicitly parked agents are independent of these tool
+    // tasks and continue through VoiceAgentDockStore.
     flushPlayback()
+    cancelToolTasks(acceptingNewTasks: true)
+    queue.sync { [self] in
+      if responseGate.beginInput() {
+        sendJSONLocked(["type": "response.cancel"])
+      }
+      sendJSONLocked(["type": "input_audio_buffer.clear"])
+    }
     try startRecordingInput()
     print("[Voice] push-to-talk begin existing session")
   }
@@ -194,7 +271,9 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
       shouldStopAfterResponse = false
       print("[Voice] push-to-talk release commit micAppends=\(micAppendCount) micBytes=\(micByteCount)")
       sendJSONLocked(["type": "input_audio_buffer.commit"])
-      sendJSONLocked(["type": "response.create"])
+      if responseGate.finishInput() {
+        sendResponseCreateLocked()
+      }
     }
   }
 
@@ -236,7 +315,7 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
         "content": [["type": "input_text", "text": text]],
       ],
     ])
-    sendJSON(["type": "response.create"])
+    requestResponse()
   }
 
   /// Injects a text turn and asks for a spoken reply. Also the self-test path:
@@ -250,7 +329,24 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
         "content": [["type": "input_text", "text": text]],
       ],
     ])
-    sendJSON(["type": "response.create"])
+    requestResponse()
+  }
+
+  private func requestResponse() {
+    queue.async { [self] in requestResponseLocked() }
+  }
+
+  /// Realtime accepts only one active response. Tool completion and a new
+  /// input turn can otherwise race and produce
+  /// `conversation_already_has_active_response`.
+  private func requestResponseLocked() {
+    guard !isStopped else { return }
+    guard responseGate.requestResponse() else { return }
+    sendResponseCreateLocked()
+  }
+
+  private func sendResponseCreateLocked() {
+    sendJSONLocked(["type": "response.create"])
   }
 
   // MARK: - Session configuration
@@ -418,6 +514,7 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
     // Assistant audio. GA calls it response.output_audio.delta; the beta
     // protocol (and some xAI builds) use response.audio.delta.
     case "response.output_audio.delta", "response.audio.delta":
+      guard !responseGate.suppressAssistantOutput else { break }
       if let b64 = event["delta"] as? String, let pcm = Data(base64Encoded: b64) {
         playbackDeltaCount += 1
         playbackByteCount += pcm.count
@@ -430,6 +527,7 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
       }
 
     case "response.output_audio_transcript.delta", "response.audio_transcript.delta":
+      guard !responseGate.suppressAssistantOutput else { break }
       if let delta = event["delta"] as? String {
         assistantTranscript += delta
         if assistantTranscript.count == delta.count || assistantTranscript.count % 80 < delta.count {
@@ -438,6 +536,10 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
       }
 
     case "response.output_audio_transcript.done", "response.audio_transcript.done":
+      guard !responseGate.suppressAssistantOutput else {
+        assistantTranscript = ""
+        break
+      }
       let final = (event["transcript"] as? String) ?? assistantTranscript
       assistantTranscript = ""
       print("[Voice] assistant transcript done empty=\(final.isEmpty) text=\(snippet(final, limit: 240))")
@@ -455,22 +557,27 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
       print("[Voice] user transcription failed \(snippet(text))")
 
     case "response.function_call_arguments.done":
+      guard !responseGate.suppressAssistantOutput,
+            !responseGate.isCapturingInput else { break }
       let callId = event["call_id"] as? String ?? ""
       let name = event["name"] as? String ?? ""
       let argsJSON = event["arguments"] as? String ?? "{}"
       acceptToolCall(callId: callId, name: name, argumentsJSON: argsJSON)
 
     case "response.created":
+      responseGate.responseCreated()
       playbackDeltaCount = 0
       playbackByteCount = 0
-      onActivity?("Speaking…")
+      onActivity?(responseGate.isCapturingInput ? "Listening…" : "Speaking…")
 
     case "response.done":
+      let completion = responseGate.responseDone()
       print("[Voice] response.done audioDeltas=\(playbackDeltaCount) audioBytes=\(playbackByteCount) transcriptChars=\(assistantTranscript.count)")
-      onActivity?(nil)
+      onActivity?(responseGate.isCapturingInput ? "Listening…" : nil)
       var startedTool = false
       // Some builds only report the call in the finished response.
-      if let response = event["response"] as? [String: Any],
+      if !completion.superseded,
+        let response = event["response"] as? [String: Any],
         let output = response["output"] as? [[String: Any]]
       {
         for item in output where item["type"] as? String == "function_call" {
@@ -480,6 +587,13 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
           let argsJSON = item["arguments"] as? String ?? "{}"
           acceptToolCall(callId: callId, name: name, argumentsJSON: argsJSON)
         }
+      }
+      if completion.createPending {
+        sendResponseCreateLocked()
+        break
+      }
+      if responseGate.isCapturingInput {
+        break
       }
       if !startedTool {
         isFinishingInput = false
@@ -555,7 +669,7 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
           "output": output,
         ],
       ])
-      self.sendJSON(["type": "response.create"])
+      self.requestResponse()
     }
     taskBox.install(task)
   }
@@ -577,9 +691,9 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
     toolTasksLock.unlock()
   }
 
-  private func cancelToolTasks() {
+  private func cancelToolTasks(acceptingNewTasks: Bool = false) {
     toolTasksLock.lock()
-    acceptsToolTasks = false
+    acceptsToolTasks = acceptingNewTasks
     let tasks = Array(toolTasks.values)
     toolTasks.removeAll()
     toolTasksLock.unlock()
