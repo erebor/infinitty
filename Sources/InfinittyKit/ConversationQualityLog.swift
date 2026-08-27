@@ -489,6 +489,7 @@ final class ConversationQualityLog: @unchecked Sendable {
                 }
                 processedBytes[url.lastPathComponent] = finalOffset
                 checkpointReplacementIdentityIfNeeded(for: url)
+                guard persistCheckpoint() else { return }
                 enforceRetention()
                 persistCheckpoint()
             }

@@ -1327,14 +1327,22 @@ final class ConversationQualityLogTests: XCTestCase {
         var openNumber = 0
         var replacementInjected = false
         var replacementCheckpointWrites = 0
+        var finalCheckpointFailed = false
         let failedFinalCheckpoint = expectation(
             description: "final checkpoint write failed")
         let log = ConversationQualityLog(
-            directoryURL: directory,
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 1_024,
             persistData: { data, url in
                 if replacementInjected {
                     replacementCheckpointWrites += 1
-                    if replacementCheckpointWrites == 2 {
+                    let object = try? JSONSerialization.jsonObject(
+                        with: data) as? [String: Any]
+                    let discardedIDs = object?[
+                        "legacyDiscardedSegmentIDs"] as? [String]
+                    if discardedIDs?.isEmpty == false,
+                       !finalCheckpointFailed {
+                        finalCheckpointFailed = true
                         failedFinalCheckpoint.fulfill()
                         throw CocoaError(.fileWriteNoPermission)
                     }
@@ -1366,13 +1374,17 @@ final class ConversationQualityLogTests: XCTestCase {
             conversationID: "main", surface: "chat", role: "You",
             text: "local", timestamp: timestamp)
         wait(for: [failedFinalCheckpoint], timeout: 2)
-        XCTAssertEqual(replacementCheckpointWrites, 2)
+        XCTAssertEqual(replacementCheckpointWrites, 3)
 
-        let restarted = ConversationQualityLog(directoryURL: directory)
+        let restarted = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 1_024)
         XCTAssertEqual(restarted.summary().eventCount, 2)
-        XCTAssertEqual(restarted.legacyUnresolvedSegmentCount(), 1)
+        XCTAssertEqual(restarted.legacyDiscardedSegmentCountValue(), 1)
         XCTAssertEqual(
-            ConversationQualityLog(directoryURL: directory).summary().eventCount,
+            ConversationQualityLog(
+                directoryURL: directory, maximumFileBytes: 1_024,
+                maximumTotalBytes: 1_024).summary().eventCount,
             2)
     }
 
