@@ -114,6 +114,59 @@ final class ConversationQualityLogTests: XCTestCase {
         XCTAssertEqual(restarted.summary().messageCount, 2)
     }
 
+    func testRecoveryCheckpointsValidTailBeforeDestructiveRetention() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
+        let seed = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 8_192)
+        for index in 0..<3 {
+            seed.recordMessage(
+                conversationID: "seed", surface: "chat", role: "You",
+                text: "seed \(index) " + String(repeating: "s", count: 600),
+                timestamp: timestamp)
+        }
+        XCTAssertEqual(seed.summary().eventCount, 3)
+
+        let files = try FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "jsonl" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        let oldest = try XCTUnwrap(files.first)
+        let tail = ConversationQualityEvent(
+            timestamp: timestamp, conversationID: "external", surface: "chat",
+            kind: "message", role: "You", text: "uncheckpointed tail",
+            tool: nil, toolPhase: nil, toolSucceeded: nil,
+            toolErrorCode: nil, argumentKeys: nil, signals: [])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var tailData = try encoder.encode(tail)
+        tailData.append(0x0A)
+        let handle = try FileHandle(forWritingTo: oldest)
+        _ = try handle.seekToEnd()
+        try handle.write(contentsOf: tailData)
+        try handle.close()
+
+        let interrupted = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 1_024,
+            persistData: { _, _ in throw CocoaError(.fileWriteNoPermission) })
+        XCTAssertEqual(interrupted.summary().eventCount, 4)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: oldest.path))
+
+        let restarted = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 1_024)
+        XCTAssertEqual(restarted.summary().eventCount, 4)
+        XCTAssertEqual(
+            ConversationQualityLog(
+                directoryURL: directory, maximumFileBytes: 1_024,
+                maximumTotalBytes: 1_024).summary().eventCount,
+            4)
+    }
+
     func testSingleOversizedMessageIsTruncatedWithinRetentionBounds() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -1701,7 +1754,7 @@ final class ConversationQualityLogTests: XCTestCase {
             atPath: directory.appendingPathComponent(pendingName).path))
     }
 
-    func testMissingCheckpointReceiptPreservesMalformedSameNameReplacement() throws {
+    func testFailedCheckpointDefersDiscardAndPreservesMalformedReplacement() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -1724,7 +1777,8 @@ final class ConversationQualityLogTests: XCTestCase {
             directoryURL: directory, maximumFileBytes: 1_024,
             maximumTotalBytes: 1_024,
             persistData: { _, _ in throw CocoaError(.fileWriteNoPermission) })
-        XCTAssertEqual(interrupted.legacyDiscardedSegmentCountValue(), 1)
+        XCTAssertEqual(interrupted.legacyDiscardedSegmentCountValue(), 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: segmentURL.path))
         try Data("malformed replacement\n".utf8).write(to: segmentURL)
         try FileManager.default.setAttributes(
             [.creationDate: checkpointDate.addingTimeInterval(2),
@@ -1735,7 +1789,7 @@ final class ConversationQualityLogTests: XCTestCase {
             directoryURL: directory, maximumFileBytes: 1_024,
             maximumTotalBytes: 1_024)
         XCTAssertEqual(restarted.summary().eventCount, 1)
-        XCTAssertEqual(restarted.legacyDiscardedSegmentCountValue(), 1)
+        XCTAssertEqual(restarted.legacyDiscardedSegmentCountValue(), 0)
         XCTAssertEqual(restarted.legacyUnresolvedSegmentCount(), 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: segmentURL.path))
     }
@@ -1838,7 +1892,7 @@ final class ConversationQualityLogTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: reusedURL.path))
     }
 
-    func testDiscardMarkerSurvivesMissingCheckpoint() throws {
+    func testFailedRecoveryCheckpointDefersDiscardUntilDurableRestart() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -1864,8 +1918,11 @@ final class ConversationQualityLogTests: XCTestCase {
             maximumTotalBytes: 1_024,
             persistData: { _, _ in throw CocoaError(.fileWriteNoPermission) })
         _ = migrated.summary()
-        let discarded = migrated.legacyDiscardedSegmentCountValue()
-        XCTAssertGreaterThan(discarded, 0)
+        XCTAssertEqual(migrated.legacyDiscardedSegmentCountValue(), 0)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil).filter {
+                $0.pathExtension == "jsonl"
+            }.count, 4)
 
         let reusedURL = directory.appendingPathComponent("2026-07-10.jsonl")
         let reusedEvent = ConversationQualityEvent(
@@ -1886,9 +1943,16 @@ final class ConversationQualityLogTests: XCTestCase {
         let restarted = ConversationQualityLog(
             directoryURL: directory, maximumFileBytes: 1_024,
             maximumTotalBytes: 1_024)
-        XCTAssertEqual(restarted.legacyDiscardedSegmentCountValue(), discarded)
+        let discarded = restarted.legacyDiscardedSegmentCountValue()
+        XCTAssertGreaterThan(discarded, 0)
         XCTAssertTrue(FileManager.default.fileExists(atPath: reusedURL.path))
         XCTAssertEqual(restarted.summary().eventCount, 2)
+        XCTAssertEqual(
+            ConversationQualityLog(
+                directoryURL: directory, maximumFileBytes: 1_024,
+                maximumTotalBytes: 1_024)
+                .legacyDiscardedSegmentCountValue(),
+            discarded)
         let markerDirectory = directory.appendingPathComponent(
             "LegacyDiscardMarkers", isDirectory: true)
         XCTAssertFalse(FileManager.default.fileExists(atPath: markerDirectory.path))

@@ -458,8 +458,7 @@ final class ConversationQualityLog: @unchecked Sendable {
                     try candidateHandle.close()
                 }
                 guard let url = selectedURL, let handle = selectedHandle else {
-                    enforceRetention()
-                    persistCheckpoint()
+                    if enforceRetention() { persistCheckpoint() }
                     return
                 }
                 defer { try? handle.close() }
@@ -490,8 +489,7 @@ final class ConversationQualityLog: @unchecked Sendable {
                 processedBytes[url.lastPathComponent] = finalOffset
                 checkpointReplacementIdentityIfNeeded(for: url)
                 guard persistCheckpoint() else { return }
-                enforceRetention()
-                persistCheckpoint()
+                if enforceRetention() { persistCheckpoint() }
             }
         } catch {
             // Diagnostics must never break or leak into the user's conversation.
@@ -550,8 +548,8 @@ final class ConversationQualityLog: @unchecked Sendable {
         }
         reconcileDiscardMarkers()
         replayUncheckpointedEvents()
-        enforceRetention()
-        persistCheckpoint()
+        guard persistCheckpoint() else { return }
+        if enforceRetention() { persistCheckpoint() }
     }
 
     private func withDirectoryLock<T>(_ body: () throws -> T) throws -> T {
@@ -1133,7 +1131,14 @@ final class ConversationQualityLog: @unchecked Sendable {
         return remaining
     }
 
-    private func enforceRetention() {
+    @discardableResult
+    private func enforceRetention() -> Bool {
+        let priorProcessedBytes = processedBytes
+        let priorUnresolvedSegments = legacyUnresolvedSegments
+        let priorDiscardedBaselineCount = legacyDiscardedBaselineCount
+        let priorDiscardedSegmentIDs = legacyDiscardedSegmentIDs
+        let priorReplacementIdentities =
+            legacyCheckpointedReplacementIdentities
         reconcileDiscardMarkers()
         let pendingEvidenceBytes = ((try? fileManager.contentsOfDirectory(
             at: discardMarkerDirectoryURL,
@@ -1193,6 +1198,12 @@ final class ConversationQualityLog: @unchecked Sendable {
             legacyCheckpointedReplacementIdentities.removeValue(
                 forKey: expired.lastPathComponent)
         }
+        return processedBytes != priorProcessedBytes
+            || legacyUnresolvedSegments != priorUnresolvedSegments
+            || legacyDiscardedBaselineCount != priorDiscardedBaselineCount
+            || legacyDiscardedSegmentIDs != priorDiscardedSegmentIDs
+            || legacyCheckpointedReplacementIdentities
+                != priorReplacementIdentities
     }
 
     private func fileIdentity(at url: URL) -> String? {
