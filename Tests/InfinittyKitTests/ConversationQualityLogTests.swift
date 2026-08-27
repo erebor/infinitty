@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import InfinittyKit
@@ -686,6 +687,48 @@ final class ConversationQualityLogTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: segmentURL.path))
     }
 
+    func testDelayedEvidenceDeletionDoesNotReplayCheckpointedReplacement() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        let summaryURL = directory.appendingPathComponent("quality-summary.json")
+        try JSONEncoder().encode(ConversationQualitySummary(
+            eventCount: 1, messageCount: 1, toolCallCount: 0,
+            failedToolCallCount: 0, signalCounts: [:], toolFailureCounts: [:]))
+            .write(to: summaryURL)
+        let checkpointDate = try XCTUnwrap(summaryURL.resourceValues(
+            forKeys: [.contentModificationDateKey]).contentModificationDate)
+        let segmentURL = directory.appendingPathComponent("2026-04-04.jsonl")
+        try Data(repeating: 0x78, count: 300).write(to: segmentURL)
+        try FileManager.default.setAttributes(
+            [.creationDate: checkpointDate.addingTimeInterval(1),
+             .modificationDate: checkpointDate.addingTimeInterval(1)],
+            ofItemAtPath: segmentURL.path)
+        var allowEvidenceRemoval = false
+        let log = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 1_024,
+            removeData: { url in
+                if url.pathExtension == "evidence", !allowEvidenceRemoval {
+                    throw CocoaError(.fileWriteNoPermission)
+                }
+                try FileManager.default.removeItem(at: url)
+            })
+        XCTAssertEqual(log.summary().eventCount, 1)
+        let replacementDate = try XCTUnwrap(
+            ISO8601DateFormatter().date(from: "2026-04-04T12:00:00Z"))
+        log.recordMessage(
+            conversationID: "live", surface: "chat", role: "You",
+            text: "checkpointed replacement", timestamp: replacementDate)
+        XCTAssertEqual(log.summary().eventCount, 2)
+
+        allowEvidenceRemoval = true
+        XCTAssertEqual(log.summary().eventCount, 2)
+        XCTAssertEqual(log.legacyUnresolvedSegmentCount(), 0)
+    }
+
     func testEqualLengthExternalReplacementRemainsUnresolvedDuringLiveRecovery() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -806,6 +849,53 @@ final class ConversationQualityLogTests: XCTestCase {
             directoryURL: directory, maximumFileBytes: 1_024 * 1_024,
             maximumTotalBytes: 2 * 1_024 * 1_024)
         XCTAssertEqual(restarted.summary().eventCount, 200)
+    }
+
+    func testAppendDescriptorDoesNotOverwriteAWriterAfterSeek() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
+        let externalEvent = ConversationQualityEvent(
+            timestamp: timestamp, conversationID: "external", surface: "chat",
+            kind: "message", role: "You", text: "external append", tool: nil,
+            toolPhase: nil, toolSucceeded: nil, toolErrorCode: nil,
+            argumentKeys: nil, signals: [])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var externalData = try encoder.encode(externalEvent)
+        externalData.append(0x0A)
+        var injected = false
+        let log = ConversationQualityLog(
+            directoryURL: directory,
+            beforeDataFileAppend: { url in
+                guard !injected else { return }
+                injected = true
+                guard let handle = try? FileHandle(forWritingTo: url) else {
+                    return
+                }
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: externalData)
+            })
+        log.recordMessage(
+            conversationID: "main", surface: "chat", role: "You",
+            text: "main append", timestamp: timestamp)
+        _ = log.summary()
+
+        let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil).first {
+                $0.pathExtension == "jsonl"
+            })
+        let lines = try Data(contentsOf: file).split(separator: 0x0A)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let events = try lines.map {
+            try decoder.decode(ConversationQualityEvent.self, from: Data($0))
+        }
+        XCTAssertEqual(
+            Set(events.compactMap(\.text)),
+            Set(["external append", "main append"]))
     }
 
     func testConcurrentSelectionHonorsFileAndTotalRetentionCaps() throws {
@@ -1217,5 +1307,48 @@ final class ConversationQualityLogTests: XCTestCase {
         XCTAssertFalse(raw.contains("The private message body"))
         XCTAssertNil(result["log_directory"])
         XCTAssertFalse(raw.contains(directory.path))
+    }
+
+    @MainActor
+    func testConversationQualityToolDoesNotBlockMainActorDuringLogContention() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        let lockURL = directory.appendingPathComponent(".quality.lock")
+        var descriptor = Darwin.open(
+            lockURL.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW,
+            mode_t(0o600))
+        XCTAssertGreaterThanOrEqual(descriptor, 0)
+        guard descriptor >= 0 else { return }
+        XCTAssertEqual(flock(descriptor, LOCK_EX), 0)
+        defer {
+            if descriptor >= 0 {
+                _ = flock(descriptor, LOCK_UN)
+                Darwin.close(descriptor)
+            }
+        }
+
+        let handler = FloatingCursorToolHandler(
+            conversationQualityLog: ConversationQualityLog(
+                directoryURL: directory))
+        let started = expectation(description: "quality request started")
+        let response = Task { @MainActor in
+            started.fulfill()
+            return try await handler.conversation_quality([:])
+        }
+        await fulfillment(of: [started], timeout: 1)
+
+        let mainActorAdvanced = expectation(
+            description: "main actor remains responsive")
+        Task { @MainActor in mainActorAdvanced.fulfill() }
+        await fulfillment(of: [mainActorAdvanced], timeout: 1)
+
+        XCTAssertEqual(flock(descriptor, LOCK_UN), 0)
+        Darwin.close(descriptor)
+        descriptor = -1
+        let raw = try await response.value
+        XCTAssertTrue(raw.contains(#""ok":true"#))
     }
 }

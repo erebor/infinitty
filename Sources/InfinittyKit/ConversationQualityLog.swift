@@ -25,6 +25,12 @@ struct ConversationQualitySummary: Codable, Equatable {
     let toolFailureCounts: [String: Int]
 }
 
+struct ConversationQualitySnapshot: Equatable {
+    let summary: ConversationQualitySummary
+    let legacyUnresolvedSegmentCount: Int
+    let legacyDiscardedSegmentCount: Int
+}
+
 private struct ConversationQualityCheckpoint: Codable {
     let summary: ConversationQualitySummary
     let processedBytes: [String: Int]
@@ -112,12 +118,14 @@ final class ConversationQualityLog: @unchecked Sendable {
     private let persistData: (Data, URL) throws -> Void
     private let removeMarkerData: (URL) throws -> Void
     private let beforeDataFileOpen: ((URL) -> Void)?
+    private let beforeDataFileAppend: ((URL) -> Void)?
     private let readFileIdentity: ((URL) -> String?)?
     private var previousAssistantText: [String: String] = [:]
     private var conversationRecency: [String: UInt64] = [:]
     private var conversationClock: UInt64 = 0
     private var aggregateLoaded = false
     private var isInitialRecovery = false
+    private var hasCompletedInitialRecovery = false
     private var loadedBareLegacySummary = false
     private var aggregateEventCount = 0
     private var aggregateMessageCount = 0
@@ -142,6 +150,7 @@ final class ConversationQualityLog: @unchecked Sendable {
         persistData: ((Data, URL) throws -> Void)? = nil,
         removeMarkerData: ((URL) throws -> Void)? = nil,
         beforeDataFileOpen: ((URL) -> Void)? = nil,
+        beforeDataFileAppend: ((URL) -> Void)? = nil,
         readFileIdentity: ((URL) -> String?)? = nil
     ) {
         self.fileManager = fileManager
@@ -165,6 +174,7 @@ final class ConversationQualityLog: @unchecked Sendable {
         self.removeMarkerData = removeMarkerData
             ?? { try fileManager.removeItem(at: $0) }
         self.beforeDataFileOpen = beforeDataFileOpen
+        self.beforeDataFileAppend = beforeDataFileAppend
         self.readFileIdentity = readFileIdentity
         self.ioQueue = DispatchQueue(
             label: "com.jasonkneen.infinitty.conversation-quality",
@@ -258,20 +268,27 @@ final class ConversationQualityLog: @unchecked Sendable {
     }
 
     func summaryAsync() async -> ConversationQualitySummary {
+        await snapshotAsync().summary
+    }
+
+    func snapshotAsync() async -> ConversationQualitySnapshot {
         await withCheckedContinuation { continuation in
             ioQueue.async { [weak self] in
                 guard let self else {
-                    continuation.resume(returning: ConversationQualitySummary(
-                        eventCount: 0, messageCount: 0, toolCallCount: 0,
-                        failedToolCallCount: 0, signalCounts: [:],
-                        toolFailureCounts: [:]))
+                    continuation.resume(returning: ConversationQualitySnapshot(
+                        summary: ConversationQualitySummary(
+                            eventCount: 0, messageCount: 0, toolCallCount: 0,
+                            failedToolCallCount: 0, signalCounts: [:],
+                            toolFailureCounts: [:]),
+                        legacyUnresolvedSegmentCount: 0,
+                        legacyDiscardedSegmentCount: 0))
                     return
                 }
-                let summary = (try? self.withDirectoryLock {
+                let snapshot = (try? self.withDirectoryLock {
                     self.refreshAggregateLocked()
-                    return self.aggregateSummary()
-                }) ?? self.aggregateSummary()
-                continuation.resume(returning: summary)
+                    return self.aggregateSnapshot()
+                }) ?? self.aggregateSnapshot()
+                continuation.resume(returning: snapshot)
             }
         }
     }
@@ -325,6 +342,7 @@ final class ConversationQualityLog: @unchecked Sendable {
                 let handle = opened.handle
                 defer { try? handle.close() }
                 try handle.seekToEnd()
+                beforeDataFileAppend?(url)
                 try handle.write(contentsOf: data)
                 applyToAggregate(storedEvent)
                 processedBytes[url.lastPathComponent] = Int(handle.offsetInFile)
@@ -359,8 +377,11 @@ final class ConversationQualityLog: @unchecked Sendable {
     private func loadAggregateFromDiskLocked() {
         guard !aggregateLoaded else { return }
         aggregateLoaded = true
-        isInitialRecovery = true
-        defer { isInitialRecovery = false }
+        isInitialRecovery = !hasCompletedInitialRecovery
+        defer {
+            isInitialRecovery = false
+            hasCompletedInitialRecovery = true
+        }
         if let data = try? Data(contentsOf: summaryURL),
            let checkpoint = try? JSONDecoder().decode(
             ConversationQualityCheckpoint.self, from: data) {
@@ -398,13 +419,15 @@ final class ConversationQualityLog: @unchecked Sendable {
         guard descriptor >= 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        guard flock(descriptor, LOCK_EX) == 0 else {
+        while flock(descriptor, LOCK_EX) != 0 {
             let code = errno
-            Darwin.close(descriptor)
-            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+            guard code == EINTR else {
+                Darwin.close(descriptor)
+                throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+            }
         }
         defer {
-            _ = flock(descriptor, LOCK_UN)
+            while flock(descriptor, LOCK_UN) != 0, errno == EINTR {}
             Darwin.close(descriptor)
         }
         return try body()
@@ -576,6 +599,14 @@ final class ConversationQualityLog: @unchecked Sendable {
             failedToolCallCount: aggregateFailedToolCallCount,
             signalCounts: aggregateSignalCounts,
             toolFailureCounts: aggregateToolFailureCounts)
+    }
+
+    private func aggregateSnapshot() -> ConversationQualitySnapshot {
+        ConversationQualitySnapshot(
+            summary: aggregateSummary(),
+            legacyUnresolvedSegmentCount: legacyUnresolvedSegments.count,
+            legacyDiscardedSegmentCount: legacyDiscardedBaselineCount
+                + legacyDiscardedSegmentIDs.count)
     }
 
     private func persistCheckpoint() {
