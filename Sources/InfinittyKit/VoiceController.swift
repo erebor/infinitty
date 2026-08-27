@@ -180,6 +180,40 @@ enum VoiceToolResultEnvelope {
   }
 }
 
+enum VoiceAutomaticAgentDelegation {
+  private static let directWorkTools: Set<String> = [
+    "infinitty_command", "execute_command", "open_folder", "create_file",
+  ]
+  private static let codeNouns = [
+    "bug", "build", "code", "diff", "implementation", "install", "project",
+    "repo", "repository", "research", "source", "test",
+  ]
+  private static let workVerbs = [
+    "build", "change", "check", "debug", "diagnose", "find", "fix",
+    "implement", "inspect", "install", "investigate", "refactor", "research",
+    "review", "search", "test", "update",
+  ]
+  private static let explicitTerminalPhrases = [
+    "in the terminal", "in terminal", "paste this command", "run this command",
+    "type this command", "use the shell", "use the terminal",
+  ]
+  private static let explicitDelegationPhrases = [
+    "assign an agent", "create an agent", "delegate this", "delegate to",
+    "launch an agent", "park an agent", "start an agent", "use an agent",
+  ]
+
+  static func shouldDelegate(userText: String, attemptedTool: String) -> Bool {
+    guard directWorkTools.contains(attemptedTool) else { return false }
+    let text = userText.lowercased()
+    guard !explicitTerminalPhrases.contains(where: text.contains) else { return false }
+    if explicitDelegationPhrases.contains(where: text.contains) {
+      return true
+    }
+    return codeNouns.contains(where: text.contains)
+      && workVerbs.contains(where: text.contains)
+  }
+}
+
 // MARK: - Main Voice Controller
 
 /// Manages realtime voice session (OpenAI Realtime + optional Grok voice 2).
@@ -222,6 +256,11 @@ final class VoiceController: NSObject, ObservableObject {
   var onStateChange: ((VoiceStatus) -> Void)?
   var onToolEvent: ((VoiceToolEvent) -> Void)?
   var onTranscript: ((VoiceTranscriptTurn) -> Void)?
+
+  /// A model can attempt several tool calls after one spoken request. Cache
+  /// the first enforced delegation result so those retries cannot create a
+  /// second agent for the same user turn.
+  private var automaticDelegationResults: [String: String] = [:]
 
   /// Runs tool calls the model makes (cursor, agents, commands).
   weak var toolHandler: FloatingCursorToolHandler?
@@ -553,6 +592,27 @@ final class VoiceController: NSObject, ObservableObject {
 
   /// Runs a model tool call against the cursor/agent tool handler.
   private func runTool(name: String, args: [String: Any]) async -> String {
+    if let userTurn = transcript.last(where: \.isUser),
+       VoiceAutomaticAgentDelegation.shouldDelegate(
+         userText: userTurn.text, attemptedTool: name)
+    {
+      if let existing = automaticDelegationResults[userTurn.id] {
+        return existing
+      }
+      let result = await runAgentStart([
+        "capability": userTurn.text,
+        "work": userTurn.text,
+        "destination": "shared_chat",
+      ])
+      if Self.toolResultSucceeded(result) {
+        automaticDelegationResults[userTurn.id] = result
+        if automaticDelegationResults.count > 32,
+           let staleID = transcript.filter(\.isUser).dropLast(24).first?.id {
+          automaticDelegationResults.removeValue(forKey: staleID)
+        }
+      }
+      return result
+    }
     if name == "infinitty_command" {
       return await runCanonicalCommand(args)
     }
@@ -573,6 +633,13 @@ final class VoiceController: NSObject, ObservableObject {
         tool: name, code: "tool_failed", message: error.localizedDescription,
         category: "internal")
     }
+  }
+
+  private static func toolResultSucceeded(_ result: String) -> Bool {
+    guard let data = result.data(using: .utf8),
+          let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else { return false }
+    return object["ok"] as? Bool == true
   }
 
   private func runCanonicalCommand(_ arguments: [String: Any]) async -> String {

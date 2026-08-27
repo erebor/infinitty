@@ -119,6 +119,59 @@ final class MCPGuideSchemaTests: XCTestCase {
         XCTAssertTrue(capturedKey?.hasPrefix("mcp:") == true)
     }
 
+    func testAgentParkBindsToTheCallingMCPPaneWithoutModelSuppliedProvenance() throws {
+        let socketPath = "/tmp/mcp-agent-source-\(getpid())-\(UUID().uuidString.prefix(8)).sock"
+        let server = AppControlServer(
+            path: socketPath, publishesCurrentLink: false)
+        var capturedArguments: [String: InfinittyJSONValue] = [:]
+        server.handler = { request in
+            guard request.hasPrefix("app ") else {
+                return "error: unexpected request"
+            }
+            let encoded = String(request.dropFirst("app ".count))
+            guard let command = try? InfinittyCommandCodec.decodeRequestBase64URL(
+                encoded) else { return "error: invalid command" }
+            capturedArguments = command.actions.first?.arguments ?? [:]
+            let response = InfinittyCommandResponse.success(
+                requestId: command.requestId,
+                results: command.actions.map {
+                    InfinittyCommandActionResult(id: $0.id, status: .succeeded)
+                })
+            guard let data = try? InfinittyCommandCodec.encodeResponse(response)
+            else { return "error: invalid response" }
+            return String(decoding: data, as: UTF8.self)
+        }
+        XCTAssertTrue(server.start())
+        defer { server.stop() }
+
+        let response = try runMCP([
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": [
+                "name": "infinitty_presence",
+                "arguments": [
+                    "operation": "presence.agent_park",
+                    "arguments": [
+                        "agent": "Claude", "task": "Review the patch",
+                    ],
+                ],
+            ],
+        ], environment: [
+            "INFINITTY_APP_SOCKET": socketPath,
+            "INFINITTY_PANE_ID": "terminal:42",
+            "INFINITTY_AGENT_PROVIDER": "claude",
+        ])
+
+        XCTAssertNil(response["error"])
+        XCTAssertEqual(capturedArguments["_sourcePaneId"], .string("terminal:42"))
+        XCTAssertEqual(capturedArguments["_sourceKind"], .string("infinitty_terminal"))
+        XCTAssertEqual(capturedArguments["_sourceDisplayName"], .string("Claude"))
+        guard case .some(.integer(let processID)) =
+                capturedArguments["_sourceProcessId"] else {
+            return XCTFail("MCP must bind the caller process without model input")
+        }
+        XCTAssertGreaterThan(processID, 1)
+    }
+
     func testLegacyChatAndSurfacePayloadsKeepTextAndGainCanonicalStructuredContent() throws {
         let socketPath = "/tmp/mcp-guide-\(getpid())-\(UUID().uuidString.prefix(8)).sock"
         let server = AppControlServer(

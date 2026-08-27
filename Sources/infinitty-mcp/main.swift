@@ -2071,6 +2071,41 @@ private func canonicalLocalFailure(
     return String(decoding: data, as: UTF8.self)
 }
 
+/// Provenance is supplied by the bridge, never by the model. It lets the
+/// parked-agent HUD return to the exact pane that invoked MCP (or, for an
+/// external client, activate the process ancestry that owns the session).
+private func parkedAgentSourceMetadata() -> [String: Any] {
+    let environment = ProcessInfo.processInfo.environment
+    let inferred = inferredTerminalAgent()
+    var metadata: [String: Any] = [
+        "_sourceProcessId": Int(getppid()),
+        "_sourceKind": "external",
+        "_sourceDisplayName": inferred?.display
+            ?? environment["TERM_PROGRAM"]
+            ?? "External agent",
+    ]
+    if let paneID = environment["INFINITTY_PANE_ID"]?
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+       !paneID.isEmpty {
+        metadata["_sourceKind"] = "infinitty_terminal"
+        metadata["_sourcePaneId"] = paneID
+    }
+    return metadata
+}
+
+private func addingParkedAgentSource(
+    to action: [String: Any]
+) -> [String: Any] {
+    guard action["op"] as? String == "presence.agent_park" else {
+        return action
+    }
+    var enriched = action
+    var arguments = action["arguments"] as? [String: Any] ?? [:]
+    arguments.merge(parkedAgentSourceMetadata()) { _, bridgeValue in bridgeValue }
+    enriched["arguments"] = arguments
+    return enriched
+}
+
 private func canonicalCommandCall(
     domain: InfinittyCommandDomain,
     arguments raw: [String: Any]
@@ -2100,7 +2135,9 @@ private func canonicalCommandCall(
                     code: "MISSING_ACTIONS",
                     message: "infinitty_batch requires a non-empty actions array.")
             }
-            actions = try commandJSON([InfinittyCommandAction].self, from: objects)
+            actions = try commandJSON(
+                [InfinittyCommandAction].self,
+                from: objects.map(addingParkedAgentSource))
         } else {
             guard let operation = raw["operation"] as? String, !operation.isEmpty else {
                 return canonicalLocalFailure(
@@ -2109,6 +2146,11 @@ private func canonicalCommandCall(
                     message: "operation is required.")
             }
             var actionArguments = raw["arguments"] as? [String: Any] ?? [:]
+            if operation == "presence.agent_park" {
+                actionArguments.merge(parkedAgentSourceMetadata()) {
+                    _, bridgeValue in bridgeValue
+                }
+            }
             if domain == .chat,
                ["chat.todos_get", "chat.todos_set", "chat.todo_update"].contains(operation),
                actionArguments["chatId"] == nil,

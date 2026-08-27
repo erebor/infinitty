@@ -29,15 +29,46 @@ enum VoiceAgentDockStatus: String, Codable, Equatable {
     }
 }
 
+/// Where the parked worker actually lives. The dock is only a projection of
+/// that worker: opening a card must return to this source instead of inventing
+/// a new Chat surface or assuming every agent belongs to Voice.
+enum VoiceAgentDockSource: Equatable {
+    case infinittyChat
+    case infinittyTerminal
+    case external(displayName: String)
+    case unknown
+
+    var openActionTitle: String {
+        switch self {
+        case .infinittyChat: return "Chat"
+        case .infinittyTerminal, .external, .unknown: return "Open"
+        }
+    }
+
+    var parkActionTitle: String { "Park" }
+
+    var accessibilityTarget: String {
+        switch self {
+        case .infinittyChat: return "chat"
+        case .infinittyTerminal: return "terminal"
+        case .external(let displayName): return displayName
+        case .unknown: return "source"
+        }
+    }
+}
+
 enum VoiceAgentDockLayout {
-    static let panelSize = NSSize(width: 410, height: 700)
+    // OpenClicky's agent hover surface is deliberately wide and shallow. Keep
+    // the transparent host large enough that the 500-point card is never
+    // clipped after it expands to the right of the parked Blobatar.
+    static let panelSize = NSSize(width: 606, height: 700)
     static let screenInset: CGFloat = 12
     static let contentInset: CGFloat = 18
     static let avatarSize: CGFloat = 46
     static let itemSpacing: CGFloat = 10
     static let cardSpacing: CGFloat = 12
-    static let cardWidth: CGFloat = 310
-    static let cardHeight: CGFloat = 300
+    static let cardWidth: CGFloat = 500
+    static let cardHeight: CGFloat = 236
     static let maximumAgentRows = 8
 
     static func availableRows(panelHeight: CGFloat) -> Int {
@@ -158,6 +189,7 @@ struct VoiceAgentDockItem: Identifiable, Equatable {
     var status: VoiceAgentDockStatus
     var detail: String?
     var recentOutput: String?
+    let source: VoiceAgentDockSource
     let createdAt: Date
 }
 
@@ -291,9 +323,11 @@ private extension String {
 @MainActor
 final class VoiceAgentDockStore: ObservableObject {
     struct Binding {
-        var open: (() -> Void)? = nil
-        var message: ((String) throws -> Void)? = nil
-        var stop: (() -> Void)? = nil
+        var open: (@MainActor () -> Void)? = nil
+        var hide: (@MainActor () -> Void)? = nil
+        var isVisible: (@MainActor () -> Bool)? = nil
+        var message: (@MainActor (String) throws -> Void)? = nil
+        var stop: (@MainActor () -> Void)? = nil
         var acceptsFollowUpsWhenDone = false
     }
 
@@ -307,12 +341,14 @@ final class VoiceAgentDockStore: ObservableObject {
     func park(
         agentName: String,
         task: String,
+        source: VoiceAgentDockSource = .unknown,
         binding: Binding = Binding()
     ) -> UUID {
         let id = UUID()
         items.append(VoiceAgentDockItem(
             id: id, agentName: agentName, task: task,
             status: .starting, detail: "Preparing the agent", recentOutput: nil,
+            source: source,
             createdAt: Date()))
         page = 0
         bindings[id] = binding
@@ -391,6 +427,27 @@ final class VoiceAgentDockStore: ObservableObject {
             throw VoiceAgentDockError.actionUnavailable("open")
         }
         action()
+    }
+
+    func canHide(_ id: UUID) -> Bool {
+        bindings[id]?.hide != nil && bindings[id]?.isVisible != nil
+    }
+
+    func isVisible(_ id: UUID) -> Bool {
+        bindings[id]?.isVisible?() == true
+    }
+
+    func togglePresentation(_ id: UUID) throws {
+        if isVisible(id) {
+            guard let action = bindings[id]?.hide else {
+                throw VoiceAgentDockError.actionUnavailable("hide")
+            }
+            action()
+        } else {
+            try open(id)
+        }
+        objectWillChange.send()
+        onItemsChanged?()
     }
 
     func send(_ message: String, to id: UUID) throws {
@@ -805,96 +862,218 @@ private struct VoiceAgentDockRootView: View {
     }
 
     private func card(_ item: VoiceAgentDockItem) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let accent = statusColor(item.status)
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                TitermAgentAvatar(
-                    name: item.agentName,
-                    size: 28,
-                    activity: item.status.avatarActivity,
-                    showsBackdrop: true)
-                Text(item.agentName).font(.system(size: 13, weight: .semibold))
-                Spacer()
+                Text(item.agentName.uppercased())
+                    .font(.infinitty(size: 10, weight: .heavy))
+                    .tracking(1.4)
+                    .foregroundStyle(accent.opacity(0.95))
+                    .lineLimit(1)
+
                 Text(item.status.label)
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(statusColor(item.status))
-                if item.status != .starting && item.status != .running {
-                    Button { store.dismiss(item.id) } label: {
-                        Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
+                    .font(.infinitty(size: 9, weight: .heavy))
+                    .foregroundStyle(accent.opacity(0.95))
+                    .padding(.horizontal, 9)
+                    .frame(height: 20)
+                    .background(accent.opacity(0.18), in: Capsule())
+                    .overlay(Capsule().stroke(accent.opacity(0.34), lineWidth: 0.8))
+
+                Spacer(minLength: 12)
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        expansion = VoiceAgentDockExpansionState()
                     }
-                    .buttonStyle(.plain)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .heavy))
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(VoiceAgentDockGlassButtonStyle())
+                .accessibilityLabel("Close \(item.agentName) agent card")
+                .accessibilityIdentifier(
+                    "voice.agent-dock.close-card.\(item.id.uuidString)")
+            }
+            .frame(height: 22)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Stage: \(item.task)")
+                    .font(.infinitty(size: 11, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.72))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Text("Update: \(item.detail?.nilIfEmpty ?? item.status.label)")
+                    .font(.infinitty(size: 11, weight: .regular))
+                    .foregroundStyle(.white.opacity(0.48))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .frame(height: 36, alignment: .topLeading)
+
+            progressContent(item, accent: accent)
+                .frame(height: 58)
+
+            messageRow(item, accent: accent)
+                .frame(height: 30)
+
+            HStack(spacing: 8) {
+                Button { try? store.togglePresentation(item.id) } label: {
+                    if store.canHide(item.id) && store.isVisible(item.id) {
+                        Label(item.source.parkActionTitle, systemImage: "eye.slash")
+                    } else {
+                        Label(
+                            item.source.openActionTitle,
+                            systemImage: item.source == .infinittyChat
+                                ? "message" : "arrow.up.right.square")
+                    }
+                }
+                .buttonStyle(VoiceAgentDockPillButtonStyle())
+                .accessibilityLabel(
+                    store.canHide(item.id) && store.isVisible(item.id)
+                        ? "Park \(item.agentName) agent \(item.source.accessibilityTarget)"
+                        : "Open \(item.agentName) agent \(item.source.accessibilityTarget)")
+                .accessibilityIdentifier(
+                    "voice.agent-dock.open.\(item.id.uuidString)")
+
+                Spacer(minLength: 12)
+
+                if item.status == .starting || item.status == .running {
+                    Button { try? store.stop(item.id) } label: {
+                        Image(systemName: "stop.circle")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .buttonStyle(VoiceAgentDockPillButtonStyle(destructive: true))
+                    .help("Stop")
+                    .accessibilityLabel("Stop \(item.agentName) agent")
+                    .accessibilityIdentifier(
+                        "voice.agent-dock.stop.\(item.id.uuidString)")
+                } else {
+                    Button { store.dismiss(item.id) } label: {
+                        Image(systemName: "archivebox")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .buttonStyle(VoiceAgentDockPillButtonStyle())
+                    .help("Archive")
                     .accessibilityLabel("Dismiss \(item.agentName) agent")
                     .accessibilityHint("Removes this finished agent from the parked agent dock")
                     .accessibilityIdentifier(
                         "voice.agent-dock.dismiss.\(item.id.uuidString)")
                 }
             }
-            Text(item.task)
-                .font(.system(size: 12, weight: .medium))
-                .lineLimit(3)
-            if let detail = item.detail {
-                Text(detail)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-            if let output = item.recentOutput, !output.isEmpty {
-                ScrollView {
-                    Text(output)
-                        .font(.system(size: 10, design: .monospaced))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
-                }
-                .frame(maxHeight: 88)
-                .padding(8)
-                .background(.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 7))
-            }
-            if store.canSend(to: item.id) {
-                HStack(spacing: 8) {
-                    TextField("Message agent", text: draftBinding(for: item.id))
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit { send(item) }
-                        .accessibilityLabel("Message \(item.agentName) agent")
-                        .accessibilityIdentifier(
-                            "voice.agent-dock.message.\(item.id.uuidString)")
-                    Button("Send") { send(item) }
-                        .buttonStyle(.borderedProminent)
-                        .tint(Color(red: 0.49, green: 0.23, blue: 0.93))
-                        .accessibilityLabel("Send message to \(item.agentName) agent")
-                        .accessibilityIdentifier(
-                            "voice.agent-dock.send.\(item.id.uuidString)")
-                }
-                if let error = sendErrors[item.id] {
-                    Text(error)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.red)
-                        .lineLimit(2)
-                }
-            }
-            HStack {
-                Button("Open") { try? store.open(item.id) }
-                    .accessibilityLabel("Open \(item.agentName) agent chat")
-                    .accessibilityIdentifier(
-                        "voice.agent-dock.open.\(item.id.uuidString)")
-                Spacer()
-                if item.status == .starting || item.status == .running {
-                    Button("Stop") { try? store.stop(item.id) }
-                        .foregroundStyle(.red)
-                        .accessibilityLabel("Stop \(item.agentName) agent")
-                        .accessibilityIdentifier(
-                            "voice.agent-dock.stop.\(item.id.uuidString)")
-                }
-            }
-            .buttonStyle(.borderless)
-            .font(.system(size: 11, weight: .semibold))
+            .frame(height: 30)
         }
-        .padding(14)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 16)
         .frame(
             width: VoiceAgentDockLayout.cardWidth,
             height: VoiceAgentDockLayout.cardHeight,
             alignment: .topLeading)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(.white.opacity(0.14)))
-        .shadow(color: .black.opacity(0.42), radius: 18, y: 8)
+        .background {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(red: 17 / 255, green: 24 / 255, blue: 39 / 255).opacity(0.98))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(LinearGradient(
+                            colors: [accent.opacity(0.18), .clear],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing))
+                }
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(accent.opacity(0.20), lineWidth: 1.2)
+        }
+        .shadow(color: accent.opacity(0.16), radius: 20, y: 8)
+        .shadow(color: .black.opacity(0.35), radius: 12, y: 6)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(item.agentName) parked agent")
+    }
+
+    @ViewBuilder
+    private func progressContent(_ item: VoiceAgentDockItem, accent: Color) -> some View {
+        if let output = item.recentOutput?.nilIfEmpty {
+            ScrollView {
+                Text(output)
+                    .font(.system(size: 11, weight: .regular, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.88))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                    .padding(.vertical, 8)
+            }
+            .scrollIndicators(.hidden)
+            .mask(LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0),
+                    .init(color: .black, location: 0.08),
+                    .init(color: .black, location: 0.92),
+                    .init(color: .clear, location: 1),
+                ],
+                startPoint: .top,
+                endPoint: .bottom))
+        } else if item.status == .starting || item.status == .running {
+            VoiceAgentThinkingDots(tint: accent)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityLabel("Agent is working")
+        } else if item.status == .done {
+            Text("Done.")
+                .font(.infinitty(size: 14, weight: .semibold))
+                .foregroundStyle(accent)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            Text("Stopped.")
+                .font(.infinitty(size: 14, weight: .medium))
+                .foregroundStyle(.white.opacity(0.88))
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private func messageRow(_ item: VoiceAgentDockItem, accent: Color) -> some View {
+        if store.canSend(to: item.id) {
+            if let error = sendErrors[item.id] {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                    Text(error).lineLimit(1)
+                }
+                .font(.infinitty(size: 11, weight: .medium))
+                .foregroundStyle(Color(red: 1, green: 180 / 255, blue: 186 / 255))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityLabel("Could not message agent: \(error)")
+            } else {
+                HStack(spacing: 8) {
+                    TextField(
+                        "",
+                        text: draftBinding(for: item.id),
+                        prompt: Text("Message agent").foregroundStyle(.white.opacity(0.42)))
+                        .textFieldStyle(.plain)
+                        .font(.infinitty(size: 12, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .tint(accent)
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                        .background(.black.opacity(0.38), in: Capsule())
+                        .overlay(Capsule().stroke(.white.opacity(0.14), lineWidth: 1))
+                        .onSubmit { send(item) }
+                        .accessibilityLabel("Message \(item.agentName) agent")
+                        .accessibilityIdentifier(
+                            "voice.agent-dock.message.\(item.id.uuidString)")
+
+                    Button { send(item) } label: {
+                        Image(systemName: "paperplane.fill")
+                            .font(.system(size: 11, weight: .bold))
+                    }
+                    .buttonStyle(VoiceAgentDockPillButtonStyle(tint: accent))
+                    .disabled((drafts[item.id] ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityLabel("Send message to \(item.agentName) agent")
+                    .accessibilityIdentifier(
+                        "voice.agent-dock.send.\(item.id.uuidString)")
+                }
+            }
+        } else {
+            Color.clear.accessibilityHidden(true)
+        }
     }
 
     private func send(_ item: VoiceAgentDockItem) {
@@ -918,12 +1097,77 @@ private struct VoiceAgentDockRootView: View {
 
     private func statusColor(_ status: VoiceAgentDockStatus) -> Color {
         switch status {
-        case .starting: return .orange
-        case .running: return .blue
-        case .done: return .green
-        case .failed: return .red
-        case .stopped: return .gray
+        case .starting: return Color(red: 96 / 255, green: 165 / 255, blue: 250 / 255)
+        case .running: return Color(red: 59 / 255, green: 130 / 255, blue: 246 / 255)
+        case .done: return Color(red: 52 / 255, green: 211 / 255, blue: 153 / 255)
+        case .failed: return Color(red: 1, green: 99 / 255, blue: 105 / 255)
+        case .stopped: return Color(red: 148 / 255, green: 163 / 255, blue: 184 / 255)
         }
+    }
+}
+
+private struct VoiceAgentThinkingDots: View {
+    let tint: Color
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 0.36)) { context in
+            let phase = Int(context.date.timeIntervalSinceReferenceDate / 0.36) % 3
+            HStack(spacing: 5) {
+                ForEach(0..<3, id: \.self) { index in
+                    Circle()
+                        .fill(tint)
+                        .frame(width: 6, height: 6)
+                        .scaleEffect(index == phase ? 1 : 0.72)
+                        .opacity(index == phase ? 1 : 0.42)
+                }
+            }
+            .animation(.easeInOut(duration: 0.24), value: phase)
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+private struct VoiceAgentDockPillButtonStyle: ButtonStyle {
+    var tint: Color = .white
+    var destructive = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.infinitty(size: 11, weight: .semibold))
+            .foregroundStyle(destructive
+                ? Color(red: 1, green: 180 / 255, blue: 186 / 255)
+                : .white.opacity(0.92))
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(
+                destructive
+                    ? Color(red: 127 / 255, green: 29 / 255, blue: 29 / 255)
+                        .opacity(configuration.isPressed ? 0.38 : 0.22)
+                    : tint.opacity(configuration.isPressed ? 0.18 : 0.10),
+                in: Capsule())
+            .overlay(Capsule().stroke(
+                destructive
+                    ? Color(red: 1, green: 99 / 255, blue: 105 / 255).opacity(0.28)
+                    : .white.opacity(0.14),
+                lineWidth: 1))
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+    }
+}
+
+private extension Font {
+    static func infinitty(size: CGFloat, weight: Font.Weight = .regular) -> Font {
+        .custom(BundledTypography.interfaceFontFamily, size: size).weight(weight)
+    }
+}
+
+private struct VoiceAgentDockGlassButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(.white.opacity(configuration.isPressed ? 1 : 0.82))
+            .background(.white.opacity(configuration.isPressed ? 0.18 : 0.08), in: Circle())
+            .overlay(Circle().stroke(.white.opacity(0.18), lineWidth: 1))
+            .shadow(color: .black.opacity(0.22), radius: 4, y: 2)
+            .scaleEffect(configuration.isPressed ? 0.94 : 1)
     }
 }
 

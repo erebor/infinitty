@@ -120,6 +120,46 @@ final class TitermAgentAvatarTests: XCTestCase {
         XCTAssertLessThanOrEqual(expanded.maxX, panel.maxX)
     }
 
+    func testParkedAgentCardUsesTheOpenClickyWideHUDProportions() {
+        XCTAssertEqual(VoiceAgentDockLayout.cardWidth, 500)
+        XCTAssertEqual(VoiceAgentDockLayout.cardHeight, 236)
+        XCTAssertLessThan(
+            VoiceAgentDockLayout.cardHeight / VoiceAgentDockLayout.cardWidth,
+            0.5,
+            "the hover card must stay wide and shallow instead of becoming a dialog")
+
+        let requiredWidth = 2 * VoiceAgentDockLayout.contentInset
+            + VoiceAgentDockLayout.avatarSize
+            + VoiceAgentDockLayout.cardSpacing
+            + VoiceAgentDockLayout.cardWidth
+        XCTAssertGreaterThanOrEqual(VoiceAgentDockLayout.panelSize.width, requiredWidth)
+    }
+
+    func testParkedAgentOpenActionReflectsItsActualSource() {
+        XCTAssertEqual(VoiceAgentDockSource.infinittyChat.openActionTitle, "Chat")
+        XCTAssertEqual(VoiceAgentDockSource.infinittyChat.parkActionTitle, "Park")
+        XCTAssertEqual(VoiceAgentDockSource.infinittyTerminal.openActionTitle, "Open")
+        XCTAssertEqual(
+            VoiceAgentDockSource.external(displayName: "Claude").openActionTitle,
+            "Open")
+    }
+
+    @MainActor
+    func testParkedAgentRetainsItsSourceInsteadOfAssumingChat() {
+        let store = VoiceAgentDockStore()
+        let external = store.park(
+            agentName: "Claude", task: "Review the change",
+            source: .external(displayName: "Claude"))
+        let chat = store.park(
+            agentName: "Codex", task: "Fix the bug",
+            source: .infinittyChat)
+
+        XCTAssertEqual(store.items.first { $0.id == external }?.source,
+                       .external(displayName: "Claude"))
+        XCTAssertEqual(store.items.first { $0.id == chat }?.source,
+                       .infinittyChat)
+    }
+
     func testParkedAgentDockFitsEightAgentsOnAShortDisplay() {
         let screen = NSRect(x: 0, y: 23, width: 900, height: 560)
         let size = VoiceAgentDockLayout.panelSize(in: screen)
@@ -181,6 +221,25 @@ final class TitermAgentAvatarTests: XCTestCase {
         let generation = state.beginHoverExit()
         state.completeHoverExit(other, generation: generation)
         XCTAssertEqual(state.visibleID, pinned)
+    }
+
+    @MainActor
+    func testParkedAgentCanOpenAndReparkItsHiddenChat() throws {
+        let store = VoiceAgentDockStore()
+        var visible = false
+        let id = store.park(
+            agentName: "Sol", task: "Fix the bug",
+            binding: .init(
+                open: { visible = true },
+                hide: { visible = false },
+                isVisible: { visible }))
+
+        XCTAssertTrue(store.canHide(id))
+        XCTAssertFalse(store.isVisible(id))
+        try store.togglePresentation(id)
+        XCTAssertTrue(store.isVisible(id))
+        try store.togglePresentation(id)
+        XCTAssertFalse(store.isVisible(id))
     }
 
     func testEnteringCardCancelsStaleAvatarHoverExit() {

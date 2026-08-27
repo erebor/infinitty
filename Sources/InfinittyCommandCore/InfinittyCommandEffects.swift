@@ -173,7 +173,10 @@ public enum InfinittyCommandOperationCatalog {
             "presence.cursor_set", "presence.cursor_remove", "presence.annotation_add",
             "presence.annotation_clear",
         ], idempotent: true, capability: "presence.manage")
-        add(.presence, ["presence.activity_show"], capability: "presence.manage")
+        add(.presence, ["presence.activity_show", "presence.agent_park"],
+            capability: "presence.manage")
+        add(.presence, ["presence.agent_update", "presence.agent_dismiss"],
+            idempotent: true, capability: "presence.manage")
 
         add(.system, [
             "system.accessibility_audit", "system.settings_get", "system.pet_list",

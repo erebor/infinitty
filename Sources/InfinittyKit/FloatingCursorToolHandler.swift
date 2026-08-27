@@ -114,12 +114,46 @@ final class FloatingCursorToolHandler: NSObject {
   }
 
   func screen_context(_ args: [String: Any]) async throws -> String {
-    var result = try await computerUse.screenContext(question: args["question"] as? String)
+    let question = args["question"] as? String
+    let fullDisplay = VoiceScreenQueryPolicy.requestsFullDisplay(
+      scope: args["scope"] as? String, question: question)
+    var result = try await computerUse.screenContext(
+      question: question,
+      allowFullDisplayCloudAnalysis: fullDisplay)
     if let selection = onGetContext?()?.selectedText?.trimmingCharacters(
       in: .whitespacesAndNewlines), !selection.isEmpty {
       result += "\n\nUser-selected content in Infinitty:\n\(selection.prefix(6_000))"
     }
     return result
+  }
+
+  func screen_snapshot(_ args: [String: Any]) async throws -> String {
+    let operation = (args["operation"] as? String ?? "capture_and_open")
+      .lowercased().replacingOccurrences(of: "-", with: "_")
+    let fullDisplay = VoiceScreenQueryPolicy.requestsFullDisplay(
+      scope: args["scope"] as? String ?? "full_display",
+      question: args["question"] as? String)
+    let scope: VoiceScreenCaptureScope = fullDisplay ? .fullDisplay : .activeWindow
+
+    switch operation {
+    case "capture":
+      let url = try await computerUse.captureScreenshot(scope: scope)
+      return "Captured the \(fullDisplay ? "full display" : "active window") at \(url.path)"
+    case "show", "capture_and_open", "capture_open":
+      _ = try await computerUse.captureScreenshot(scope: scope)
+      let url = try await computerUse.openLatestScreenshotInPreview(
+        captureIfMissing: false, captureScope: scope)
+      return "Captured and opened the screenshot in Preview at \(url.path)"
+    case "open", "open_preview", "preview":
+      let url = try await computerUse.openLatestScreenshotInPreview(
+        captureIfMissing: true, captureScope: scope)
+      return "Opened the latest screenshot in Preview at \(url.path)"
+    case "reveal", "show_in_finder", "open_folder":
+      let url = try computerUse.revealLatestScreenshot()
+      return "Revealed the latest screenshot in Finder at \(url.path)"
+    default:
+      return "Error: Screenshot operation must be capture, capture_and_open, open_preview, or reveal"
+    }
   }
 
   func permission_status(_ args: [String: Any]) async throws -> String {
@@ -400,7 +434,9 @@ final class FloatingCursorToolHandler: NSObject {
         message: "Agent launching is unavailable.", category: "unavailable")
     }
     let id = try onStartAgent(request)
-    let location = request.destination == .terminal ? "a terminal" : "Infinitty Chat"
+    let location = request.destination == .terminal
+      ? "a background terminal"
+      : "a hidden Infinitty worker Chat"
     return "Started and parked \(request.agent) agent \(id.uuidString.prefix(8)) in \(location) for: \(request.work)"
   }
 
@@ -523,6 +559,8 @@ final class FloatingCursorToolHandler: NSObject {
       return try await caption_cursor(args)
     case "screen_context":
       return try await screen_context(args)
+    case "screen_snapshot":
+      return try await screen_snapshot(args)
     case "point_at":
       return try await point_at(args)
     case "annotate_screen":

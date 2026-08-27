@@ -47,6 +47,45 @@ struct VoiceScreenCapture: Sendable, Hashable {
     }
 }
 
+/// Durable handoff for captures that the voice model may refer to on a later
+/// turn. Screen vision used to keep only an in-memory JPEG, which meant
+/// "open the screenshot you just took" had no file that Preview could open.
+final class VoiceScreenArtifactStore: @unchecked Sendable {
+    let directoryURL: URL
+    private let fileManager: FileManager
+
+    init(directoryURL: URL? = nil, fileManager: FileManager = .default) {
+        self.fileManager = fileManager
+        if let directoryURL {
+            self.directoryURL = directoryURL
+        } else {
+            let support = fileManager.urls(
+                for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            self.directoryURL = support
+                .appendingPathComponent("Infinitty", isDirectory: true)
+                .appendingPathComponent("Screen Captures", isDirectory: true)
+        }
+    }
+
+    var latestURL: URL? {
+        let url = directoryURL.appendingPathComponent("Latest Screen.jpg")
+        return fileManager.fileExists(atPath: url.path) ? url : nil
+    }
+
+    @discardableResult
+    func save(_ capture: VoiceScreenCapture) throws -> URL {
+        try fileManager.createDirectory(
+            at: directoryURL, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        let url = directoryURL.appendingPathComponent("Latest Screen.jpg")
+        try capture.imageData.write(to: url, options: .atomic)
+        try? fileManager.setAttributes(
+            [.posixPermissions: 0o600], ofItemAtPath: url.path)
+        return url
+    }
+}
+
 enum VoiceComputerUseError: LocalizedError {
     case accessibilityPermission
     case screenRecordingPermission
@@ -407,6 +446,76 @@ enum VoiceScreenCoordinateMapper {
     }
 }
 
+enum VoiceSystemScreenTargetResolver {
+    static func target(
+        for query: String,
+        displayBounds: CGRect,
+        menuBarHeight: CGFloat = 24,
+        dockOrientation: String = "bottom"
+    ) -> VoiceScreenTarget? {
+        let normalized = query.lowercased()
+        if normalized.contains("apple menu") || normalized.contains("apple icon") {
+            let height = max(20, min(40, menuBarHeight))
+            return VoiceScreenTarget(
+                quartzRect: CGRect(
+                    x: displayBounds.minX + 2,
+                    y: displayBounds.minY + 1,
+                    width: 38,
+                    height: height),
+                label: "Apple menu")
+        }
+
+        guard normalized.contains("macos dock")
+            || normalized.contains("mac os dock")
+            || normalized.contains("system dock")
+            || normalized == "dock" else { return nil }
+        let thickness = min(88, max(56, min(
+            displayBounds.width, displayBounds.height) * 0.09))
+        let inset: CGFloat = 8
+        let rect: CGRect
+        switch dockOrientation.lowercased() {
+        case "left":
+            rect = CGRect(
+                x: displayBounds.minX,
+                y: displayBounds.minY + inset,
+                width: thickness,
+                height: max(1, displayBounds.height - 2 * inset))
+        case "right":
+            rect = CGRect(
+                x: displayBounds.maxX - thickness,
+                y: displayBounds.minY + inset,
+                width: thickness,
+                height: max(1, displayBounds.height - 2 * inset))
+        default:
+            rect = CGRect(
+                x: displayBounds.minX + inset,
+                y: displayBounds.maxY - thickness,
+                width: max(1, displayBounds.width - 2 * inset),
+                height: thickness)
+        }
+        return VoiceScreenTarget(quartzRect: rect, label: "macOS Dock")
+    }
+
+    @MainActor
+    static func liveTarget(for query: String) -> VoiceScreenTarget? {
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) })
+            ?? NSScreen.main
+        guard let displayID = screen?.deviceDescription[
+            NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else {
+            return nil
+        }
+        let dockDomain = UserDefaults.standard.persistentDomain(
+            forName: "com.apple.dock")
+        let orientation = dockDomain?["orientation"] as? String ?? "bottom"
+        return target(
+            for: query,
+            displayBounds: CGDisplayBounds(displayID),
+            menuBarHeight: NSStatusBar.system.thickness,
+            dockOrientation: orientation)
+    }
+}
+
 enum VoiceScreenCaptureScope: Equatable {
     case activeWindow
     case fullDisplay
@@ -417,6 +526,31 @@ enum VoiceScreenCapturePolicy {
         explicitFullDisplayConsent: Bool
     ) -> VoiceScreenCaptureScope {
         explicitFullDisplayConsent ? .fullDisplay : .activeWindow
+    }
+}
+
+enum VoiceScreenQueryPolicy {
+    static func requestsFullDisplay(
+        scope: String?, question: String?
+    ) -> Bool {
+        let normalizedScope = scope?.lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+        if let normalizedScope,
+           ["full", "full_display", "display", "monitor", "screen"]
+            .contains(normalizedScope) {
+            return true
+        }
+        if let normalizedScope,
+           ["window", "active_window", "frontmost_window"]
+            .contains(normalizedScope) {
+            return false
+        }
+        let text = question?.lowercased() ?? ""
+        return [
+            "whole screen", "full screen", "entire screen", "my screen",
+            "monitor", "desktop", "apple menu", "apple icon", "menu bar",
+            "macos dock", "mac os dock", "system dock",
+        ].contains { text.contains($0) }
     }
 }
 
@@ -887,10 +1021,17 @@ final class VoiceComputerUseController {
     var visionAPIKey: String?
     var visionModel = "gpt-5.4"
     let permissionAccess: VoiceComputerPermissionAccess
+    let artifactStore: VoiceScreenArtifactStore
     private(set) var lastCapture: VoiceScreenCapture?
+    private(set) var lastCaptureURL: URL?
 
-    init(permissionAccess: VoiceComputerPermissionAccess = .live) {
+    init(
+        permissionAccess: VoiceComputerPermissionAccess = .live,
+        artifactStore: VoiceScreenArtifactStore = VoiceScreenArtifactStore()
+    ) {
         self.permissionAccess = permissionAccess
+        self.artifactStore = artifactStore
+        lastCaptureURL = artifactStore.latestURL
     }
 
     func screenContext(
@@ -899,6 +1040,7 @@ final class VoiceComputerUseController {
         let capture = try await VoiceScreenCaptureService.captureFrontmostWindow(
             permissionAccess: permissionAccess, scope: .fullDisplay)
         lastCapture = capture
+        lastCaptureURL = try artifactStore.save(capture)
         let question = question?.trimmingCharacters(in: .whitespacesAndNewlines)
         let requested = question?.isEmpty == false ? question! : "What is visible and actionable?"
 
@@ -930,19 +1072,79 @@ final class VoiceComputerUseController {
     }
 
     func resolveTarget(_ description: String) async throws -> VoiceScreenTarget {
+        if let systemTarget = VoiceSystemScreenTargetResolver.liveTarget(
+            for: description) {
+            return systemTarget
+        }
         if let accessible = try? VoiceAccessibilityScanner.bestMatch(
             description, permissionAccess: permissionAccess) {
             return accessible.target
         }
+        let scope: VoiceScreenCaptureScope = VoiceScreenQueryPolicy.requestsFullDisplay(
+            scope: nil, question: description) ? .fullDisplay : .activeWindow
         let capture = try await VoiceScreenCaptureService.captureFrontmostWindow(
-            permissionAccess: permissionAccess, scope: .activeWindow)
+            permissionAccess: permissionAccess, scope: scope)
         lastCapture = capture
+        lastCaptureURL = try artifactStore.save(capture)
         if let key = visionAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty,
            let target = try await VoiceScreenVisionAnalyzer(apiKey: key, model: visionModel)
             .locate(description, in: capture) {
             return target
         }
         throw VoiceComputerUseError.targetNotFound(description)
+    }
+
+    @discardableResult
+    func captureScreenshot(scope: VoiceScreenCaptureScope) async throws -> URL {
+        let capture = try await VoiceScreenCaptureService.captureFrontmostWindow(
+            permissionAccess: permissionAccess, scope: scope)
+        lastCapture = capture
+        let url = try artifactStore.save(capture)
+        lastCaptureURL = url
+        return url
+    }
+
+    @discardableResult
+    func openLatestScreenshotInPreview(
+        captureIfMissing: Bool = true,
+        captureScope: VoiceScreenCaptureScope = .fullDisplay
+    ) async throws -> URL {
+        let url: URL
+        if let existing = lastCaptureURL ?? artifactStore.latestURL {
+            url = existing
+        } else if captureIfMissing {
+            url = try await captureScreenshot(scope: captureScope)
+        } else {
+            throw VoiceComputerUseError.captureUnavailable
+        }
+        guard let preview = NSWorkspace.shared.urlForApplication(
+            withBundleIdentifier: "com.apple.Preview") else {
+            throw VoiceComputerUseError.applicationNotFound("Preview")
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Void, Error>) in
+            NSWorkspace.shared.open(
+                [url], withApplicationAt: preview,
+                configuration: configuration
+            ) { _, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
+        return url
+    }
+
+    func revealLatestScreenshot() throws -> URL {
+        guard let url = lastCaptureURL ?? artifactStore.latestURL else {
+            throw VoiceComputerUseError.captureUnavailable
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+        return url
     }
 
     func click(_ target: VoiceScreenTarget) throws {

@@ -1328,6 +1328,34 @@ final class NavigationTests: XCTestCase {
         XCTAssertNil(chat.projectFolderSwitchPromptForTesting)
     }
 
+    @MainActor
+    func testVoiceWorkerChatCanParkWithoutClosingAndReopenFromDock() throws {
+        _ = NSApplication.shared
+        let delegate = AppDelegate()
+        let (window, session) = try XCTUnwrap(
+            delegate.ensureQuickTerminalForTesting())
+        defer {
+            delegate.sessionDidExitForTesting(session)
+            window.close()
+        }
+        let chat = try XCTUnwrap(delegate.openUtilityPaneForTesting(
+            .chat, in: window, relativeTo: session.view,
+            forceNewInstance: true))
+        XCTAssertFalse(chat.isHidden)
+        XCTAssertEqual(delegate.utilityPaneCountForTesting(in: window), 1)
+
+        delegate.setVoiceWorkerPaneVisibleForTesting(
+            chat, visible: false, restoring: session.view)
+        XCTAssertTrue(chat.isHidden)
+        XCTAssertEqual(delegate.utilityPaneCountForTesting(in: window), 1)
+        XCTAssertTrue(window.firstResponder === session.view)
+
+        delegate.setVoiceWorkerPaneVisibleForTesting(chat, visible: true)
+        XCTAssertFalse(chat.isHidden)
+        XCTAssertEqual(delegate.utilityPaneCountForTesting(in: window), 1)
+        XCTAssertTrue(window.firstResponder === chat)
+    }
+
     /// A Browser pane connected to a terminal/chat scopes that browser to the
     /// sibling's agent as a drivable tool, in either drag direction.
     func testBrowserConnectionRoutesToToolScopingInEitherDirection() {

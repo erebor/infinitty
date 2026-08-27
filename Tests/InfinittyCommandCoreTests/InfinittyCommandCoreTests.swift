@@ -183,6 +183,27 @@ final class InfinittyCommandCoreTests: XCTestCase {
         XCTAssertTrue(guide.summary.contains("Chat"))
     }
 
+    func testParkedAgentProgressIsAFirstClassPresenceContract() throws {
+        let names = Set(
+            InfinittyCommandOperationCatalog.operations(in: .presence).map(\.name))
+        XCTAssertTrue(names.isSuperset(of: [
+            "presence.agent_park", "presence.agent_update",
+            "presence.agent_dismiss",
+        ]))
+
+        let park = try XCTUnwrap(
+            InfinittyCommandOperationGuideCatalog.guide(
+                for: "presence.agent_park"))
+        XCTAssertEqual(park.requiredArguments.map(\.name), ["agent", "task"])
+        XCTAssertTrue(park.summary.contains("calling agent"))
+
+        let update = try XCTUnwrap(
+            InfinittyCommandOperationGuideCatalog.guide(
+                for: "presence.agent_update"))
+        XCTAssertEqual(update.requiredArguments.map(\.name), ["agentId"])
+        XCTAssertTrue(update.optionalArguments.map(\.name).contains("recentOutput"))
+    }
+
     func testSecuritySensitiveSettingsMutationRequiresApprovalMetadata() throws {
         let operation = try XCTUnwrap(
             InfinittyCommandOperationCatalog.operation(

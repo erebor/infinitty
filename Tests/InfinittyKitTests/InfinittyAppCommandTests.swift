@@ -100,6 +100,64 @@ final class InfinittyAppCommandTests: XCTestCase {
         XCTAssertTrue(response.error?.retryable == true)
     }
 
+    @MainActor
+    func testExternalAgentCanParkReportProgressAndDismissThroughCanonicalPresence() throws {
+        let delegate = AppDelegate()
+        let store = VoiceHub.shared.agentStore
+        for item in store.items { store.dismiss(item.id) }
+        defer { for item in store.items { store.dismiss(item.id) } }
+
+        let parked = try send(
+            InfinittyCommandRequest(
+                domain: .presence,
+                requestId: "agent-park-1",
+                idempotencyKey: "agent-park-operation-1",
+                actions: [InfinittyCommandAction(
+                    id: "park", op: "presence.agent_park",
+                    arguments: [
+                        "agent": .string("Claude"),
+                        "task": .string("Review the patch"),
+                        "_sourcePaneId": .string("terminal:42"),
+                        "_sourceDisplayName": .string("Claude"),
+                    ])]),
+            to: delegate)
+
+        XCTAssertTrue(parked.ok)
+        let item = try XCTUnwrap(store.items.first)
+        XCTAssertEqual(item.source, .infinittyTerminal)
+        XCTAssertEqual(item.status, .running)
+
+        let updated = try send(
+            InfinittyCommandRequest(
+                domain: .presence,
+                requestId: "agent-update-1",
+                idempotencyKey: "agent-update-operation-1",
+                actions: [InfinittyCommandAction(
+                    id: "update", op: "presence.agent_update",
+                    arguments: [
+                        "agentId": .string(item.id.uuidString),
+                        "status": .string("done"),
+                        "detail": .string("Review complete"),
+                        "recentOutput": .string("No blocking findings."),
+                    ])]),
+            to: delegate)
+        XCTAssertTrue(updated.ok)
+        XCTAssertEqual(store.items.first?.status, .done)
+        XCTAssertEqual(store.items.first?.recentOutput, "No blocking findings.")
+
+        let dismissed = try send(
+            InfinittyCommandRequest(
+                domain: .presence,
+                requestId: "agent-dismiss-1",
+                idempotencyKey: "agent-dismiss-operation-1",
+                actions: [InfinittyCommandAction(
+                    id: "dismiss", op: "presence.agent_dismiss",
+                    arguments: ["agentId": .string(item.id.uuidString)])]),
+            to: delegate)
+        XCTAssertTrue(dismissed.ok)
+        XCTAssertTrue(store.items.isEmpty)
+    }
+
     private func send(
         _ request: InfinittyCommandRequest,
         to delegate: AppDelegate

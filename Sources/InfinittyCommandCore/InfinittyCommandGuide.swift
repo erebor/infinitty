@@ -446,6 +446,24 @@ public enum InfinittyCommandOperationGuideCatalog {
             ], [string("label", "Visible annotation caption.")]),
             g("presence.annotation_clear", "Clear visible annotations.", [], [pane, string("agent_id", "Limit clearing to one agent.")]),
             g("presence.activity_show", "Show a short caption in the live-activity notch.", [string("text", "Status caption.")]),
+            g("presence.agent_park", "Park the calling agent at the left edge and bind Open to its actual source surface.", [
+                string("agent", "Agent display name."),
+                string("task", "Work the agent is performing."),
+            ], [
+                enumeration("status", "Initial progress state; defaults to running.", ["starting", "running", "done", "failed", "stopped"]),
+                string("detail", "Short current stage or update."),
+                string("recentOutput", "Latest useful output shown in the progress card."),
+            ]),
+            g("presence.agent_update", "Update progress for an existing parked agent without changing its source binding.", [
+                string("agentId", "Parked agent id returned by presence.agent_park."),
+            ], [
+                enumeration("status", "Current progress state.", ["starting", "running", "done", "failed", "stopped"]),
+                string("detail", "Short current stage or update."),
+                string("recentOutput", "Latest useful output shown in the progress card."),
+            ]),
+            g("presence.agent_dismiss", "Remove a finished parked-agent card without closing its source surface.", [
+                string("agentId", "Parked agent id returned by presence.agent_park."),
+            ]),
 
             g("system.accessibility_audit", "Validate that every visible native Infinitty control has the shared accessible name and identifier used by Voice, Chat, VoiceOver, and UI automation."),
             g("system.settings_get", "Read canonical app settings.", [], [array("keys", "Optional setting-key filter.", itemSchema: schema("string", "Setting key."))]),

@@ -459,6 +459,12 @@ final class VoiceCommandBridgeTests: XCTestCase {
                     ],
                 ]],
             ])
+        let repeatedOutput = await controller.dispatchToolForTesting(
+            name: "infinitty_command",
+            args: [
+                "domain": "layout",
+                "actions": [["op": "pane.list"]],
+            ])
         let object = try XCTUnwrap(
             JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
 
@@ -467,5 +473,47 @@ final class VoiceCommandBridgeTests: XCTestCase {
         XCTAssertEqual(started.count, 1)
         XCTAssertEqual(started.first?.work, request)
         XCTAssertEqual(started.first?.destination, .sharedChat)
+        XCTAssertEqual(repeatedOutput, output)
+    }
+
+    @MainActor
+    func testExplicitTerminalCommandIsNotAutomaticallyDelegated() async throws {
+        let controller = VoiceController()
+        let handler = FloatingCursorToolHandler()
+        controller.toolHandler = handler
+        var started = 0
+        handler.onStartAgent = { _ in
+            started += 1
+            return UUID()
+        }
+        var canonicalCalls = 0
+        controller.canonicalCommandDispatch = { _ in
+            canonicalCalls += 1
+            return "{\"ok\":true,\"results\":[]}"
+        }
+        let session = RealtimeVoiceSession(config: .init(
+            provider: .openai,
+            url: try XCTUnwrap(URL(string: "wss://example.invalid/realtime")),
+            apiKey: "test", voice: "test", instructions: "test", tools: [],
+            inputDeviceID: nil))
+        controller.installRealtimeCallbacks(on: session)
+        session.onTranscript?(VoiceTranscriptTurn(
+            id: "user-explicit-terminal", role: "user",
+            text: "Run this command in the terminal: rg -n voice Sources",
+            timestamp: Date()))
+        await Task.yield()
+
+        _ = await controller.dispatchToolForTesting(
+            name: "infinitty_command",
+            args: [
+                "domain": "terminal",
+                "actions": [[
+                    "op": "terminal.run",
+                    "arguments": ["command": "rg -n voice Sources"],
+                ]],
+            ])
+
+        XCTAssertEqual(canonicalCalls, 1)
+        XCTAssertEqual(started, 0)
     }
 }

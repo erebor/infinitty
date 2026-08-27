@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import Darwin
 import InfinittyCommandCore
 
 private enum TerminalWindowRole {
@@ -5468,6 +5469,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         utilityRecords(in: window).count
     }
 
+    @MainActor
+    func setVoiceWorkerPaneVisibleForTesting(
+        _ pane: UtilityPaneView,
+        visible: Bool,
+        restoring responder: NSResponder? = nil
+    ) {
+        guard let record = utilityRecord(forPane: pane) else { return }
+        setVoiceWorkerChatVisible(
+            record, visible: visible, restoring: responder)
+    }
+
     var collaborationInstanceIDForTesting: String {
         collaborationInstanceID
     }
@@ -8545,6 +8557,90 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         case "presence.activity", "presence.activity_show":
             guard let text = arguments["text"] as? String else { return missing("text") }
             return legacy("activity \(text)", changed: true)
+        case "presence.agent_park":
+            guard let agent = (arguments["agent"] as? String)?.nilIfBlank else {
+                return missing("agent")
+            }
+            guard let task = (arguments["task"] as? String)?.nilIfBlank else {
+                return missing("task")
+            }
+            let sourcePaneID = (arguments["_sourcePaneId"] as? String)?.nilIfBlank
+            let sourceProcessID = (arguments["_sourceProcessId"] as? NSNumber)
+                .map { pid_t($0.int32Value) }
+            let openSource: @MainActor () -> Void = { [weak self] in
+                self?.openParkedAgentSource(
+                    paneID: sourcePaneID, processID: sourceProcessID)
+            }
+            return onMain { () -> CanonicalActionExecution in
+                MainActor.assumeIsolated {
+                    let sourceName = (arguments["_sourceDisplayName"] as? String)?
+                        .nilIfBlank ?? agent
+                    let source: VoiceAgentDockSource = sourcePaneID == nil
+                        ? .external(displayName: sourceName)
+                        : .infinittyTerminal
+                    let store = VoiceHub.shared.agentStore
+                    let id = store.park(
+                        agentName: agent, task: task, source: source,
+                        binding: .init(open: openSource))
+                    let status = (arguments["status"] as? String)
+                        .flatMap(VoiceAgentDockStatus.init(rawValue:)) ?? .running
+                    store.update(
+                        id, status: status,
+                        detail: (arguments["detail"] as? String)?.nilIfBlank,
+                        recentOutput: (arguments["recentOutput"] as? String)?.nilIfBlank)
+                    return ([
+                        "agentId": id.uuidString.lowercased(),
+                        "source": source.accessibilityTarget,
+                        "status": status.rawValue,
+                    ], nil, true)
+                }
+            } ?? (nil, canonicalTimeoutError(), false)
+        case "presence.agent_update":
+            guard let rawID = (arguments["agentId"] as? String)?.nilIfBlank,
+                  let id = UUID(uuidString: rawID) else {
+                return missing("agentId")
+            }
+            return onMain { () -> CanonicalActionExecution in
+                MainActor.assumeIsolated {
+                    let store = VoiceHub.shared.agentStore
+                    guard store.items.contains(where: { $0.id == id }) else {
+                        return self.canonicalResourceNotFound(
+                            "parked agent", id: rawID)
+                    }
+                    let status = (arguments["status"] as? String)
+                        .flatMap(VoiceAgentDockStatus.init(rawValue:))
+                    store.update(
+                        id, status: status,
+                        detail: (arguments["detail"] as? String)?.nilIfBlank,
+                        recentOutput: (arguments["recentOutput"] as? String)?.nilIfBlank)
+                    return ([
+                        "agentId": id.uuidString.lowercased(),
+                        "status": store.items.first(where: { $0.id == id })?
+                            .status.rawValue ?? "running",
+                    ], nil, true)
+                }
+            } ?? (nil, canonicalTimeoutError(), false)
+        case "presence.agent_dismiss":
+            guard let rawID = (arguments["agentId"] as? String)?.nilIfBlank,
+                  let id = UUID(uuidString: rawID) else {
+                return missing("agentId")
+            }
+            return onMain { () -> CanonicalActionExecution in
+                MainActor.assumeIsolated {
+                    let store = VoiceHub.shared.agentStore
+                    guard let item = store.items.first(where: { $0.id == id }) else {
+                        return self.canonicalResourceNotFound(
+                            "parked agent", id: rawID)
+                    }
+                    guard [.done, .failed, .stopped].contains(item.status) else {
+                        return (nil, self.canonicalError(
+                            code: "AGENT_STILL_RUNNING", category: "state",
+                            message: "Stop or finish the agent before dismissing it."), false)
+                    }
+                    store.dismiss(id)
+                    return (["agentId": id.uuidString.lowercased()], nil, true)
+                }
+            } ?? (nil, canonicalTimeoutError(), false)
         case "presence.cursor", "presence.cursor_set", "presence.cursor_remove":
             var adapted = arguments
             if operation == "presence.cursor_remove" { adapted["action"] = "remove" }
@@ -9196,6 +9292,33 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             }
         case "presence.activity_show":
             if arguments["text"] as? String == nil { return missing("text") }
+        case "presence.agent_park":
+            if (arguments["agent"] as? String)?.nilIfBlank == nil {
+                return missing("agent")
+            }
+            if (arguments["task"] as? String)?.nilIfBlank == nil {
+                return missing("task")
+            }
+            if let status = arguments["status"] as? String,
+               VoiceAgentDockStatus(rawValue: status) == nil {
+                return (nil, canonicalError(
+                    code: "INVALID_AGENT_STATUS", category: "validation",
+                    message: "status must be starting, running, done, failed, or stopped.",
+                    field: "status"), false)
+            }
+        case "presence.agent_update":
+            guard let rawID = (arguments["agentId"] as? String)?.nilIfBlank,
+                  UUID(uuidString: rawID) != nil else { return missing("agentId") }
+            if let status = arguments["status"] as? String,
+               VoiceAgentDockStatus(rawValue: status) == nil {
+                return (nil, canonicalError(
+                    code: "INVALID_AGENT_STATUS", category: "validation",
+                    message: "status must be starting, running, done, failed, or stopped.",
+                    field: "status"), false)
+            }
+        case "presence.agent_dismiss":
+            guard let rawID = (arguments["agentId"] as? String)?.nilIfBlank,
+                  UUID(uuidString: rawID) != nil else { return missing("agentId") }
         case "presence.cursor_set", "presence.cursor_remove":
             guard arguments["agent_id"] as? String != nil
                     || arguments["agentId"] as? String != nil else {
@@ -9933,7 +10056,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             "surface.list", "surface.present", "surface.close",
             "presence.cursor_set", "presence.cursor_remove",
             "presence.annotation_add", "presence.annotation_clear",
-            "presence.activity_show",
+            "presence.activity_show", "presence.agent_park",
+            "presence.agent_update", "presence.agent_dismiss",
             "system.settings_open", "system.about_open", "system.permission_open",
             "system.permission_status", "system.permission_request",
             "system.accessibility_audit",
@@ -11389,6 +11513,48 @@ extension AppDelegate {
         for chatID in staleChatIDs { hub.unregisterVoiceChat(chatID) }
     }
 
+    /// Restore the surface that actually owns an MCP-parked worker. A pane id
+    /// wins because it identifies one exact Infinitty terminal; otherwise walk
+    /// the caller's process ancestry until the owning GUI application can be
+    /// activated. No new Chat is created by this path.
+    @MainActor
+    private func openParkedAgentSource(
+        paneID: String?, processID: pid_t?
+    ) {
+        if let paneID,
+           let pane = controlPane(withHandle: paneID),
+           let window = pane.window {
+            NSApp.activate(ignoringOtherApps: true)
+            pane.isHidden = false
+            window.makeKeyAndOrderFront(nil)
+            restorePaneZoom(revealing: pane)
+            window.makeFirstResponder(pane)
+            updatePaneSelection(in: window, focused: pane)
+            return
+        }
+        guard var candidate = processID, candidate > 1 else { return }
+        var visited = Set<pid_t>()
+        while candidate > 1, visited.insert(candidate).inserted {
+            if let application = NSRunningApplication(
+                processIdentifier: candidate),
+               application.activate(options: [.activateAllWindows]) {
+                return
+            }
+            guard let parent = Self.parentProcessID(of: candidate),
+                  parent != candidate else { return }
+            candidate = parent
+        }
+    }
+
+    private static func parentProcessID(of processID: pid_t) -> pid_t? {
+        var info = proc_bsdinfo()
+        let size = MemoryLayout<proc_bsdinfo>.stride
+        let read = proc_pidinfo(
+            processID, PROC_PIDTBSDINFO, 0, &info, Int32(size))
+        guard read == Int32(size), info.pbi_ppid > 0 else { return nil }
+        return pid_t(info.pbi_ppid)
+    }
+
     /// Voice-created agents default to one shared Chat workroom. A terminal is
     /// retained as an explicit destination for users who ask for a shell.
     @MainActor
@@ -11420,7 +11586,9 @@ extension AppDelegate {
             created.1.launch()
         }
 
+        let previousFirstResponder = window.firstResponder
         let record: UtilityPanelRecord
+        var createdWorkerChat = false
         switch request.destination {
         case .chat:
             guard let chatID = request.chatID,
@@ -11436,19 +11604,11 @@ extension AppDelegate {
                 throw VoiceAgentDockError.actionUnavailable("create a Chat pane")
             }
             record = created
+            createdWorkerChat = true
         case .sharedChat:
             if let id = hub.voiceWorkroomChatID,
                let existing = chatRecord(withID: id) {
                 record = existing
-            } else if let existing = voicePreferredChatRecord(in: window) {
-                record = existing
-                guard let assistant = existing.assistant else {
-                    throw VoiceAgentDockError.actionUnavailable(
-                        "reach the current Chat pane")
-                }
-                hub.setVoiceWorkroom(
-                    chatID: existing.ledgerID,
-                    threadID: assistant.controlState().activeThreadID)
             } else {
                 guard let created = openUtilityPanel(
                     .chat, in: window, forceNewInstance: true,
@@ -11461,6 +11621,7 @@ extension AppDelegate {
                     throw VoiceAgentDockError.actionUnavailable(
                         "reach the voice Chat workroom")
                 }
+                createdWorkerChat = true
                 hub.setVoiceWorkroom(
                     chatID: created.ledgerID,
                     threadID: assistant.controlState().activeThreadID)
@@ -11472,6 +11633,11 @@ extension AppDelegate {
         guard let assistant = record.assistant else {
             throw VoiceAgentDockError.actionUnavailable("reach the Chat agent roster")
         }
+        if createdWorkerChat {
+            setVoiceWorkerChatVisible(
+                record, visible: false,
+                restoring: previousFirstResponder)
+        }
         if request.destination == .sharedChat,
            let threadID = hub.voiceWorkroomThreadID {
             _ = assistant.selectThreadFromControl(threadID)
@@ -11479,21 +11645,38 @@ extension AppDelegate {
         if let cwd { assistant.setWorkspaceDirectory(cwd) }
         assistant.mergeVoiceConversation(hub.controller.transcript)
         let agentThreadID = assistant.controlState().activeThreadID
-        let configured = try assistant.addOrReuseAgentFromControl(
-            query: request.agent, alias: request.name, effort: request.effort)
+        let configured: ConfiguredChatAgent
+        if request.destination == .chat {
+            configured = try assistant.addOrReuseAgentFromControl(
+                query: request.agent, alias: request.name,
+                effort: request.effort)
+        } else {
+            configured = try assistant.addAgentFromControl(
+                query: request.agent, alias: request.name,
+                effort: request.effort)
+        }
         hub.registerVoiceChat(chatID: record.ledgerID, threadID: agentThreadID)
 
         let store = hub.agentStore
         let itemID = store.park(
-            agentName: configured.displayName, task: request.work)
+            agentName: configured.displayName, task: request.work,
+            source: .infinittyChat)
         store.bind(itemID, binding: .init(
             open: { [weak self, weak record] in
                 guard let self, let record, let window = record.ownerWindow else { return }
                 NSApp.activate(ignoringOtherApps: true)
                 window.makeKeyAndOrderFront(nil)
-                self.restorePaneZoom(revealing: record.pane)
+                self.setVoiceWorkerChatVisible(record, visible: true)
                 _ = record.assistant?.selectThreadFromControl(agentThreadID)
                 record.controller?.focusChatInput()
+            },
+            hide: { [weak self, weak record] in
+                guard let self, let record else { return }
+                self.setVoiceWorkerChatVisible(record, visible: false)
+            },
+            isVisible: { [weak record] in
+                guard let record else { return false }
+                return record.pane.window != nil && !record.pane.isHidden
             },
             message: { [weak assistant, weak hub] message in
                 guard let assistant, let hub else {
@@ -11513,8 +11696,16 @@ extension AppDelegate {
             },
             acceptsFollowUpsWhenDone: true))
         store.update(itemID, status: .running, detail: "@\(configured.alias) in \(record.ledgerID)")
-        try assistant.submitToAgentFromControl(
-            agentID: configured.id, threadID: agentThreadID, text: request.work)
+        do {
+            try assistant.submitToAgentFromControl(
+                agentID: configured.id, threadID: agentThreadID,
+                text: request.work)
+        } catch {
+            store.update(
+                itemID, status: .failed,
+                detail: "Could not dispatch the task: \(error.localizedDescription)")
+            throw error
+        }
         hub.monitor(
             assistant: assistant, agentID: configured.id,
             threadID: agentThreadID, itemID: itemID)
@@ -11531,15 +11722,41 @@ extension AppDelegate {
     }
 
     @MainActor
-    private func voicePreferredChatRecord(in window: NSWindow) -> UtilityPanelRecord? {
-        if let focusedView = window.firstResponder as? NSView,
-           let focused = utilityRecords(in: window).last(where: { record in
-               record.kind == .chat
-                   && (focusedView === record.pane || focusedView.isDescendant(of: record.pane))
-           }) {
-            return focused
+    private func setVoiceWorkerChatVisible(
+        _ record: UtilityPanelRecord,
+        visible: Bool,
+        restoring responder: NSResponder? = nil
+    ) {
+        guard let window = record.ownerWindow else { return }
+        if visible {
+            record.pane.isHidden = false
+            restorePaneZoom(revealing: record.pane)
+            record.pane.superview?.layoutSubtreeIfNeeded()
+            window.makeFirstResponder(record.pane)
+            recordPaneLedgerNote(
+                in: window, paneID: record.ledgerID,
+                reason: "voice-worker-opened", origin: "voice-agent-dock")
+            return
         }
-        return utilityRecord(.chat, in: window)
+
+        restorePaneZoom(containing: record.pane, refocus: false)
+        record.pane.isHidden = true
+        record.pane.superview?.layoutSubtreeIfNeeded()
+
+        if let view = responder as? NSView,
+           view.window === window,
+           view !== record.pane,
+           !view.isDescendant(of: record.pane),
+           !view.isHidden {
+            window.makeFirstResponder(view)
+        } else if let fallback = paneLeafViews(in: window).first(where: {
+            $0 !== record.pane && !$0.isHidden
+        }) {
+            window.makeFirstResponder(fallback)
+        }
+        recordPaneLedgerNote(
+            in: window, paneID: record.ledgerID,
+            reason: "voice-worker-parked", origin: "voice-agent-dock")
     }
 
     @MainActor
@@ -11563,7 +11780,9 @@ extension AppDelegate {
         let session = openBackgroundTab(
             cwd: cwd, launchCommand: launch.command(work: work),
             beforeLaunch: { session in
-                let itemID = store.park(agentName: launch.provider.displayName, task: work)
+                let itemID = store.park(
+                    agentName: launch.provider.displayName, task: work,
+                    source: .infinittyTerminal)
                 parkedID = itemID
                 store.bind(itemID, binding: .init(
                     open: { [weak session] in

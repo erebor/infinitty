@@ -378,6 +378,53 @@ final class VoicePermissionAndCursorTests: XCTestCase {
             .fullDisplay)
     }
 
+    func testWholeScreenAndSystemChromeQuestionsRequestFullDisplayVision() {
+        XCTAssertTrue(VoiceScreenQueryPolicy.requestsFullDisplay(
+            scope: nil, question: "Show me my whole screen"))
+        XCTAssertTrue(VoiceScreenQueryPolicy.requestsFullDisplay(
+            scope: nil, question: "Point to the Apple menu"))
+        XCTAssertTrue(VoiceScreenQueryPolicy.requestsFullDisplay(
+            scope: nil, question: "Where is the macOS Dock?"))
+        XCTAssertFalse(VoiceScreenQueryPolicy.requestsFullDisplay(
+            scope: "active_window", question: "Where is the Apple menu?"))
+    }
+
+    func testSystemChromeTargetsHaveDeterministicDisplayCoordinates() throws {
+        let display = CGRect(x: 100, y: 200, width: 1600, height: 900)
+        let apple = try XCTUnwrap(VoiceSystemScreenTargetResolver.target(
+            for: "Apple menu", displayBounds: display, menuBarHeight: 28))
+        XCTAssertEqual(apple.label, "Apple menu")
+        XCTAssertEqual(apple.quartzRect, CGRect(x: 102, y: 201, width: 38, height: 28))
+
+        let dock = try XCTUnwrap(VoiceSystemScreenTargetResolver.target(
+            for: "macOS Dock", displayBounds: display,
+            dockOrientation: "right"))
+        XCTAssertEqual(dock.label, "macOS Dock")
+        XCTAssertEqual(dock.quartzRect.maxX, display.maxX)
+        XCTAssertGreaterThan(dock.quartzRect.height, display.height * 0.9)
+    }
+
+    func testLatestScreenCaptureIsPersistedForPreviewAndLaterTurns() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = VoiceScreenArtifactStore(directoryURL: directory)
+        let capture = VoiceScreenCapture(
+            imageData: Data([0xFF, 0xD8, 0xFF, 0xD9]),
+            window: VoiceComputerUseWindowInfo(
+                id: 1, pid: 2, owner: "Infinitty", name: "Screen",
+                quartzBounds: CGRect(x: 0, y: 0, width: 100, height: 100)),
+            pixelSize: CGSize(width: 100, height: 100))
+
+        let url = try store.save(capture)
+
+        XCTAssertEqual(url.lastPathComponent, "Latest Screen.jpg")
+        XCTAssertEqual(try Data(contentsOf: url), capture.imageData)
+        XCTAssertEqual(
+            VoiceScreenArtifactStore(directoryURL: directory).latestURL,
+            url)
+    }
+
     func testActiveWindowCapturePrefersExactWindowAndFallsBackOnlyToSameProcess() {
         let target = VoiceComputerUseWindowInfo(
             id: 42, pid: 9001, owner: "Target", name: "Document",

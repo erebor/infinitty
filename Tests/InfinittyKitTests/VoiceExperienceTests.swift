@@ -23,7 +23,7 @@ final class VoiceExperienceTests: XCTestCase {
             Set([
                 "infinitty_command",
                 "permission_status", "permission_request", "permission_settings", "cursor_action",
-                "caption_cursor", "screen_context", "point_at", "annotate_screen",
+                "caption_cursor", "screen_snapshot", "screen_context", "point_at", "annotate_screen",
                 "clear_annotations", "menu_action", "clipboard_action",
                 "conversation_quality",
                 "click_element", "click_at", "type_text", "press_key", "scroll",
@@ -37,6 +37,7 @@ final class VoiceExperienceTests: XCTestCase {
         let names = VoiceToolCatalog.definitions.compactMap { $0["name"] as? String }
         let startAgent = try XCTUnwrap(names.firstIndex(of: "start_agent"))
         let screenContext = try XCTUnwrap(names.firstIndex(of: "screen_context"))
+        let screenSnapshot = try XCTUnwrap(names.firstIndex(of: "screen_snapshot"))
         let clickElement = try XCTUnwrap(names.firstIndex(of: "click_element"))
         let openURL = try XCTUnwrap(names.firstIndex(of: "open_url"))
         let openApp = try XCTUnwrap(names.firstIndex(of: "open_app"))
@@ -49,6 +50,7 @@ final class VoiceExperienceTests: XCTestCase {
         XCTAssertLessThan(startAgent, clickElement)
         XCTAssertLessThan(openURL, openApp)
         XCTAssertLessThan(captionCursor, screenContext)
+        XCTAssertLessThan(screenSnapshot, screenContext)
         XCTAssertLessThan(annotateScreen, screenContext)
         XCTAssertLessThan(menuAction, screenContext)
         XCTAssertLessThan(clipboardAction, screenContext)
@@ -61,12 +63,18 @@ final class VoiceExperienceTests: XCTestCase {
         XCTAssertTrue(instructions.contains("assume the Infinitty action first"))
         XCTAssertTrue(instructions.contains("means caption_cursor"))
         XCTAssertTrue(instructions.contains("means annotate_screen"))
-        XCTAssertTrue(instructions.contains("means menu_action"))
+        XCTAssertTrue(instructions.contains("means point_at"))
+        XCTAssertTrue(instructions.contains("means screen_snapshot"))
+        XCTAssertTrue(instructions.contains("must reuse the persisted latest capture"))
+        XCTAssertTrue(instructions.contains("are not Infinitty surfaces"))
         XCTAssertTrue(instructions.contains("means clipboard_action"))
         XCTAssertTrue(instructions.contains("conversation_quality reports"))
         XCTAssertTrue(instructions.contains("never ask the user to name a provider"))
         XCTAssertTrue(instructions.contains("do not call list_agents before start_agent"))
         XCTAssertTrue(instructions.contains("an empty parked list is the reason to create one"))
+        XCTAssertTrue(instructions.contains("voice remains the orchestrator"))
+        XCTAssertTrue(instructions.contains("dedicated hidden workroom"))
+        XCTAssertTrue(instructions.contains("never adopt or focus an unrelated visible Chat"))
     }
 
     func testAgentLaunchResolverAcceptsOnlyInstalledNamedProviders() throws {
