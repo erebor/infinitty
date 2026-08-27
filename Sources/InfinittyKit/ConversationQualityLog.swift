@@ -353,60 +353,74 @@ final class ConversationQualityLog: @unchecked Sendable {
                 guard data.count + 2 <= maximumFileBytes else { return }
                 data.insert(0x0A, at: data.startIndex)
                 data.append(0x0A)
-                var url = logURL(
-                    for: event.timestamp, anticipatedBytes: data.count)
-                beforeDataFileOpen?(url)
-                var opened = try openLogFile(at: url)
-                if let identity = opened.createdIdentity {
-                    processCreatedFileIdentities[
-                        url.lastPathComponent] = identity
-                }
-                var handle = opened.handle
-                defer { try? handle.close() }
-                try handle.seekToEnd()
-                var expectedOffset = Int(handle.offsetInFile)
-                var replayOffset = min(
-                    processedBytes[url.lastPathComponent] ?? expectedOffset,
-                    expectedOffset)
-                beforeDataFileAppend?(url)
-                try handle.seekToEnd()
-                let observedOffset = Int(handle.offsetInFile)
-                if observedOffset + data.count > maximumFileBytes {
-                    if observedOffset > expectedOffset {
+                var selectedURL: URL?
+                var selectedHandle: FileHandle?
+                var expectedOffset = 0
+                var replayOffset = 0
+                var shouldInvokeAppendHook = true
+                for _ in 0..<8 {
+                    let candidateURL = logURL(
+                        for: event.timestamp, anticipatedBytes: data.count)
+                    let existedBeforeOpenHook = fileManager.fileExists(
+                        atPath: candidateURL.path)
+                    beforeDataFileOpen?(candidateURL)
+                    let opened = try openLogFile(at: candidateURL)
+                    if let identity = opened.createdIdentity {
+                        processCreatedFileIdentities[
+                            candidateURL.lastPathComponent] = identity
+                    }
+                    let candidateHandle = opened.handle
+                    try candidateHandle.seekToEnd()
+                    let candidateExpectedOffset = Int(
+                        candidateHandle.offsetInFile)
+                    let candidateReplayOffset = min(
+                        processedBytes[candidateURL.lastPathComponent]
+                            ?? (existedBeforeOpenHook
+                                ? candidateExpectedOffset : 0),
+                        candidateExpectedOffset)
+                    if shouldInvokeAppendHook {
+                        beforeDataFileAppend?(candidateURL)
+                        shouldInvokeAppendHook = false
+                    }
+                    try candidateHandle.seekToEnd()
+                    let observedOffset = Int(candidateHandle.offsetInFile)
+                    guard observedOffset + data.count > maximumFileBytes else {
+                        selectedURL = candidateURL
+                        selectedHandle = candidateHandle
+                        expectedOffset = candidateExpectedOffset
+                        replayOffset = candidateReplayOffset
+                        break
+                    }
+
+                    if observedOffset > candidateReplayOffset {
                         if let replay = scanEvents(
-                            in: url, from: replayOffset,
+                            in: candidateURL, from: candidateReplayOffset,
                             through: observedOffset) {
                             replay.events.forEach(applyToAggregate)
                             if replay.hasDamage {
                                 legacyUnresolvedSegments.insert(
-                                    url.lastPathComponent)
+                                    candidateURL.lastPathComponent)
                             }
                         } else {
                             legacyUnresolvedSegments.insert(
-                                url.lastPathComponent)
+                                candidateURL.lastPathComponent)
                         }
-                        processedBytes[url.lastPathComponent] = observedOffset
+                        processedBytes[
+                            candidateURL.lastPathComponent] = observedOffset
                     }
-                    try handle.close()
-                    url = logURL(
-                        for: event.timestamp, anticipatedBytes: data.count)
-                    beforeDataFileOpen?(url)
-                    opened = try openLogFile(at: url)
-                    if let identity = opened.createdIdentity {
-                        processCreatedFileIdentities[
-                            url.lastPathComponent] = identity
-                    }
-                    handle = opened.handle
-                    try handle.seekToEnd()
-                    expectedOffset = Int(handle.offsetInFile)
-                    replayOffset = min(
-                        processedBytes[url.lastPathComponent]
-                            ?? expectedOffset,
-                        expectedOffset)
+                    checkpointReplacementIdentityIfNeeded(for: candidateURL)
+                    try candidateHandle.close()
                 }
+                guard let url = selectedURL, let handle = selectedHandle else {
+                    enforceRetention()
+                    persistCheckpoint()
+                    return
+                }
+                defer { try? handle.close() }
                 try handle.write(contentsOf: data)
                 let finalOffset = Int(handle.offsetInFile)
-                if finalOffset > expectedOffset + data.count {
+                if replayOffset < expectedOffset
+                    || finalOffset > expectedOffset + data.count {
                     if let replay = scanEvents(
                         in: url, from: replayOffset, through: finalOffset) {
                         replay.events.forEach(applyToAggregate)
@@ -428,12 +442,7 @@ final class ConversationQualityLog: @unchecked Sendable {
                     applyToAggregate(storedEvent)
                 }
                 processedBytes[url.lastPathComponent] = finalOffset
-                if let identity = processCreatedFileIdentities[
-                    url.lastPathComponent],
-                   hasQuarantinedEvidence(for: url.lastPathComponent) {
-                    legacyCheckpointedReplacementIdentities[
-                        url.lastPathComponent] = identity
-                }
+                checkpointReplacementIdentityIfNeeded(for: url)
                 enforceRetention()
                 persistCheckpoint()
             }
@@ -859,6 +868,13 @@ final class ConversationQualityLog: @unchecked Sendable {
                 marker.deletingPathExtension().lastPathComponent + ".evidence")
             return fileManager.fileExists(atPath: evidence.path)
         }
+    }
+
+    private func checkpointReplacementIdentityIfNeeded(for url: URL) {
+        let name = url.lastPathComponent
+        guard let identity = processCreatedFileIdentities[name],
+              hasQuarantinedEvidence(for: name) else { return }
+        legacyCheckpointedReplacementIdentities[name] = identity
     }
 
     private func reconcileDiscardMarkers() {

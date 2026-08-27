@@ -827,6 +827,84 @@ final class ConversationQualityLogTests: XCTestCase {
         XCTAssertEqual(restarted.legacyUnresolvedSegmentCount(), 1)
     }
 
+    func testRotatedReplacementIdentityPreventsReplayAfterEvidenceDeletion() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        let summaryURL = directory.appendingPathComponent("quality-summary.json")
+        try JSONEncoder().encode(ConversationQualitySummary(
+            eventCount: 1, messageCount: 1, toolCallCount: 0,
+            failedToolCallCount: 0, signalCounts: [:], toolFailureCounts: [:]))
+            .write(to: summaryURL)
+        let checkpointDate = try XCTUnwrap(summaryURL.resourceValues(
+            forKeys: [.contentModificationDateKey]).contentModificationDate)
+        let segmentURL = directory.appendingPathComponent("2026-04-06.jsonl")
+        try Data(repeating: 0x78, count: 300).write(to: segmentURL)
+        try FileManager.default.setAttributes(
+            [.creationDate: checkpointDate.addingTimeInterval(1),
+             .modificationDate: checkpointDate.addingTimeInterval(1)],
+            ofItemAtPath: segmentURL.path)
+        let keepEvidence: (URL) throws -> Void = { url in
+            if url.pathExtension == "evidence" {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            try FileManager.default.removeItem(at: url)
+        }
+        let migrated = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 1_024, removeData: keepEvidence)
+        XCTAssertEqual(migrated.summary().eventCount, 1)
+
+        let timestamp = try XCTUnwrap(
+            ISO8601DateFormatter().date(from: "2026-04-06T12:00:00Z"))
+        let externalEvent = ConversationQualityEvent(
+            timestamp: timestamp, conversationID: "external", surface: "chat",
+            kind: "message", role: "You",
+            text: String(repeating: "x", count: 700),
+            tool: nil, toolPhase: nil, toolSucceeded: nil, toolErrorCode: nil,
+            argumentKeys: nil, signals: [])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var framedEvent = Data([0x0A])
+        framedEvent.append(contentsOf: try encoder.encode(externalEvent))
+        framedEvent.append(0x0A)
+        XCTAssertGreaterThan(framedEvent.count, 800)
+        XCTAssertLessThanOrEqual(framedEvent.count, 1_024)
+        let externalData = framedEvent
+        let externalCount = 1
+        var injected = false
+        let writer = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 8_192, removeData: keepEvidence,
+            beforeDataFileAppend: { url in
+                guard !injected else { return }
+                injected = true
+                guard let handle = try? FileHandle(forWritingTo: url) else {
+                    return
+                }
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: externalData)
+            })
+        writer.recordMessage(
+            conversationID: "main", surface: "chat", role: "You",
+            text: "local rotated event", timestamp: timestamp)
+        let expectedCount = 2 + externalCount
+        XCTAssertEqual(writer.summary().eventCount, expectedCount)
+
+        let restarted = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 8_192)
+        XCTAssertEqual(restarted.summary().eventCount, expectedCount)
+        XCTAssertEqual(
+            ConversationQualityLog(
+                directoryURL: directory, maximumFileBytes: 1_024,
+                maximumTotalBytes: 8_192).summary().eventCount,
+            expectedCount)
+    }
+
     func testEqualLengthExternalReplacementRemainsUnresolvedDuringLiveRecovery() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -1067,6 +1145,38 @@ final class ConversationQualityLogTests: XCTestCase {
         XCTAssertEqual(restarted.legacyUnresolvedSegmentCount(), 1)
     }
 
+    func testValidEventCreatedBeforeOpenIsAggregatedExactlyOnce() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
+        let externalEvent = ConversationQualityEvent(
+            timestamp: timestamp, conversationID: "external", surface: "chat",
+            kind: "message", role: "You", text: "created before open",
+            tool: nil, toolPhase: nil, toolSucceeded: nil, toolErrorCode: nil,
+            argumentKeys: nil, signals: [])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var externalData = Data([0x0A])
+        externalData.append(contentsOf: try encoder.encode(externalEvent))
+        externalData.append(0x0A)
+        var injected = false
+        let log = ConversationQualityLog(
+            directoryURL: directory,
+            beforeDataFileOpen: { url in
+                guard !injected else { return }
+                injected = true
+                try? externalData.write(to: url)
+            })
+        log.recordMessage(
+            conversationID: "main", surface: "chat", role: "You",
+            text: "local append", timestamp: timestamp)
+        XCTAssertEqual(log.summary().eventCount, 2)
+        XCTAssertEqual(
+            ConversationQualityLog(directoryURL: directory).summary().eventCount,
+            2)
+    }
+
     func testMalformedInterveningAppendKeepsLocalEventAfterCheckpointFailure() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -1152,7 +1262,14 @@ final class ConversationQualityLogTests: XCTestCase {
         var appendNumber = 0
         let log = ConversationQualityLog(
             directoryURL: directory, maximumFileBytes: 1_024,
-            maximumTotalBytes: 4_096,
+            maximumTotalBytes: 8_192,
+            beforeDataFileOpen: { url in
+                guard url.lastPathComponent.hasSuffix("-1.jsonl"),
+                      !FileManager.default.fileExists(atPath: url.path) else {
+                    return
+                }
+                try? Data(repeating: 0x79, count: 974).write(to: url)
+            },
             beforeDataFileAppend: { url in
                 appendNumber += 1
                 guard appendNumber == 2,
@@ -1180,7 +1297,7 @@ final class ConversationQualityLogTests: XCTestCase {
             at: directory, includingPropertiesForKeys: [.fileSizeKey]).filter {
                 $0.pathExtension == "jsonl"
             }
-        XCTAssertEqual(files.count, 2)
+        XCTAssertEqual(files.count, 3)
         let sizes = try files.map {
             try $0.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         }
@@ -1188,7 +1305,7 @@ final class ConversationQualityLogTests: XCTestCase {
         XCTAssertEqual(
             ConversationQualityLog(
                 directoryURL: directory, maximumFileBytes: 1_024,
-                maximumTotalBytes: 4_096).summary().eventCount,
+                maximumTotalBytes: 8_192).summary().eventCount,
             2)
     }
 
