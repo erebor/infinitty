@@ -724,9 +724,19 @@ final class ConversationQualityLogTests: XCTestCase {
             text: "checkpointed replacement", timestamp: replacementDate)
         XCTAssertEqual(log.summary().eventCount, 2)
 
+        let restarted = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 1_024,
+            removeData: { url in
+                if url.pathExtension == "evidence", !allowEvidenceRemoval {
+                    throw CocoaError(.fileWriteNoPermission)
+                }
+                try FileManager.default.removeItem(at: url)
+            })
+        XCTAssertEqual(restarted.summary().eventCount, 2)
         allowEvidenceRemoval = true
-        XCTAssertEqual(log.summary().eventCount, 2)
-        XCTAssertEqual(log.legacyUnresolvedSegmentCount(), 0)
+        XCTAssertEqual(restarted.summary().eventCount, 2)
+        XCTAssertEqual(restarted.legacyUnresolvedSegmentCount(), 0)
     }
 
     func testEqualLengthExternalReplacementRemainsUnresolvedDuringLiveRecovery() throws {
@@ -896,6 +906,9 @@ final class ConversationQualityLogTests: XCTestCase {
         XCTAssertEqual(
             Set(events.compactMap(\.text)),
             Set(["external append", "main append"]))
+        XCTAssertEqual(log.summary().eventCount, 2)
+        let restarted = ConversationQualityLog(directoryURL: directory)
+        XCTAssertEqual(restarted.summary().eventCount, 2)
     }
 
     func testConcurrentSelectionHonorsFileAndTotalRetentionCaps() throws {
@@ -1330,9 +1343,11 @@ final class ConversationQualityLogTests: XCTestCase {
             }
         }
 
+        var synchronousReadCount = 0
         let handler = FloatingCursorToolHandler(
             conversationQualityLog: ConversationQualityLog(
-                directoryURL: directory))
+                directoryURL: directory,
+                synchronousReadObserver: { synchronousReadCount += 1 }))
         let started = expectation(description: "quality request started")
         let response = Task { @MainActor in
             started.fulfill()
@@ -1350,5 +1365,64 @@ final class ConversationQualityLogTests: XCTestCase {
         descriptor = -1
         let raw = try await response.value
         XCTAssertTrue(raw.contains(#""ok":true"#))
+        XCTAssertEqual(synchronousReadCount, 0)
+    }
+
+    func testDirectoryLockRetriesInterruptedAcquisitionAndClosesDescriptor() {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let counterLock = NSLock()
+        var shouldInterrupt = true
+        var interruptions = 0
+        var acquisitions = 0
+        var closes = 0
+        let log = ConversationQualityLog(
+            directoryURL: directory,
+            lockOperation: { descriptor, operation in
+                counterLock.lock()
+                if operation == LOCK_EX, shouldInterrupt {
+                    shouldInterrupt = false
+                    interruptions += 1
+                    counterLock.unlock()
+                    errno = EINTR
+                    return -1
+                }
+                counterLock.unlock()
+                let result = flock(descriptor, operation)
+                if result == 0, operation == LOCK_EX {
+                    counterLock.lock()
+                    acquisitions += 1
+                    counterLock.unlock()
+                }
+                return result
+            },
+            closeOperation: { descriptor in
+                counterLock.lock()
+                closes += 1
+                counterLock.unlock()
+                return Darwin.close(descriptor)
+            })
+        log.recordMessage(
+            conversationID: "eintr", surface: "chat", role: "You",
+            text: "retained after interrupted lock")
+        XCTAssertEqual(log.summary().eventCount, 1)
+
+        counterLock.lock()
+        let observedInterruptions = interruptions
+        let observedAcquisitions = acquisitions
+        let observedCloses = closes
+        counterLock.unlock()
+        XCTAssertEqual(observedInterruptions, 1)
+        XCTAssertGreaterThan(observedAcquisitions, 0)
+        XCTAssertEqual(observedCloses, observedAcquisitions)
+
+        let lockURL = directory.appendingPathComponent(".quality.lock")
+        let probe = Darwin.open(lockURL.path, O_RDWR | O_CLOEXEC | O_NOFOLLOW)
+        XCTAssertGreaterThanOrEqual(probe, 0)
+        guard probe >= 0 else { return }
+        XCTAssertEqual(flock(probe, LOCK_EX | LOCK_NB), 0)
+        XCTAssertEqual(flock(probe, LOCK_UN), 0)
+        Darwin.close(probe)
     }
 }

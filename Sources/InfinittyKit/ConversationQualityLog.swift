@@ -37,6 +37,7 @@ private struct ConversationQualityCheckpoint: Codable {
     let legacyUnresolvedSegments: [String]?
     let legacyDiscardedSegmentCount: Int?
     let legacyDiscardedSegmentIDs: [String]?
+    let legacyCheckpointedReplacementIdentities: [String: String]?
 }
 
 private struct ConversationQualityDiscardMarker: Codable {
@@ -120,6 +121,9 @@ final class ConversationQualityLog: @unchecked Sendable {
     private let beforeDataFileOpen: ((URL) -> Void)?
     private let beforeDataFileAppend: ((URL) -> Void)?
     private let readFileIdentity: ((URL) -> String?)?
+    private let synchronousReadObserver: (() -> Void)?
+    private let lockOperation: (Int32, Int32) -> Int32
+    private let closeOperation: (Int32) -> Int32
     private var previousAssistantText: [String: String] = [:]
     private var conversationRecency: [String: UInt64] = [:]
     private var conversationClock: UInt64 = 0
@@ -138,6 +142,7 @@ final class ConversationQualityLog: @unchecked Sendable {
     private var legacyUnresolvedSegments = Set<String>()
     private var legacyDiscardedBaselineCount = 0
     private var legacyDiscardedSegmentIDs = Set<String>()
+    private var legacyCheckpointedReplacementIdentities: [String: String] = [:]
 
     init(
         directoryURL: URL? = nil,
@@ -151,7 +156,12 @@ final class ConversationQualityLog: @unchecked Sendable {
         removeMarkerData: ((URL) throws -> Void)? = nil,
         beforeDataFileOpen: ((URL) -> Void)? = nil,
         beforeDataFileAppend: ((URL) -> Void)? = nil,
-        readFileIdentity: ((URL) -> String?)? = nil
+        readFileIdentity: ((URL) -> String?)? = nil,
+        synchronousReadObserver: (() -> Void)? = nil,
+        lockOperation: @escaping (Int32, Int32) -> Int32 = {
+            descriptor, operation in flock(descriptor, operation)
+        },
+        closeOperation: @escaping (Int32) -> Int32 = Darwin.close
     ) {
         self.fileManager = fileManager
         self.maximumFileBytes = max(1_024, maximumFileBytes)
@@ -176,6 +186,9 @@ final class ConversationQualityLog: @unchecked Sendable {
         self.beforeDataFileOpen = beforeDataFileOpen
         self.beforeDataFileAppend = beforeDataFileAppend
         self.readFileIdentity = readFileIdentity
+        self.synchronousReadObserver = synchronousReadObserver
+        self.lockOperation = lockOperation
+        self.closeOperation = closeOperation
         self.ioQueue = DispatchQueue(
             label: "com.jasonkneen.infinitty.conversation-quality",
             qos: .utility)
@@ -259,7 +272,8 @@ final class ConversationQualityLog: @unchecked Sendable {
     }
 
     func summary() -> ConversationQualitySummary {
-        ioQueue.sync {
+        synchronousReadObserver?()
+        return ioQueue.sync {
             (try? withDirectoryLock {
                 refreshAggregateLocked()
                 return aggregateSummary()
@@ -294,7 +308,8 @@ final class ConversationQualityLog: @unchecked Sendable {
     }
 
     func legacyUnresolvedSegmentCount() -> Int {
-        ioQueue.sync {
+        synchronousReadObserver?()
+        return ioQueue.sync {
             (try? withDirectoryLock {
                 refreshAggregateLocked()
                 return legacyUnresolvedSegments.count
@@ -303,7 +318,8 @@ final class ConversationQualityLog: @unchecked Sendable {
     }
 
     func legacyDiscardedSegmentCountValue() -> Int {
-        ioQueue.sync {
+        synchronousReadObserver?()
+        return ioQueue.sync {
             (try? withDirectoryLock {
                 refreshAggregateLocked()
                 return legacyDiscardedBaselineCount
@@ -342,10 +358,26 @@ final class ConversationQualityLog: @unchecked Sendable {
                 let handle = opened.handle
                 defer { try? handle.close() }
                 try handle.seekToEnd()
+                let expectedOffset = Int(handle.offsetInFile)
+                let replayOffset = min(
+                    processedBytes[url.lastPathComponent] ?? expectedOffset,
+                    expectedOffset)
                 beforeDataFileAppend?(url)
                 try handle.write(contentsOf: data)
-                applyToAggregate(storedEvent)
-                processedBytes[url.lastPathComponent] = Int(handle.offsetInFile)
+                let finalOffset = Int(handle.offsetInFile)
+                if finalOffset > expectedOffset + data.count {
+                    replayEvents(
+                        in: url, from: replayOffset, through: finalOffset)
+                } else {
+                    applyToAggregate(storedEvent)
+                }
+                processedBytes[url.lastPathComponent] = finalOffset
+                if let identity = processCreatedFileIdentities[
+                    url.lastPathComponent],
+                   hasQuarantinedEvidence(for: url.lastPathComponent) {
+                    legacyCheckpointedReplacementIdentities[
+                        url.lastPathComponent] = identity
+                }
                 enforceRetention()
                 persistCheckpoint()
             }
@@ -370,6 +402,7 @@ final class ConversationQualityLog: @unchecked Sendable {
         legacyUnresolvedSegments = []
         legacyDiscardedBaselineCount = 0
         legacyDiscardedSegmentIDs = []
+        legacyCheckpointedReplacementIdentities = [:]
         loadedBareLegacySummary = false
         loadAggregateFromDiskLocked()
     }
@@ -393,6 +426,8 @@ final class ConversationQualityLog: @unchecked Sendable {
                 checkpoint.legacyDiscardedSegmentCount ?? 0
             legacyDiscardedSegmentIDs = Set(
                 checkpoint.legacyDiscardedSegmentIDs ?? [])
+            legacyCheckpointedReplacementIdentities =
+                checkpoint.legacyCheckpointedReplacementIdentities ?? [:]
         } else if let data = try? Data(contentsOf: summaryURL),
                   let legacy = try? JSONDecoder().decode(
                     ConversationQualitySummary.self, from: data) {
@@ -419,16 +454,16 @@ final class ConversationQualityLog: @unchecked Sendable {
         guard descriptor >= 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        while flock(descriptor, LOCK_EX) != 0 {
+        while lockOperation(descriptor, LOCK_EX) != 0 {
             let code = errno
             guard code == EINTR else {
-                Darwin.close(descriptor)
+                _ = closeOperation(descriptor)
                 throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
             }
         }
         defer {
-            while flock(descriptor, LOCK_UN) != 0, errno == EINTR {}
-            Darwin.close(descriptor)
+            while lockOperation(descriptor, LOCK_UN) != 0, errno == EINTR {}
+            _ = closeOperation(descriptor)
         }
         return try body()
     }
@@ -451,6 +486,21 @@ final class ConversationQualityLog: @unchecked Sendable {
                 }
             }
             processedBytes[name] = data.count
+        }
+    }
+
+    private func replayEvents(in url: URL, from offset: Int, through end: Int) {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let data = try? Data(contentsOf: url) else { return }
+        let lower = min(max(0, offset), data.count)
+        let upper = min(max(lower, end), data.count)
+        guard lower < upper else { return }
+        for line in data.subdata(in: lower..<upper).split(separator: 0x0A) {
+            if let event = try? decoder.decode(
+                ConversationQualityEvent.self, from: Data(line)) {
+                applyToAggregate(event)
+            }
         }
     }
 
@@ -616,7 +666,9 @@ final class ConversationQualityLog: @unchecked Sendable {
                 legacyUnresolvedSegments: legacyUnresolvedSegments.sorted(),
                 legacyDiscardedSegmentCount: legacyDiscardedBaselineCount,
                 legacyDiscardedSegmentIDs:
-                    legacyDiscardedSegmentIDs.sorted()))
+                    legacyDiscardedSegmentIDs.sorted(),
+                legacyCheckpointedReplacementIdentities:
+                    legacyCheckpointedReplacementIdentities))
             try persistData(data, summaryURL)
             try fileManager.setAttributes(
                 [.posixPermissions: 0o600], ofItemAtPath: summaryURL.path)
@@ -632,7 +684,9 @@ final class ConversationQualityLog: @unchecked Sendable {
                 legacyUnresolvedSegments: legacyUnresolvedSegments.sorted(),
                 legacyDiscardedSegmentCount: legacyDiscardedBaselineCount,
                 legacyDiscardedSegmentIDs:
-                    legacyDiscardedSegmentIDs.sorted()))
+                    legacyDiscardedSegmentIDs.sorted(),
+                legacyCheckpointedReplacementIdentities:
+                    legacyCheckpointedReplacementIdentities))
             try persistData(compacted, summaryURL)
             try fileManager.setAttributes(
                 [.posixPermissions: 0o600], ofItemAtPath: summaryURL.path)
@@ -711,6 +765,24 @@ final class ConversationQualityLog: @unchecked Sendable {
         }
     }
 
+    private func hasQuarantinedEvidence(for originalName: String) -> Bool {
+        let markers = (try? fileManager.contentsOfDirectory(
+            at: discardMarkerDirectoryURL,
+            includingPropertiesForKeys: nil))?.filter {
+                $0.pathExtension == "marker"
+            } ?? []
+        return markers.contains { marker in
+            guard let data = try? Data(contentsOf: marker),
+                  let decoded = try? JSONDecoder().decode(
+                    ConversationQualityDiscardMarker.self, from: data),
+                  decoded.originalName == originalName,
+                  decoded.phase == "quarantined" else { return false }
+            let evidence = discardMarkerDirectoryURL.appendingPathComponent(
+                marker.deletingPathExtension().lastPathComponent + ".evidence")
+            return fileManager.fileExists(atPath: evidence.path)
+        }
+    }
+
     private func reconcileDiscardMarkers() {
         let markers = (try? fileManager.contentsOfDirectory(
             at: discardMarkerDirectoryURL,
@@ -771,6 +843,7 @@ final class ConversationQualityLog: @unchecked Sendable {
             } else {
                 legacyUnresolvedSegments.remove(name)
                 processedBytes.removeValue(forKey: name)
+                legacyCheckpointedReplacementIdentities.removeValue(forKey: name)
             }
         }
 
@@ -783,12 +856,26 @@ final class ConversationQualityLog: @unchecked Sendable {
             legacyDiscardedSegmentIDs.insert(entry.id)
             legacyUnresolvedSegments.remove(entry.name)
             processedBytes.removeValue(forKey: entry.name)
+            legacyCheckpointedReplacementIdentities.removeValue(
+                forKey: entry.name)
         }
     }
 
     private func reconcileReplacementMetadata(name: String, url: URL) {
         let size = (try? url.resourceValues(
             forKeys: [.fileSizeKey]).fileSize) ?? 0
+        if let checkpointedIdentity =
+            legacyCheckpointedReplacementIdentities[name] {
+            defer {
+                legacyCheckpointedReplacementIdentities.removeValue(
+                    forKey: name)
+            }
+            if fileIdentity(at: url) == checkpointedIdentity,
+               processedBytes[name] == size {
+                legacyUnresolvedSegments.remove(name)
+                return
+            }
+        }
         if !isInitialRecovery {
             if let currentIdentity = fileIdentity(at: url),
                let createdIdentity = processCreatedFileIdentities[name],
@@ -918,6 +1005,8 @@ final class ConversationQualityLog: @unchecked Sendable {
             files.remove(at: expiredIndex)
             processedBytes.removeValue(forKey: expired.lastPathComponent)
             processCreatedFileIdentities.removeValue(
+                forKey: expired.lastPathComponent)
+            legacyCheckpointedReplacementIdentities.removeValue(
                 forKey: expired.lastPathComponent)
         }
     }
