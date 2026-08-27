@@ -133,6 +133,7 @@ final class ConversationQualityLog: @unchecked Sendable {
     private var conversationRecency: [String: UInt64] = [:]
     private var conversationClock: UInt64 = 0
     private var aggregateLoaded = false
+    private var recoveryCheckpointReady = false
     private var isInitialRecovery = false
     private var hasCompletedInitialRecovery = false
     private var loadedBareLegacySummary = false
@@ -342,6 +343,7 @@ final class ConversationQualityLog: @unchecked Sendable {
         do {
             try withDirectoryLock {
                 refreshAggregateLocked()
+                guard recoveryCheckpointReady else { return }
                 let encoder = JSONEncoder()
                 encoder.dateEncodingStrategy = .iso8601
                 var storedEvent = event
@@ -502,6 +504,7 @@ final class ConversationQualityLog: @unchecked Sendable {
 
     private func refreshAggregateLocked() {
         aggregateLoaded = false
+        recoveryCheckpointReady = false
         aggregateEventCount = 0
         aggregateMessageCount = 0
         aggregateToolCallCount = 0
@@ -549,7 +552,8 @@ final class ConversationQualityLog: @unchecked Sendable {
         reconcileDiscardMarkers()
         replayUncheckpointedEvents()
         guard persistCheckpoint() else { return }
-        if enforceRetention() { persistCheckpoint() }
+        if enforceRetention(), !persistCheckpoint() { return }
+        recoveryCheckpointReady = true
     }
 
     private func withDirectoryLock<T>(_ body: () throws -> T) throws -> T {

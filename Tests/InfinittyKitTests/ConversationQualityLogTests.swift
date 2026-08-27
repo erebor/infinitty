@@ -167,6 +167,74 @@ final class ConversationQualityLogTests: XCTestCase {
             4)
     }
 
+    func testFailedRecoveryCheckpointPausesRawWritesWithinRetentionBounds() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let log = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 1_024,
+            persistData: { _, _ in throw CocoaError(.fileWriteNoPermission) })
+        for index in 0..<20 {
+            log.recordMessage(
+                conversationID: "blocked", surface: "chat", role: "You",
+                text: "must not grow raw storage \(index) "
+                    + String(repeating: "b", count: 600))
+        }
+        XCTAssertEqual(log.summary().eventCount, 0)
+        let rawBytes = try FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.fileSizeKey])
+            .filter { $0.pathExtension == "jsonl" }
+            .reduce(0) { partial, url in
+                partial + (try url.resourceValues(
+                    forKeys: [.fileSizeKey]).fileSize ?? 0)
+            }
+        XCTAssertEqual(rawBytes, 0)
+        XCTAssertLessThanOrEqual(rawBytes, 1_024)
+    }
+
+    func testNoOpRetentionDoesNotWriteASecondEventCheckpoint() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let firstEventCheckpoint = expectation(
+            description: "first event checkpoint")
+        let redundantEventCheckpoint = expectation(
+            description: "no redundant event checkpoint")
+        redundantEventCheckpoint.isInverted = true
+        let lock = NSLock()
+        var eventCheckpointWrites = 0
+        let log = ConversationQualityLog(
+            directoryURL: directory,
+            persistData: { data, url in
+                let object = try? JSONSerialization.jsonObject(
+                    with: data) as? [String: Any]
+                let summary = object?["summary"] as? [String: Any]
+                if summary?["eventCount"] as? Int == 1 {
+                    lock.lock()
+                    eventCheckpointWrites += 1
+                    let count = eventCheckpointWrites
+                    lock.unlock()
+                    if count == 1 {
+                        firstEventCheckpoint.fulfill()
+                    } else {
+                        redundantEventCheckpoint.fulfill()
+                    }
+                }
+                try data.write(to: url, options: .atomic)
+            })
+        log.recordMessage(
+            conversationID: "main", surface: "chat", role: "You",
+            text: "one ordinary event")
+        wait(
+            for: [firstEventCheckpoint, redundantEventCheckpoint],
+            timeout: 0.25)
+        lock.lock()
+        let finalWriteCount = eventCheckpointWrites
+        lock.unlock()
+        XCTAssertEqual(finalWriteCount, 1)
+    }
+
     func testSingleOversizedMessageIsTruncatedWithinRetentionBounds() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -1541,7 +1609,15 @@ final class ConversationQualityLogTests: XCTestCase {
         var injected = false
         let interrupted = ConversationQualityLog(
             directoryURL: directory,
-            persistData: { _, _ in throw CocoaError(.fileWriteNoPermission) },
+            persistData: { data, url in
+                let object = try? JSONSerialization.jsonObject(
+                    with: data) as? [String: Any]
+                let summary = object?["summary"] as? [String: Any]
+                if summary?["eventCount"] as? Int == 1 {
+                    throw CocoaError(.fileWriteNoPermission)
+                }
+                try data.write(to: url, options: .atomic)
+            },
             beforeDataFileAppend: { url in
                 guard !injected else { return }
                 injected = true
