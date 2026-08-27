@@ -744,13 +744,78 @@ final class ConversationQualityLogTests: XCTestCase {
         encoder.dateEncodingStrategy = .iso8601
         var tailData = try encoder.encode(tailEvent)
         tailData.append(0x0A)
+        tailData.append(contentsOf: Data("damaged crash remainder".utf8))
         let tailHandle = try FileHandle(forWritingTo: segmentURL)
         try tailHandle.seekToEnd()
         try tailHandle.write(contentsOf: tailData)
         try tailHandle.close()
         allowEvidenceRemoval = true
-        XCTAssertEqual(restarted.summary().eventCount, 3)
-        XCTAssertEqual(restarted.legacyUnresolvedSegmentCount(), 0)
+        let recovered = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 4_096)
+        XCTAssertEqual(recovered.summary().eventCount, 3)
+        XCTAssertEqual(recovered.legacyUnresolvedSegmentCount(), 1)
+        let recoveredAgain = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 4_096)
+        XCTAssertEqual(recoveredAgain.summary().eventCount, 3)
+        XCTAssertEqual(recoveredAgain.legacyUnresolvedSegmentCount(), 1)
+    }
+
+    func testCheckpointedReplacementIdentityMismatchRemainsUnresolved() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        let summaryURL = directory.appendingPathComponent("quality-summary.json")
+        try JSONEncoder().encode(ConversationQualitySummary(
+            eventCount: 1, messageCount: 1, toolCallCount: 0,
+            failedToolCallCount: 0, signalCounts: [:], toolFailureCounts: [:]))
+            .write(to: summaryURL)
+        let checkpointDate = try XCTUnwrap(summaryURL.resourceValues(
+            forKeys: [.contentModificationDateKey]).contentModificationDate)
+        let segmentURL = directory.appendingPathComponent("2026-04-05.jsonl")
+        try Data(repeating: 0x78, count: 300).write(to: segmentURL)
+        try FileManager.default.setAttributes(
+            [.creationDate: checkpointDate.addingTimeInterval(1),
+             .modificationDate: checkpointDate.addingTimeInterval(1)],
+            ofItemAtPath: segmentURL.path)
+        let keepEvidence: (URL) throws -> Void = { url in
+            if url.pathExtension == "evidence" {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            try FileManager.default.removeItem(at: url)
+        }
+        let replacementDate = try XCTUnwrap(
+            ISO8601DateFormatter().date(from: "2026-04-05T12:00:00Z"))
+        let log = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 1_024, removeData: keepEvidence)
+        XCTAssertEqual(log.summary().eventCount, 1)
+        log.recordMessage(
+            conversationID: "live", surface: "chat", role: "You",
+            text: "checkpointed replacement", timestamp: replacementDate)
+        XCTAssertEqual(log.summary().eventCount, 2)
+
+        try FileManager.default.removeItem(at: segmentURL)
+        let alienEvent = ConversationQualityEvent(
+            timestamp: replacementDate.addingTimeInterval(1),
+            conversationID: "alien", surface: "chat", kind: "message",
+            role: "You", text: "must not replay", tool: nil, toolPhase: nil,
+            toolSucceeded: nil, toolErrorCode: nil, argumentKeys: nil,
+            signals: [])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var alienData = try encoder.encode(alienEvent)
+        alienData.append(0x0A)
+        try alienData.write(to: segmentURL)
+
+        let restarted = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 1_024, removeData: keepEvidence)
+        XCTAssertEqual(restarted.summary().eventCount, 2)
+        XCTAssertEqual(restarted.legacyUnresolvedSegmentCount(), 1)
     }
 
     func testEqualLengthExternalReplacementRemainsUnresolvedDuringLiveRecovery() throws {
@@ -952,6 +1017,84 @@ final class ConversationQualityLogTests: XCTestCase {
         let restarted = ConversationQualityLog(directoryURL: directory)
         XCTAssertEqual(restarted.summary().eventCount, 1)
         XCTAssertEqual(restarted.legacyUnresolvedSegmentCount(), 1)
+    }
+
+    func testMalformedInterveningAppendKeepsLocalEventAfterCheckpointFailure() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var injected = false
+        let interrupted = ConversationQualityLog(
+            directoryURL: directory,
+            persistData: { _, _ in throw CocoaError(.fileWriteNoPermission) },
+            beforeDataFileAppend: { url in
+                guard !injected else { return }
+                injected = true
+                guard let handle = try? FileHandle(forWritingTo: url) else {
+                    return
+                }
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: Data("partial".utf8))
+            })
+        interrupted.recordMessage(
+            conversationID: "main", surface: "chat", role: "You",
+            text: "survives failed checkpoint",
+            timestamp: Date(timeIntervalSince1970: 1_800_000_000))
+        XCTAssertEqual(interrupted.summary().eventCount, 1)
+
+        let restarted = ConversationQualityLog(directoryURL: directory)
+        XCTAssertEqual(restarted.summary().eventCount, 1)
+        XCTAssertEqual(restarted.legacyUnresolvedSegmentCount(), 1)
+        let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil).first {
+                $0.pathExtension == "jsonl"
+            })
+        let lines = try Data(contentsOf: file).split(separator: 0x0A)
+        XCTAssertEqual(lines.count, 2)
+    }
+
+    func testInterveningReplayReadFailureFailsClosedWithoutDoubleCounting() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
+        let externalEvent = ConversationQualityEvent(
+            timestamp: timestamp, conversationID: "external", surface: "chat",
+            kind: "message", role: "You", text: "external append", tool: nil,
+            toolPhase: nil, toolSucceeded: nil, toolErrorCode: nil,
+            argumentKeys: nil, signals: [])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var externalData = try encoder.encode(externalEvent)
+        externalData.append(0x0A)
+        var injected = false
+        let log = ConversationQualityLog(
+            directoryURL: directory,
+            readData: { url in
+                if url.pathExtension == "jsonl" {
+                    throw CocoaError(.fileReadNoPermission)
+                }
+                return try Data(contentsOf: url)
+            },
+            beforeDataFileAppend: { url in
+                guard !injected else { return }
+                injected = true
+                guard let handle = try? FileHandle(forWritingTo: url) else {
+                    return
+                }
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: externalData)
+            })
+        log.recordMessage(
+            conversationID: "main", surface: "chat", role: "You",
+            text: "local append", timestamp: timestamp)
+        XCTAssertEqual(log.summary().eventCount, 1)
+        XCTAssertEqual(log.legacyUnresolvedSegmentCount(), 1)
+        XCTAssertEqual(
+            ConversationQualityLog(directoryURL: directory).summary().eventCount,
+            1)
     }
 
     func testConcurrentSelectionHonorsFileAndTotalRetentionCaps() throws {

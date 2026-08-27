@@ -363,6 +363,9 @@ final class ConversationQualityLog: @unchecked Sendable {
                     processedBytes[url.lastPathComponent] ?? expectedOffset,
                     expectedOffset)
                 beforeDataFileAppend?(url)
+                try handle.seekToEnd()
+                let repairedRecordBoundary = try ensureRecordBoundary(
+                    on: handle)
                 try handle.write(contentsOf: data)
                 let finalOffset = Int(handle.offsetInFile)
                 if finalOffset > expectedOffset + data.count {
@@ -374,6 +377,9 @@ final class ConversationQualityLog: @unchecked Sendable {
                     }
                 } else {
                     applyToAggregate(storedEvent)
+                }
+                if repairedRecordBoundary {
+                    legacyUnresolvedSegments.insert(url.lastPathComponent)
                 }
                 processedBytes[url.lastPathComponent] = finalOffset
                 if let identity = processCreatedFileIdentities[
@@ -483,11 +489,17 @@ final class ConversationQualityLog: @unchecked Sendable {
             let offset = min(max(0, processedBytes[name] ?? 0), data.count)
             guard offset < data.count else { continue }
             let suffix = data.subdata(in: offset..<data.count)
-            for line in suffix.split(separator: 0x0A) {
+            let lines = suffix.split(separator: 0x0A)
+            var decodedCount = 0
+            for line in lines {
                 if let event = try? decoder.decode(
                     ConversationQualityEvent.self, from: Data(line)) {
                     applyToAggregate(event)
+                    decodedCount += 1
                 }
+            }
+            if decodedCount != lines.count || suffix.last != 0x0A {
+                legacyUnresolvedSegments.insert(name)
             }
             processedBytes[name] = data.count
         }
@@ -498,7 +510,7 @@ final class ConversationQualityLog: @unchecked Sendable {
     ) -> Bool {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let data = try? Data(contentsOf: url) else { return false }
+        guard let data = try? readData(url) else { return false }
         let lower = min(max(0, offset), data.count)
         let upper = min(max(lower, end), data.count)
         guard lower < upper else { return false }
@@ -510,6 +522,26 @@ final class ConversationQualityLog: @unchecked Sendable {
         guard !events.isEmpty, events.count == lines.count else { return false }
         events.forEach(applyToAggregate)
         return true
+    }
+
+    /// O_APPEND protects concurrent writers, but another process can leave an
+    /// unterminated fragment between our seek and write. Separating that
+    /// fragment keeps the local JSON event independently recoverable if the
+    /// checkpoint write subsequently fails or the process crashes.
+    private func ensureRecordBoundary(on handle: FileHandle) throws -> Bool {
+        let offset = Int(handle.offsetInFile)
+        guard offset > 0 else { return false }
+        var byte: UInt8 = 0
+        let count = withUnsafeMutableBytes(of: &byte) { buffer in
+            pread(
+                handle.fileDescriptor, buffer.baseAddress, 1,
+                off_t(offset - 1))
+        }
+        guard count == 1, byte == 0x0A else {
+            try handle.write(contentsOf: Data([0x0A]))
+            return true
+        }
+        return false
     }
 
     private func logURL(for date: Date, anticipatedBytes: Int) -> URL {
@@ -889,13 +921,19 @@ final class ConversationQualityLog: @unchecked Sendable {
                 processedBytes[name] = size
                 return
             }
-            guard replacementSuffixIsDecodable(
+            guard let suffix = replacementSuffixPrefix(
                 at: url, from: checkpointedOffset, through: size) else {
                 legacyUnresolvedSegments.insert(name)
                 processedBytes[name] = size
                 return
             }
-            legacyUnresolvedSegments.remove(name)
+            suffix.events.forEach(applyToAggregate)
+            processedBytes[name] = size
+            if suffix.fullyDecodable {
+                legacyUnresolvedSegments.remove(name)
+            } else {
+                legacyUnresolvedSegments.insert(name)
+            }
             return
         }
         if !isInitialRecovery {
@@ -933,21 +971,30 @@ final class ConversationQualityLog: @unchecked Sendable {
         }
     }
 
-    private func replacementSuffixIsDecodable(
+    private func replacementSuffixPrefix(
         at url: URL, from offset: Int, through end: Int
-    ) -> Bool {
-        guard offset < end else { return true }
+    ) -> (events: [ConversationQualityEvent], fullyDecodable: Bool)? {
+        guard offset < end else { return ([], true) }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let data = try? readData(url) else { return false }
+        guard let data = try? readData(url) else { return nil }
         let lower = min(max(0, offset), data.count)
         let upper = min(max(lower, end), data.count)
-        guard upper == end else { return false }
-        let lines = data.subdata(in: lower..<upper).split(separator: 0x0A)
-        return !lines.isEmpty && lines.allSatisfy {
-            (try? decoder.decode(
-                ConversationQualityEvent.self, from: Data($0))) != nil
+        guard upper == end else { return nil }
+        let suffix = data.subdata(in: lower..<upper)
+        var events: [ConversationQualityEvent] = []
+        var lineStart = suffix.startIndex
+        while let newline = suffix[lineStart...].firstIndex(of: 0x0A) {
+            let line = suffix[lineStart..<newline]
+            guard !line.isEmpty,
+                  let event = try? decoder.decode(
+                    ConversationQualityEvent.self, from: Data(line)) else {
+                return (events, false)
+            }
+            events.append(event)
+            lineStart = suffix.index(after: newline)
         }
+        return (events, lineStart == suffix.endIndex)
     }
 
     private func cleanupCompletedDiscardMarkers() -> Set<String> {
@@ -1064,7 +1111,7 @@ final class ConversationQualityLog: @unchecked Sendable {
     private func openLogFile(
         at url: URL
     ) throws -> (handle: FileHandle, createdIdentity: String?) {
-        let flags = O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW
+        let flags = O_RDWR | O_APPEND | O_CLOEXEC | O_NOFOLLOW
         var descriptor = Darwin.open(
             url.path, flags | O_CREAT | O_EXCL, mode_t(0o600))
         let created = descriptor >= 0
