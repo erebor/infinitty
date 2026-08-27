@@ -1383,15 +1383,39 @@ final class ConversationQualityLogTests: XCTestCase {
         var openNumber = 0
         var replacementInjected = false
         var replacementCheckpointWrites = 0
+        var finalCheckpointFailed = false
+        let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
+        let externalEvents = (0..<3).map { index in
+            ConversationQualityEvent(
+                timestamp: timestamp, conversationID: "external-\(index)",
+                surface: "chat", kind: "message", role: "You",
+                text: "retained external event \(index) "
+                    + String(repeating: "v", count: 180),
+                tool: nil, toolPhase: nil, toolSucceeded: nil,
+                toolErrorCode: nil, argumentKeys: nil, signals: [])
+        }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var externalData = Data()
+        for event in externalEvents {
+            externalData.append(0x0A)
+            externalData.append(try encoder.encode(event))
+            externalData.append(0x0A)
+        }
         let failedFinalCheckpoint = expectation(
             description: "rotated final checkpoint write failed")
         let log = ConversationQualityLog(
             directoryURL: directory, maximumFileBytes: 1_024,
-            maximumTotalBytes: 8_192,
+            maximumTotalBytes: 1_024,
             persistData: { data, url in
                 if replacementInjected {
                     replacementCheckpointWrites += 1
-                    if replacementCheckpointWrites == 2 {
+                    let object = try? JSONSerialization.jsonObject(
+                        with: data) as? [String: Any]
+                    let summary = object?["summary"] as? [String: Any]
+                    if summary?["eventCount"] as? Int == 5,
+                       !finalCheckpointFailed {
+                        finalCheckpointFailed = true
                         failedFinalCheckpoint.fulfill()
                         throw CocoaError(.fileWriteNoPermission)
                     }
@@ -1416,17 +1440,13 @@ final class ConversationQualityLogTests: XCTestCase {
             },
             beforeDataFileAppend: { url in
                 guard replacementInjected,
-                      let size = try? url.resourceValues(
-                        forKeys: [.fileSizeKey]).fileSize,
                       let handle = try? FileHandle(forWritingTo: url) else {
                     return
                 }
                 defer { try? handle.close() }
                 _ = try? handle.seekToEnd()
-                try? handle.write(contentsOf: Data(
-                    repeating: 0x78, count: max(1, 1_004 - size)))
+                try? handle.write(contentsOf: externalData)
             })
-        let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
         log.recordMessage(
             conversationID: "main", surface: "chat", role: "You",
             text: "first", timestamp: timestamp)
@@ -1435,18 +1455,18 @@ final class ConversationQualityLogTests: XCTestCase {
             conversationID: "main", surface: "chat", role: "You",
             text: "local", timestamp: timestamp)
         wait(for: [failedFinalCheckpoint], timeout: 2)
-        XCTAssertEqual(replacementCheckpointWrites, 2)
+        XCTAssertEqual(replacementCheckpointWrites, 3)
 
         let restarted = ConversationQualityLog(
             directoryURL: directory, maximumFileBytes: 1_024,
-            maximumTotalBytes: 8_192)
-        XCTAssertEqual(restarted.summary().eventCount, 2)
-        XCTAssertEqual(restarted.legacyUnresolvedSegmentCount(), 1)
+            maximumTotalBytes: 1_024)
+        XCTAssertEqual(restarted.summary().eventCount, 5)
+        XCTAssertEqual(restarted.legacyDiscardedSegmentCountValue(), 1)
         XCTAssertEqual(
             ConversationQualityLog(
                 directoryURL: directory, maximumFileBytes: 1_024,
-                maximumTotalBytes: 8_192).summary().eventCount,
-            2)
+                maximumTotalBytes: 1_024).summary().eventCount,
+            5)
     }
 
     func testMalformedInterveningAppendKeepsLocalEventAfterCheckpointFailure() throws {

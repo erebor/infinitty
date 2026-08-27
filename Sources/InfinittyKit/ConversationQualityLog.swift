@@ -451,6 +451,10 @@ final class ConversationQualityLog: @unchecked Sendable {
                             candidateURL.lastPathComponent] = observedOffset
                     }
                     checkpointReplacementIdentityIfNeeded(for: candidateURL)
+                    guard persistCheckpoint() else {
+                        try? candidateHandle.close()
+                        return
+                    }
                     try candidateHandle.close()
                 }
                 guard let url = selectedURL, let handle = selectedHandle else {
