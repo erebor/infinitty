@@ -365,6 +365,10 @@ final class ConversationQualityLog: @unchecked Sendable {
                         atPath: candidateURL.path)
                     let identityBeforeOpenHook = existedBeforeOpenHook
                         ? fileIdentity(at: candidateURL) : nil
+                    let checkpointedOffsetBeforeOpenHook =
+                        processedBytes[candidateURL.lastPathComponent]
+                    let priorHandle = checkpointedOffsetBeforeOpenHook != nil
+                        ? openLogFileForReading(at: candidateURL) : nil
                     beforeDataFileOpen?(candidateURL)
                     let opened = try openLogFile(at: candidateURL)
                     if let identity = opened.createdIdentity {
@@ -379,11 +383,32 @@ final class ConversationQualityLog: @unchecked Sendable {
                         && identityBeforeOpenHook != nil
                         && opened.identity != nil
                         && identityBeforeOpenHook != opened.identity
+                    let candidateIdentityUntrusted = existedBeforeOpenHook
+                        && (identityBeforeOpenHook == nil
+                            || opened.identity == nil)
+                    let preservedReplacementOffset = candidateWasReplaced
+                        ? checkpointedOffsetBeforeOpenHook.flatMap { offset in
+                            replacementPreservesCheckpointedPrefix(
+                                priorHandle: priorHandle, newURL: candidateURL,
+                                priorIdentity: identityBeforeOpenHook,
+                                openedIdentity: opened.identity,
+                                byteCount: offset) ? offset : nil
+                        } : nil
+                    try? priorHandle?.close()
+                    let ambiguousReplacement = candidateIdentityUntrusted
+                        || (candidateWasReplaced
+                            && preservedReplacementOffset == nil)
+                    if ambiguousReplacement {
+                        legacyUnresolvedSegments.insert(
+                            candidateURL.lastPathComponent)
+                    }
                     let candidateReplayOffset = min(
-                        candidateWasReplaced ? 0
+                        preservedReplacementOffset
+                            ?? (ambiguousReplacement
+                                ? candidateExpectedOffset
                             : processedBytes[candidateURL.lastPathComponent]
                                 ?? (existedBeforeOpenHook
-                                    ? candidateExpectedOffset : 0),
+                                    ? candidateExpectedOffset : 0)),
                         candidateExpectedOffset)
                     if shouldInvokeAppendHook {
                         beforeDataFileAppend?(candidateURL)
@@ -1181,6 +1206,35 @@ final class ConversationQualityLog: @unchecked Sendable {
             handle,
             created ? identity : nil,
             identity)
+    }
+
+    private func openLogFileForReading(at url: URL) -> FileHandle? {
+        let descriptor = Darwin.open(
+            url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard descriptor >= 0 else { return nil }
+        return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    }
+
+    private func replacementPreservesCheckpointedPrefix(
+        priorHandle: FileHandle?, newURL: URL,
+        priorIdentity: String?, openedIdentity: String?, byteCount: Int
+    ) -> Bool {
+        guard byteCount >= 0, let priorHandle, let priorIdentity,
+              let openedIdentity,
+              fileIdentity(fileDescriptor: priorHandle.fileDescriptor)
+                == priorIdentity,
+              fileIdentity(at: newURL) == openedIdentity else { return false }
+        do {
+            try priorHandle.seek(toOffset: 0)
+            let priorData = try priorHandle.read(upToCount: byteCount) ?? Data()
+            guard priorData.count == byteCount else { return false }
+            let replacementData = try readData(newURL)
+            guard replacementData.count >= byteCount,
+                  fileIdentity(at: newURL) == openedIdentity else { return false }
+            return replacementData.prefix(byteCount) == priorData
+        } catch {
+            return false
+        }
     }
 
     private func fileIdentity(fileDescriptor: Int32) -> String? {

@@ -1177,7 +1177,7 @@ final class ConversationQualityLogTests: XCTestCase {
             2)
     }
 
-    func testSameSizeExistingFileReplacementBeforeOpenReplaysFromZero() throws {
+    func testSameSizeChangedReplacementBeforeOpenIsMarkedUnresolved() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -1206,10 +1206,118 @@ final class ConversationQualityLogTests: XCTestCase {
         log.recordMessage(
             conversationID: "main", surface: "chat", role: "You",
             text: "local", timestamp: timestamp)
+        XCTAssertEqual(log.summary().eventCount, 2)
+        XCTAssertEqual(log.legacyUnresolvedSegmentCount(), 1)
+        XCTAssertEqual(
+            ConversationQualityLog(directoryURL: directory).summary().eventCount,
+            2)
+    }
+
+    func testIdenticalReplacementPrefixIsNotDoubleCounted() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var openNumber = 0
+        let log = ConversationQualityLog(
+            directoryURL: directory,
+            beforeDataFileOpen: { url in
+                openNumber += 1
+                guard openNumber == 2,
+                      let original = try? Data(contentsOf: url) else { return }
+                try? FileManager.default.removeItem(at: url)
+                try? original.write(to: url)
+            })
+        let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
+        log.recordMessage(
+            conversationID: "main", surface: "chat", role: "You",
+            text: "checkpointed", timestamp: timestamp)
+        XCTAssertEqual(log.summary().eventCount, 1)
+        log.recordMessage(
+            conversationID: "main", surface: "chat", role: "You",
+            text: "local", timestamp: timestamp)
+        XCTAssertEqual(log.summary().eventCount, 2)
+        XCTAssertEqual(log.legacyUnresolvedSegmentCount(), 0)
+        XCTAssertEqual(
+            ConversationQualityLog(directoryURL: directory).summary().eventCount,
+            2)
+    }
+
+    func testCopiedReplacementPrefixReplaysOnlyItsNewTail() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
+        let tailEvent = ConversationQualityEvent(
+            timestamp: timestamp, conversationID: "external", surface: "chat",
+            kind: "message", role: "You", text: "new copied tail", tool: nil,
+            toolPhase: nil, toolSucceeded: nil, toolErrorCode: nil,
+            argumentKeys: nil, signals: [])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var tailData = Data([0x0A])
+        tailData.append(contentsOf: try encoder.encode(tailEvent))
+        tailData.append(0x0A)
+        var openNumber = 0
+        let log = ConversationQualityLog(
+            directoryURL: directory,
+            beforeDataFileOpen: { url in
+                openNumber += 1
+                guard openNumber == 2,
+                      var replacement = try? Data(contentsOf: url) else { return }
+                replacement.append(tailData)
+                try? FileManager.default.removeItem(at: url)
+                try? replacement.write(to: url)
+            })
+        log.recordMessage(
+            conversationID: "main", surface: "chat", role: "You",
+            text: "checkpointed", timestamp: timestamp)
+        XCTAssertEqual(log.summary().eventCount, 1)
+        log.recordMessage(
+            conversationID: "main", surface: "chat", role: "You",
+            text: "local", timestamp: timestamp)
         XCTAssertEqual(log.summary().eventCount, 3)
+        XCTAssertEqual(log.legacyUnresolvedSegmentCount(), 0)
         XCTAssertEqual(
             ConversationQualityLog(directoryURL: directory).summary().eventCount,
             3)
+    }
+
+    func testUnavailableIdentityMarksExistingReplacementUnresolved() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var openNumber = 0
+        let log = ConversationQualityLog(
+            directoryURL: directory,
+            beforeDataFileOpen: { url in
+                openNumber += 1
+                guard openNumber == 2,
+                      let original = try? Data(contentsOf: url),
+                      var replacement = String(
+                        data: original, encoding: .utf8) else { return }
+                replacement = replacement.replacingOccurrences(
+                    of: "\"text\":\"first\"",
+                    with: "\"text\":\"alien\"")
+                guard let replacementData = replacement.data(using: .utf8) else {
+                    return
+                }
+                try? FileManager.default.removeItem(at: url)
+                try? replacementData.write(to: url)
+            },
+            readFileIdentity: { _ in nil })
+        let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
+        log.recordMessage(
+            conversationID: "main", surface: "chat", role: "You",
+            text: "first", timestamp: timestamp)
+        XCTAssertEqual(log.summary().eventCount, 1)
+        log.recordMessage(
+            conversationID: "main", surface: "chat", role: "You",
+            text: "local", timestamp: timestamp)
+        XCTAssertEqual(log.summary().eventCount, 2)
+        XCTAssertEqual(log.legacyUnresolvedSegmentCount(), 1)
+        XCTAssertEqual(
+            ConversationQualityLog(directoryURL: directory).summary().eventCount,
+            2)
     }
 
     func testMalformedInterveningAppendKeepsLocalEventAfterCheckpointFailure() throws {
