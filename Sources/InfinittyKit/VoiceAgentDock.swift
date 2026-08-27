@@ -6,6 +6,7 @@ import SwiftUI
 enum VoiceAgentDockStatus: String, Codable, Equatable {
     case starting
     case running
+    case waiting
     case done
     case failed
     case stopped
@@ -14,6 +15,7 @@ enum VoiceAgentDockStatus: String, Codable, Equatable {
         switch self {
         case .starting: return "Starting"
         case .running: return "Working"
+        case .waiting: return "Waiting"
         case .done: return "Completed"
         case .failed: return "Failed"
         case .stopped: return "Stopped"
@@ -22,7 +24,7 @@ enum VoiceAgentDockStatus: String, Codable, Equatable {
 
     var avatarActivity: TitermAgentAvatar.Activity {
         switch self {
-        case .starting: return .waiting
+        case .starting, .waiting: return .waiting
         case .running: return .working
         case .done, .failed, .stopped: return .resting
         }
@@ -505,11 +507,19 @@ final class VoiceAgentDockStore: ObservableObject {
 
     func visibleItems(panelHeight: CGFloat) -> [VoiceAgentDockItem] {
         let newestFirst = Array(items.reversed())
+        // Sort by active status: running agents first, then others
+        let sorted = newestFirst.sorted { a, b in
+            let aIsActive = a.status == .running
+            let bIsActive = b.status == .running
+            if aIsActive && !bIsActive { return true }
+            if !aIsActive && bIsActive { return false }
+            return false // maintain original order for same status
+        }
         let size = VoiceAgentDockLayout.pageSize(
-            itemCount: newestFirst.count, panelHeight: panelHeight)
+            itemCount: sorted.count, panelHeight: panelHeight)
         let clampedPage = min(page, max(0, pageCount(panelHeight: panelHeight) - 1))
         let start = clampedPage * size
-        return Array(newestFirst.dropFirst(start).prefix(size))
+        return Array(sorted.dropFirst(start).prefix(size))
     }
 
     func previousPage(panelHeight: CGFloat) {
@@ -812,7 +822,10 @@ private struct VoiceAgentDockRootView: View {
     }
 
     private func dockButton(_ item: VoiceAgentDockItem) -> some View {
-        Button {
+        let isActive = item.status == .running || item.status == .starting
+        let opacity: Double = isActive ? 1.0 : 0.42
+
+        return Button {
             withAnimation(.easeOut(duration: 0.16)) {
                 expansion.togglePin(item.id)
             }
@@ -824,15 +837,17 @@ private struct VoiceAgentDockRootView: View {
                     activity: item.status.avatarActivity,
                     showsBackdrop: true)
                     .padding(2)
+                    .opacity(opacity)
                     .overlay(
                         Circle().stroke(
-                            statusColor(item.status).opacity(0.9),
+                            statusColor(item.status).opacity(0.9 * opacity),
                             lineWidth: 1.5))
-                    .shadow(color: statusColor(item.status).opacity(0.45), radius: 10)
+                    .shadow(color: statusColor(item.status).opacity(0.45 * opacity), radius: 10)
                 Circle()
                     .fill(statusColor(item.status))
                     .frame(width: 10, height: 10)
                     .overlay(Circle().stroke(.black.opacity(0.8), lineWidth: 1))
+                    .opacity(opacity)
             }
             .frame(
                 width: VoiceAgentDockLayout.avatarSize,
@@ -1097,11 +1112,18 @@ private struct VoiceAgentDockRootView: View {
 
     private func statusColor(_ status: VoiceAgentDockStatus) -> Color {
         switch status {
-        case .starting: return Color(red: 96 / 255, green: 165 / 255, blue: 250 / 255)
-        case .running: return Color(red: 59 / 255, green: 130 / 255, blue: 246 / 255)
-        case .done: return Color(red: 52 / 255, green: 211 / 255, blue: 153 / 255)
-        case .failed: return Color(red: 1, green: 99 / 255, blue: 105 / 255)
-        case .stopped: return Color(red: 148 / 255, green: 163 / 255, blue: 184 / 255)
+        // Amber: queued / pending / idle / waiting for input.
+        case .starting, .waiting:
+            return Color(red: 251 / 255, green: 168 / 255, blue: 42 / 255)
+        // Blue: actively working right now.
+        case .running:
+            return Color(red: 59 / 255, green: 130 / 255, blue: 246 / 255)
+        // Green: ready / finished cleanly.
+        case .done:
+            return Color(red: 52 / 255, green: 211 / 255, blue: 153 / 255)
+        // Red: errored or stopped.
+        case .failed, .stopped:
+            return Color(red: 1, green: 99 / 255, blue: 105 / 255)
         }
     }
 }

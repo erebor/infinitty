@@ -78,19 +78,33 @@ final class VoiceScreenArtifactStore: @unchecked Sendable {
         try save([capture])
     }
 
-    /// Persists the exact images supplied to vision. With multiple monitors,
-    /// `Latest Screen.jpg` is a virtual-desktop contact sheet and the numbered
-    /// files remain available for pixel-accurate inspection.
+    /// Persists the exact images supplied to vision. `Latest Screen.jpg` is
+    /// always byte-for-byte the cursor display capture; multiple displays stay
+    /// separate instead of being rescaled into a coordinate-destroying contact
+    /// sheet.
     @discardableResult
     func save(_ captures: [VoiceScreenCapture]) throws -> URL {
         guard !captures.isEmpty else { throw VoiceComputerUseError.captureUnavailable }
         try fileManager.createDirectory(
             at: directoryURL, withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700])
+        // A later current-display capture must not leave numbered files from an
+        // earlier all-displays request around for Finder or Preview to mistake
+        // for the current artifact.
+        let numberedCapturePattern = try NSRegularExpression(
+            pattern: #"^Latest Screen [0-9]+\.jpg$"#)
+        for candidate in try fileManager.contentsOfDirectory(
+            at: directoryURL, includingPropertiesForKeys: nil) {
+            let name = candidate.lastPathComponent
+            let range = NSRange(name.startIndex..<name.endIndex, in: name)
+            if numberedCapturePattern.firstMatch(
+                in: name, range: range) != nil {
+                try fileManager.removeItem(at: candidate)
+            }
+        }
         let url = directoryURL.appendingPathComponent("Latest Screen.jpg")
-        if captures.count == 1 {
-            try captures[0].imageData.write(to: url, options: .atomic)
-        } else {
+        try captures[0].imageData.write(to: url, options: .atomic)
+        if captures.count > 1 {
             for (index, capture) in captures.enumerated() {
                 let displayURL = directoryURL.appendingPathComponent(
                     "Latest Screen \(index + 1).jpg")
@@ -98,56 +112,11 @@ final class VoiceScreenArtifactStore: @unchecked Sendable {
                 try? fileManager.setAttributes(
                     [.posixPermissions: 0o600], ofItemAtPath: displayURL.path)
             }
-            let composite = try compositeJPEG(captures)
-            try composite.write(to: url, options: .atomic)
         }
         try? fileManager.setAttributes(
             [.posixPermissions: 0o600], ofItemAtPath: url.path)
         try writeManifest(captures)
         return url
-    }
-
-    private func compositeJPEG(_ captures: [VoiceScreenCapture]) throws -> Data {
-        let desktop = captures.map(\.window.quartzBounds).reduce(CGRect.null) {
-            $0.union($1)
-        }
-        guard !desktop.isNull, desktop.width > 0, desktop.height > 0 else {
-            throw VoiceComputerUseError.imageEncoding
-        }
-        let maximumDimension: CGFloat = 2880
-        let scale = min(1, maximumDimension / max(desktop.width, desktop.height))
-        let pixelWidth = max(1, Int((desktop.width * scale).rounded()))
-        let pixelHeight = max(1, Int((desktop.height * scale).rounded()))
-        guard let bitmap = NSBitmapImageRep(
-            bitmapDataPlanes: nil, pixelsWide: pixelWidth, pixelsHigh: pixelHeight,
-            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
-            isPlanar: false, colorSpaceName: .deviceRGB,
-            bytesPerRow: 0, bitsPerPixel: 0),
-            let context = NSGraphicsContext(bitmapImageRep: bitmap) else {
-            throw VoiceComputerUseError.imageEncoding
-        }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = context
-        NSColor.black.setFill()
-        NSRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight).fill()
-        for capture in captures {
-            guard let image = NSImage(data: capture.imageData) else { continue }
-            let frame = capture.window.quartzBounds
-            let destination = NSRect(
-                x: (frame.minX - desktop.minX) * scale,
-                y: (desktop.maxY - frame.maxY) * scale,
-                width: frame.width * scale,
-                height: frame.height * scale)
-            image.draw(in: destination, from: .zero, operation: .copy, fraction: 1)
-        }
-        context.flushGraphics()
-        NSGraphicsContext.restoreGraphicsState()
-        guard let renderedImage = bitmap.cgImage,
-              let data = NSBitmapImageRep(cgImage: renderedImage).representation(
-            using: .jpeg, properties: [.compressionFactor: 0.86]) else {
-            throw VoiceComputerUseError.imageEncoding
-        }
-        return data
     }
 
     private func writeManifest(_ captures: [VoiceScreenCapture]) throws {
@@ -606,41 +575,103 @@ enum VoiceSystemScreenTargetResolver {
 
 enum VoiceScreenCaptureScope: Equatable {
     case activeWindow
-    case fullDisplay
+    case currentDisplay
+    case allDisplays
 }
 
 enum VoiceScreenCapturePolicy {
     static func cloudAnalysisScope(
-        explicitFullDisplayConsent: Bool
+        explicitDisplayConsent: Bool
     ) -> VoiceScreenCaptureScope {
-        explicitFullDisplayConsent ? .fullDisplay : .activeWindow
+        explicitDisplayConsent ? .currentDisplay : .activeWindow
     }
 }
 
 enum VoiceScreenQueryPolicy {
-    static func requestsFullDisplay(
+    static func captureScope(
         scope: String?, question: String?
-    ) -> Bool {
+    ) -> VoiceScreenCaptureScope {
         let normalizedScope = scope?.lowercased()
             .replacingOccurrences(of: "-", with: "_")
         if let normalizedScope,
-           ["full", "full_display", "display", "monitor", "screen"]
+           ["all", "all_displays", "all_screens", "both_displays", "both_screens"]
             .contains(normalizedScope) {
-            return true
+            return .allDisplays
+        }
+        if let normalizedScope,
+           ["full", "full_display", "current_display", "display", "monitor", "screen"]
+            .contains(normalizedScope) {
+            return .currentDisplay
         }
         if let normalizedScope,
            ["window", "active_window", "frontmost_window"]
             .contains(normalizedScope) {
-            return false
+            return .activeWindow
         }
         let text = question?.lowercased() ?? ""
-        return [
+        if [
+            "all screens", "all displays", "both screens", "both displays",
+            "every screen", "every display", "other screen", "other display",
+            "left screen", "right screen", "left display", "right display",
+            "screen 1", "screen 2", "display 1", "display 2",
+        ].contains(where: text.contains) {
+            return .allDisplays
+        }
+        if [
             "whole screen", "full screen", "entire screen", "my screen",
             "monitor", "desktop", "apple menu", "apple icon", "menu bar",
             "macos dock", "mac os dock", "system dock", "behind infinitty",
-            "other screen", "left screen", "right screen", "screen 1", "screen 2",
-            "display 1", "display 2",
-        ].contains { text.contains($0) }
+            "current screen", "current display", "middle of the screen",
+            "middle of screen", "center of the screen", "centre of the screen",
+        ].contains(where: text.contains) {
+            return .currentDisplay
+        }
+        return .activeWindow
+    }
+}
+
+struct VoiceScreenDisplayDescriptor: Equatable {
+    let displayID: CGDirectDisplayID
+    let appKitFrame: CGRect
+}
+
+enum VoiceScreenDisplaySelector {
+    static func select(
+        _ displays: [VoiceScreenDisplayDescriptor], cursor: CGPoint,
+        scope: VoiceScreenCaptureScope
+    ) -> [VoiceScreenDisplayDescriptor] {
+        let ordered = displays.sorted { left, right in
+            let leftHasCursor = left.appKitFrame.contains(cursor)
+            let rightHasCursor = right.appKitFrame.contains(cursor)
+            if leftHasCursor != rightHasCursor { return leftHasCursor }
+            return left.displayID < right.displayID
+        }
+        switch scope {
+        case .activeWindow:
+            return []
+        case .currentDisplay:
+            return Array(ordered.prefix(1))
+        case .allDisplays:
+            return ordered
+        }
+    }
+}
+
+enum VoiceScreenGeometry {
+    static func centeredSquare(in displayFrame: CGRect) -> CGRect {
+        let side = min(240, max(120, min(displayFrame.width, displayFrame.height) * 0.2))
+        return CGRect(
+            x: displayFrame.midX - side / 2,
+            y: displayFrame.midY - side / 2,
+            width: side,
+            height: side)
+    }
+
+    static func isCenteredDisplayTarget(_ target: String) -> Bool {
+        let text = target.lowercased()
+        let hasCenter = ["middle", "center", "centre"].contains(where: text.contains)
+        let hasDisplay = text.contains("screen") || text.contains("display")
+        return hasCenter && hasDisplay
     }
 }
 
@@ -719,9 +750,9 @@ enum VoiceScreenCaptureService {
         return capture
     }
 
-    /// OpenClicky parity: a full-screen request means every connected display,
-    /// captured separately and tied to that display's exact Quartz frame. The
-    /// cursor display is first, but no secondary display is silently omitted.
+    /// OpenClicky parity: a screen request captures the pointer's physical
+    /// display. Only an explicit all-displays request captures every display,
+    /// separately and tied to each display's exact Quartz frame.
     @MainActor
     static func captureScreens(
         permissionAccess: VoiceComputerPermissionAccess = .live,
@@ -796,12 +827,17 @@ enum VoiceScreenCaptureService {
             return (displayID, screen.frame)
         }
         let appKitFrames = Dictionary(uniqueKeysWithValues: appKitFramePairs)
-        let displays = content.displays.sorted { left, right in
-            let leftHasCursor = appKitFrames[left.displayID]?.contains(mouse) == true
-            let rightHasCursor = appKitFrames[right.displayID]?.contains(mouse) == true
-            if leftHasCursor != rightHasCursor { return leftHasCursor }
-            return left.displayID < right.displayID
+        let descriptors = content.displays.map { display in
+            VoiceScreenDisplayDescriptor(
+                displayID: display.displayID,
+                appKitFrame: appKitFrames[display.displayID] ?? display.frame)
         }
+        let selectedDescriptors = VoiceScreenDisplaySelector.select(
+            descriptors, cursor: mouse, scope: scope)
+        let selectedIDs = Set(selectedDescriptors.map(\.displayID))
+        let displays = selectedDescriptors.compactMap { descriptor in
+            content.displays.first(where: { $0.displayID == descriptor.displayID })
+        }.filter { selectedIDs.contains($0.displayID) }
         var captures: [VoiceScreenCapture] = []
         for (index, display) in displays.enumerated() {
             try Task.checkCancellation()
@@ -811,14 +847,17 @@ enum VoiceScreenCaptureService {
                 filter: SCContentFilter(display: display, excludingWindows: ownWindows),
                 configuration: configuration,
                 permissionAccess: permissionAccess)
-            let cursorSuffix = appKitFrames[display.displayID]?.contains(mouse) == true
-                ? " — cursor is here" : " — secondary display"
+            let isCursorDisplay = appKitFrames[display.displayID]?.contains(mouse) == true
+            let owner = scope == .currentDisplay
+                ? "Current display"
+                : "Screen \(index + 1) of \(displays.count)"
+            let cursorSuffix = isCursorDisplay ? "cursor is here" : "secondary display"
             let target = VoiceComputerUseWindowInfo(
                 id: Int(display.displayID),
                 pid: frontmost?.processIdentifier ?? 0,
-                owner: "Screen \(index + 1) of \(displays.count)",
+                owner: owner,
                 name: cursorSuffix,
-                quartzBounds: display.frame)
+                quartzBounds: CGDisplayBounds(display.displayID))
             captures.append(try encodedCapture(image: image, window: target))
         }
         guard !captures.isEmpty else { throw VoiceComputerUseError.captureUnavailable }
@@ -1192,8 +1231,8 @@ final class VoiceComputerUseController {
     }
 
     func screenContext(
-        question: String?, scope: VoiceScreenCaptureScope = .fullDisplay,
-        allowFullDisplayCloudAnalysis: Bool = false
+        question: String?, scope: VoiceScreenCaptureScope = .currentDisplay,
+        allowDisplayCloudAnalysis: Bool = false
     ) async throws -> String {
         let captures = try await VoiceScreenCaptureService.captureScreens(
             permissionAccess: permissionAccess, scope: scope)
@@ -1207,8 +1246,8 @@ final class VoiceComputerUseController {
 
         if let key = visionAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
             do {
-                let cloudScope = VoiceScreenCapturePolicy.cloudAnalysisScope(
-                    explicitFullDisplayConsent: allowFullDisplayCloudAnalysis)
+                let cloudScope: VoiceScreenCaptureScope = allowDisplayCloudAnalysis
+                    ? scope : .activeWindow
                 let cloudCaptures = cloudScope == scope
                     ? captures
                     : try await VoiceScreenCaptureService.captureScreens(
@@ -1247,9 +1286,9 @@ final class VoiceComputerUseController {
             .locate(description, in: lastCaptures) {
             return target
         }
-        let scope: VoiceScreenCaptureScope = VoiceScreenQueryPolicy.requestsFullDisplay(
-            scope: nil, question: description) ? .fullDisplay : .activeWindow
-        if scope == .activeWindow,
+        let scope = VoiceScreenQueryPolicy.captureScope(
+            scope: nil, question: description)
+        if scope != .allDisplays,
            let systemTarget = VoiceSystemScreenTargetResolver.liveTarget(for: description) {
             return systemTarget
         }
@@ -1287,7 +1326,7 @@ final class VoiceComputerUseController {
     @discardableResult
     func openLatestScreenshotInPreview(
         captureIfMissing: Bool = true,
-        captureScope: VoiceScreenCaptureScope = .fullDisplay
+        captureScope: VoiceScreenCaptureScope = .currentDisplay
     ) async throws -> URL {
         let url: URL
         if let existing = lastCaptureURL ?? artifactStore.latestURL {
@@ -1338,7 +1377,16 @@ final class VoiceComputerUseController {
             artifactStore.directoryURL.appendingPathComponent(
                 "Latest Screen \(index + 1).jpg").path
         }.joined(separator: "; ")
-        return "Exact per-display screenshots used for screen inspection: \(exactPaths). Combined view: \(combinedURL.path)"
+        return "Exact per-display screenshots used for screen inspection: \(exactPaths). Cursor-display screenshot: \(combinedURL.path)"
+    }
+
+    func currentDisplayFrame() throws -> CGRect {
+        let mouse = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) })
+            ?? NSScreen.main else {
+            throw VoiceComputerUseError.captureUnavailable
+        }
+        return screen.frame
     }
 
     func click(_ target: VoiceScreenTarget) throws {

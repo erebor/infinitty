@@ -77,6 +77,14 @@ final class FloatingCursorToolHandler: NSObject {
 
     print("[VoiceTools] annotate_screen: \(shapeStr) on \(target)")
 
+    if VoiceScreenGeometry.isCenteredDisplayTarget(target) {
+      let rect = VoiceScreenGeometry.centeredSquare(
+        in: try computerUse.currentDisplayFrame())
+      try FloatingCursorIntegration.annotate(
+        appKitScreenRect: rect, shape: "rectangle", caption: caption)
+      return "Drew a square in the middle of the current display"
+    }
+
     if let x = number(args["x"]), let y = number(args["y"]),
        let width = number(args["width"]), let height = number(args["height"]),
        width > 0, height > 0 {
@@ -115,12 +123,12 @@ final class FloatingCursorToolHandler: NSObject {
 
   func screen_context(_ args: [String: Any]) async throws -> String {
     let question = args["question"] as? String
-    let fullDisplay = VoiceScreenQueryPolicy.requestsFullDisplay(
+    let scope = VoiceScreenQueryPolicy.captureScope(
       scope: args["scope"] as? String, question: question)
     var result = try await computerUse.screenContext(
       question: question,
-      scope: fullDisplay ? .fullDisplay : .activeWindow,
-      allowFullDisplayCloudAnalysis: fullDisplay)
+      scope: scope,
+      allowDisplayCloudAnalysis: scope != .activeWindow)
     if let selection = onGetContext?()?.selectedText?.trimmingCharacters(
       in: .whitespacesAndNewlines), !selection.isEmpty {
       result += "\n\nUser-selected content in Infinitty:\n\(selection.prefix(6_000))"
@@ -131,15 +139,20 @@ final class FloatingCursorToolHandler: NSObject {
   func screen_snapshot(_ args: [String: Any]) async throws -> String {
     let operation = (args["operation"] as? String ?? "capture_and_open")
       .lowercased().replacingOccurrences(of: "-", with: "_")
-    let fullDisplay = VoiceScreenQueryPolicy.requestsFullDisplay(
-      scope: args["scope"] as? String ?? "full_display",
+    let scope = VoiceScreenQueryPolicy.captureScope(
+      scope: args["scope"] as? String ?? "current_display",
       question: args["question"] as? String)
-    let scope: VoiceScreenCaptureScope = fullDisplay ? .fullDisplay : .activeWindow
+    let scopeLabel: String
+    switch scope {
+    case .activeWindow: scopeLabel = "active window"
+    case .currentDisplay: scopeLabel = "current display"
+    case .allDisplays: scopeLabel = "all displays"
+    }
 
     switch operation {
     case "capture":
       let url = try await computerUse.captureScreenshot(scope: scope)
-      return "Captured the \(fullDisplay ? "full display" : "active window") at \(url.path). \(computerUse.latestCaptureArtifactDescription())"
+      return "Captured the \(scopeLabel) at \(url.path). \(computerUse.latestCaptureArtifactDescription())"
     case "show", "capture_and_open", "capture_open":
       _ = try await computerUse.captureScreenshot(scope: scope)
       let url = try await computerUse.openLatestScreenshotInPreview(

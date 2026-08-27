@@ -367,28 +367,62 @@ final class VoicePermissionAndCursorTests: XCTestCase {
             "Cursor coordinate is outside every display")
     }
 
-    func testCloudVisionDefaultsToActiveWindowAndRequiresExplicitFullDisplayConsent() {
+    func testCloudVisionDefaultsToActiveWindowAndRequiresExplicitDisplayConsent() {
         XCTAssertEqual(
             VoiceScreenCapturePolicy.cloudAnalysisScope(
-                explicitFullDisplayConsent: false),
+                explicitDisplayConsent: false),
             .activeWindow)
         XCTAssertEqual(
             VoiceScreenCapturePolicy.cloudAnalysisScope(
-                explicitFullDisplayConsent: true),
-            .fullDisplay)
+                explicitDisplayConsent: true),
+            .currentDisplay)
     }
 
-    func testWholeScreenAndSystemChromeQuestionsRequestFullDisplayVision() {
-        XCTAssertTrue(VoiceScreenQueryPolicy.requestsFullDisplay(
-            scope: nil, question: "Show me my whole screen"))
-        XCTAssertTrue(VoiceScreenQueryPolicy.requestsFullDisplay(
-            scope: nil, question: "Point to the Apple menu"))
-        XCTAssertTrue(VoiceScreenQueryPolicy.requestsFullDisplay(
-            scope: nil, question: "Where is the macOS Dock?"))
-        XCTAssertTrue(VoiceScreenQueryPolicy.requestsFullDisplay(
-            scope: nil, question: "Look at the browser on my other screen behind Infinitty"))
-        XCTAssertFalse(VoiceScreenQueryPolicy.requestsFullDisplay(
-            scope: "active_window", question: "Where is the Apple menu?"))
+    func testScreenQuestionsDistinguishCurrentDisplayFromAllDisplaysAndWindow() {
+        XCTAssertEqual(VoiceScreenQueryPolicy.captureScope(
+            scope: nil, question: "Show me my whole screen"), .currentDisplay)
+        XCTAssertEqual(VoiceScreenQueryPolicy.captureScope(
+            scope: nil, question: "Point to the Apple menu"), .currentDisplay)
+        XCTAssertEqual(VoiceScreenQueryPolicy.captureScope(
+            scope: nil, question: "Where is the macOS Dock?"), .currentDisplay)
+        XCTAssertEqual(VoiceScreenQueryPolicy.captureScope(
+            scope: nil, question: "Look at the browser on my other screen behind Infinitty"),
+            .allDisplays)
+        XCTAssertEqual(VoiceScreenQueryPolicy.captureScope(
+            scope: "active_window", question: "Where is the Apple menu?"), .activeWindow)
+        XCTAssertEqual(VoiceScreenQueryPolicy.captureScope(
+            scope: "all_displays", question: "Show my screen"), .allDisplays)
+        XCTAssertEqual(VoiceScreenQueryPolicy.captureScope(
+            scope: nil, question: "Show the left screen"), .allDisplays)
+    }
+
+    func testDisplaySelectionUsesCursorDisplayUnlessAllDisplaysWereExplicit() {
+        let displays = [
+            VoiceScreenDisplayDescriptor(
+                displayID: 11, appKitFrame: CGRect(x: 0, y: 0, width: 1000, height: 800)),
+            VoiceScreenDisplayDescriptor(
+                displayID: 22, appKitFrame: CGRect(x: 1000, y: 0, width: 1400, height: 900)),
+        ]
+        let cursor = CGPoint(x: 1600, y: 450)
+
+        XCTAssertEqual(
+            VoiceScreenDisplaySelector.select(
+                displays, cursor: cursor, scope: .currentDisplay).map(\.displayID),
+            [22])
+        XCTAssertEqual(
+            VoiceScreenDisplaySelector.select(
+                displays, cursor: cursor, scope: .allDisplays).map(\.displayID),
+            [22, 11])
+    }
+
+    func testCenteredScreenSquareUsesExactDisplayFrame() {
+        let display = CGRect(x: 1000, y: 200, width: 1600, height: 900)
+        let square = VoiceScreenGeometry.centeredSquare(in: display)
+
+        XCTAssertEqual(square.width, square.height)
+        XCTAssertEqual(square.midX, display.midX, accuracy: 0.001)
+        XCTAssertEqual(square.midY, display.midY, accuracy: 0.001)
+        XCTAssertTrue(display.contains(square))
     }
 
     func testSystemChromeTargetsHaveDeterministicDisplayCoordinates() throws {
@@ -428,7 +462,7 @@ final class VoicePermissionAndCursorTests: XCTestCase {
     }
 
     @MainActor
-    func testTwoDisplayCapturePersistsExactImagesCompositeAndManifest() throws {
+    func testTwoDisplayCaptureKeepsLatestScreenshotPixelIdenticalToCursorDisplay() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -450,7 +484,7 @@ final class VoicePermissionAndCursorTests: XCTestCase {
 
         let combinedURL = try store.save(captures)
 
-        XCTAssertNotNil(NSImage(contentsOf: combinedURL))
+        XCTAssertEqual(try Data(contentsOf: combinedURL), captures[0].imageData)
         XCTAssertTrue(FileManager.default.fileExists(
             atPath: directory.appendingPathComponent("Latest Screen 1.jpg").path))
         XCTAssertTrue(FileManager.default.fileExists(
@@ -463,6 +497,12 @@ final class VoicePermissionAndCursorTests: XCTestCase {
         XCTAssertEqual(displays.count, 2)
         XCTAssertEqual(displays[0]["file"] as? String, "Latest Screen 1.jpg")
         XCTAssertEqual(displays[1]["file"] as? String, "Latest Screen 2.jpg")
+
+        _ = try store.save(captures[0])
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: directory.appendingPathComponent("Latest Screen 1.jpg").path))
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: directory.appendingPathComponent("Latest Screen 2.jpg").path))
     }
 
     func testScreenPixelCoordinatesMapThroughTheSelectedDisplayFrame() {

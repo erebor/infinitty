@@ -239,7 +239,7 @@ enum VoiceToolIntentRepair {
       return nil
     }
     var repaired = screenshotAction?["arguments"] as? [String: Any] ?? arguments
-    if repaired["scope"] == nil { repaired["scope"] = "full_display" }
+    if repaired["scope"] == nil { repaired["scope"] = "current_display" }
     if text.contains("folder") || text.contains("finder") {
       repaired["operation"] = "reveal"
     } else if text.contains("preview") && !text.contains("take") && !text.contains("capture") {
@@ -248,6 +248,44 @@ enum VoiceToolIntentRepair {
       || !screenshotOperations.contains(
         normalizedOperation(repaired["operation"] as? String) ?? "") {
       repaired["operation"] = "capture_and_open"
+    }
+    return repaired
+  }
+
+  static func annotationArguments(
+    tool: String, arguments: [String: Any], userText: String?
+  ) -> [String: Any]? {
+    guard tool == "annotate_screen", let userText else { return nil }
+    let text = userText.lowercased()
+    let centered = ["middle", "center", "centre"].contains(where: text.contains)
+      && (text.contains("screen") || text.contains("display"))
+    let hasRawCoordinates = ["x", "y", "width", "height", "points"].contains {
+      arguments[$0] != nil
+    }
+    guard centered || hasRawCoordinates else { return nil }
+
+    var repaired = arguments
+    if centered {
+      ["x", "y", "width", "height", "points"].forEach {
+        repaired.removeValue(forKey: $0)
+      }
+      repaired["shape"] = "rectangle"
+      repaired["target"] = "middle of the current display"
+      return repaired
+    }
+
+    // Raw AppKit coordinates are safe only when the user explicitly supplied
+    // them. A model-generated rectangle is not tied to a display or capture.
+    let userNamedCoordinates = text.range(
+      of: #"\b[xy]\s*[:=]?\s*-?\d+"#,
+      options: .regularExpression) != nil
+    guard !userNamedCoordinates else { return nil }
+    ["x", "y", "width", "height", "points"].forEach {
+      repaired.removeValue(forKey: $0)
+    }
+    if (repaired["target"] as? String)?.trimmingCharacters(
+      in: .whitespacesAndNewlines).isEmpty != false {
+      repaired["target"] = userText
     }
     return repaired
   }
@@ -659,6 +697,8 @@ final class VoiceController: NSObject, ObservableObject {
   /// Runs a model tool call against the cursor/agent tool handler.
   private func runTool(name: String, args: [String: Any]) async -> String {
     let userTurn = transcript.last(where: \.isUser)
+    let args = VoiceToolIntentRepair.annotationArguments(
+      tool: name, arguments: args, userText: userTurn?.text) ?? args
     let applicationName = Bundle.main.object(
       forInfoDictionaryKey: "CFBundleDisplayName") as? String
       ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String

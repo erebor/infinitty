@@ -58,12 +58,12 @@ final class VoiceExperienceTests: XCTestCase {
                 "domain": "inspect",
                 "actions": [[
                     "op": "app.snapshot",
-                    "arguments": ["scope": "full_display"],
+                    "arguments": [:],
                 ]],
             ],
             userText: "Take a screenshot of my entire screen and open it"))
         XCTAssertEqual(repaired["operation"] as? String, "capture_and_open")
-        XCTAssertEqual(repaired["scope"] as? String, "full_display")
+        XCTAssertEqual(repaired["scope"] as? String, "current_display")
 
         let reveal = try XCTUnwrap(VoiceToolIntentRepair.screenshotArguments(
             tool: "infinitty_command",
@@ -75,7 +75,39 @@ final class VoiceExperienceTests: XCTestCase {
             ],
             userText: "Open the folder in Finder where the screenshot is"))
         XCTAssertEqual(reveal["operation"] as? String, "reveal")
-        XCTAssertEqual(reveal["scope"] as? String, "full_display")
+        XCTAssertEqual(reveal["scope"] as? String, "current_display")
+    }
+
+    func testVoiceRepairsModelInventedScreenAnnotationCoordinates() throws {
+        let centered = try XCTUnwrap(VoiceToolIntentRepair.annotationArguments(
+            tool: "annotate_screen",
+            arguments: [
+                "shape": "rectangle", "x": 16, "y": 16,
+                "width": 30, "height": 30,
+            ],
+            userText: "Draw a square in the middle of the screen"))
+        XCTAssertEqual(centered["shape"] as? String, "rectangle")
+        XCTAssertEqual(centered["target"] as? String, "middle of the current display")
+        XCTAssertNil(centered["x"])
+        XCTAssertNil(centered["y"])
+        XCTAssertNil(centered["width"])
+        XCTAssertNil(centered["height"])
+
+        let semantic = try XCTUnwrap(VoiceToolIntentRepair.annotationArguments(
+            tool: "annotate_screen",
+            arguments: [
+                "shape": "rectangle", "target": "green Code button",
+                "x": 16, "y": 16, "width": 30, "height": 30,
+            ],
+            userText: "Draw a rectangle around the green Code button"))
+        XCTAssertEqual(semantic["target"] as? String, "green Code button")
+        XCTAssertNil(semantic["x"])
+
+        XCTAssertNil(VoiceToolIntentRepair.annotationArguments(
+            tool: "annotate_screen",
+            arguments: ["shape": "rectangle", "x": 10, "y": 20,
+                        "width": 30, "height": 40],
+            userText: "Draw at x 10 y 20 with width 30 and height 40"))
     }
 
     func testVoiceRepairsOpenInfinityFolderMistakeToSelfActivation() {
