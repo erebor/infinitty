@@ -357,7 +357,6 @@ final class ConversationQualityLog: @unchecked Sendable {
                 var selectedHandle: FileHandle?
                 var expectedOffset = 0
                 var replayOffset = 0
-                var requiresBoundaryCheckpoint = false
                 var shouldInvokeAppendHook = true
                 for _ in 0..<8 {
                     let candidateURL = logURL(
@@ -411,6 +410,16 @@ final class ConversationQualityLog: @unchecked Sendable {
                                 ?? (existedBeforeOpenHook
                                     ? candidateExpectedOffset : 0)),
                         candidateExpectedOffset)
+                    if ambiguousReplacement {
+                        processedBytes[
+                            candidateURL.lastPathComponent] =
+                                candidateExpectedOffset
+                        checkpointReplacementIdentityIfNeeded(for: candidateURL)
+                        guard persistCheckpoint() else {
+                            try? candidateHandle.close()
+                            return
+                        }
+                    }
                     if shouldInvokeAppendHook {
                         beforeDataFileAppend?(candidateURL)
                         shouldInvokeAppendHook = false
@@ -422,7 +431,6 @@ final class ConversationQualityLog: @unchecked Sendable {
                         selectedHandle = candidateHandle
                         expectedOffset = candidateExpectedOffset
                         replayOffset = candidateReplayOffset
-                        requiresBoundaryCheckpoint = ambiguousReplacement
                         break
                     }
 
@@ -451,11 +459,6 @@ final class ConversationQualityLog: @unchecked Sendable {
                     return
                 }
                 defer { try? handle.close() }
-                if requiresBoundaryCheckpoint {
-                    processedBytes[url.lastPathComponent] = expectedOffset
-                    checkpointReplacementIdentityIfNeeded(for: url)
-                    guard persistCheckpoint() else { return }
-                }
                 try handle.write(contentsOf: data)
                 let finalOffset = Int(handle.offsetInFile)
                 if replayOffset < expectedOffset

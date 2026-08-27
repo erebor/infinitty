@@ -1376,6 +1376,79 @@ final class ConversationQualityLogTests: XCTestCase {
             2)
     }
 
+    func testRotatedAmbiguousReplacementBoundarySurvivesCheckpointFailure() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var openNumber = 0
+        var replacementInjected = false
+        var replacementCheckpointWrites = 0
+        let failedFinalCheckpoint = expectation(
+            description: "rotated final checkpoint write failed")
+        let log = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 8_192,
+            persistData: { data, url in
+                if replacementInjected {
+                    replacementCheckpointWrites += 1
+                    if replacementCheckpointWrites == 2 {
+                        failedFinalCheckpoint.fulfill()
+                        throw CocoaError(.fileWriteNoPermission)
+                    }
+                }
+                try data.write(to: url, options: .atomic)
+            },
+            beforeDataFileOpen: { url in
+                openNumber += 1
+                guard openNumber == 2,
+                      let original = try? Data(contentsOf: url),
+                      var replacement = String(
+                        data: original, encoding: .utf8) else { return }
+                replacement = replacement.replacingOccurrences(
+                    of: "\"text\":\"first\"",
+                    with: "\"text\":\"alien\"")
+                guard let replacementData = replacement.data(using: .utf8) else {
+                    return
+                }
+                try? FileManager.default.removeItem(at: url)
+                try? replacementData.write(to: url)
+                replacementInjected = true
+            },
+            beforeDataFileAppend: { url in
+                guard replacementInjected,
+                      let size = try? url.resourceValues(
+                        forKeys: [.fileSizeKey]).fileSize,
+                      let handle = try? FileHandle(forWritingTo: url) else {
+                    return
+                }
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: Data(
+                    repeating: 0x78, count: max(1, 1_004 - size)))
+            })
+        let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
+        log.recordMessage(
+            conversationID: "main", surface: "chat", role: "You",
+            text: "first", timestamp: timestamp)
+        XCTAssertEqual(log.summary().eventCount, 1)
+        log.recordMessage(
+            conversationID: "main", surface: "chat", role: "You",
+            text: "local", timestamp: timestamp)
+        wait(for: [failedFinalCheckpoint], timeout: 2)
+        XCTAssertEqual(replacementCheckpointWrites, 2)
+
+        let restarted = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 8_192)
+        XCTAssertEqual(restarted.summary().eventCount, 2)
+        XCTAssertEqual(restarted.legacyUnresolvedSegmentCount(), 1)
+        XCTAssertEqual(
+            ConversationQualityLog(
+                directoryURL: directory, maximumFileBytes: 1_024,
+                maximumTotalBytes: 8_192).summary().eventCount,
+            2)
+    }
+
     func testMalformedInterveningAppendKeepsLocalEventAfterCheckpointFailure() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
