@@ -4,12 +4,29 @@ import InfinittyCommandCore
 @testable import InfinittyKit
 
 final class ProviderDiscoveryTests: XCTestCase {
-    func testWorkspaceMCPExecutableExposesFullAppControlSurface() throws {
-        let executable = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent(".build/debug/infinitty-mcp").path
+    private func requireCurrentMCPExecutable() throws -> String {
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let executable = root.appendingPathComponent(
+            ".build/debug/infinitty-mcp").path
+        XCTAssertTrue(
+            FileManager.default.isExecutableFile(atPath: executable),
+            "build the current MCP first with: swift build --product infinitty-mcp")
         guard FileManager.default.isExecutableFile(atPath: executable) else {
-            throw XCTSkip("infinitty-mcp executable is not built")
+            throw CocoaError(.fileNoSuchFile)
         }
+        let source = root.appendingPathComponent("Sources/infinitty-mcp/main.swift")
+        let sourceDate = try source.resourceValues(
+            forKeys: [.contentModificationDateKey]).contentModificationDate
+        let executableDate = try URL(fileURLWithPath: executable).resourceValues(
+            forKeys: [.contentModificationDateKey]).contentModificationDate
+        XCTAssertGreaterThanOrEqual(
+            executableDate ?? .distantPast, sourceDate ?? .distantFuture,
+            "MCP binary is stale; run: swift build --product infinitty-mcp")
+        return executable
+    }
+
+    func testWorkspaceMCPExecutableExposesFullAppControlSurface() throws {
+        let executable = try requireCurrentMCPExecutable()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         var environment = ProcessInfo.processInfo.environment
@@ -24,8 +41,8 @@ final class ProviderDiscoveryTests: XCTestCase {
         input.fileHandleForWriting.write(Data(
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n".utf8))
         try input.fileHandleForWriting.close()
-        process.waitUntilExit()
         let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
         let object = try XCTUnwrap(
             JSONSerialization.jsonObject(with: data) as? [String: Any])
         let result = try XCTUnwrap(object["result"] as? [String: Any])
@@ -34,24 +51,15 @@ final class ProviderDiscoveryTests: XCTestCase {
         let names = Set(listedNames)
         XCTAssertEqual(process.terminationStatus, 0)
         XCTAssertEqual(listedNames.count, names.count, "MCP tool names must be unique")
-        XCTAssertTrue(names.contains("infinitty_list_panes"))
-        XCTAssertTrue(names.contains("infinitty_events"))
-        XCTAssertTrue(names.contains("infinitty_run"))
-        XCTAssertTrue(names.contains("infinitty_new_tab"))
-        XCTAssertTrue(names.contains("infinitty_new_window"))
-        XCTAssertTrue(names.contains("infinitty_split"))
-        XCTAssertTrue(names.contains("infinitty_focus"))
-        XCTAssertTrue(names.contains("infinitty_close"))
-        XCTAssertTrue(names.contains("infinitty_cursor"))
-        XCTAssertTrue(names.contains("infinitty_chat"))
-        XCTAssertTrue(names.contains("infinitty_browser_list"))
-        for grouped in [
+        let grouped = [
             "infinitty_inspect", "infinitty_layout", "infinitty_terminal",
             "infinitty_browser", "infinitty_chat", "infinitty_channel",
             "infinitty_workspace", "infinitty_surface", "infinitty_presence",
             "infinitty_system", "infinitty_batch",
-        ] {
-            XCTAssertTrue(names.contains(grouped), "missing grouped tool \(grouped)")
+        ]
+        XCTAssertEqual(names, Set(grouped))
+        for tool in grouped {
+            XCTAssertTrue(names.contains(tool), "missing grouped tool \(tool)")
         }
         let inspect = try XCTUnwrap(tools.first {
             $0["name"] as? String == "infinitty_inspect"
@@ -73,11 +81,7 @@ final class ProviderDiscoveryTests: XCTestCase {
     }
 
     func testGroupedInspectToolRoundTripsStructuredCommandEnvelope() throws {
-        let executable = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent(".build/debug/infinitty-mcp").path
-        guard FileManager.default.isExecutableFile(atPath: executable) else {
-            throw XCTSkip("infinitty-mcp executable is not built")
-        }
+        let executable = try requireCurrentMCPExecutable()
         let socketPath = "/tmp/ic-\(getpid())-\(UUID().uuidString.prefix(8)).sock"
         let server = AppControlServer(path: socketPath, publishesCurrentLink: false)
         server.handler = { request in
@@ -144,11 +148,7 @@ final class ProviderDiscoveryTests: XCTestCase {
     }
 
     func testGroupedToolWrapsUnavailableAppTransportAsStructuredFailure() throws {
-        let executable = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent(".build/debug/infinitty-mcp").path
-        guard FileManager.default.isExecutableFile(atPath: executable) else {
-            throw XCTSkip("infinitty-mcp executable is not built")
-        }
+        let executable = try requireCurrentMCPExecutable()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         var environment = ProcessInfo.processInfo.environment
@@ -189,12 +189,81 @@ final class ProviderDiscoveryTests: XCTestCase {
         XCTAssertEqual(error["retryable"] as? Bool, true)
     }
 
-    func testScopedWorkspaceMCPExposesInternalPermissionCallback() throws {
-        let executable = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent(".build/debug/infinitty-mcp").path
-        guard FileManager.default.isExecutableFile(atPath: executable) else {
-            throw XCTSkip("infinitty-mcp executable is not built")
+    func testScopedChatTodoUpdateInjectsConversationScopeWithoutDiscovery() throws {
+        let executable = try requireCurrentMCPExecutable()
+        let socketPath = "/tmp/it-\(getpid())-\(UUID().uuidString.prefix(8)).sock"
+        let scope = "4387f47e-3cb6-4188-986c-f0895895209d#agent=claude#epoch=2"
+        let server = AppControlServer(path: socketPath, publishesCurrentLink: false)
+        server.handler = { request in
+            let prefix = "app "
+            guard request.hasPrefix(prefix),
+                  let command = try? InfinittyCommandCodec.decodeRequestBase64URL(
+                    String(request.dropFirst(prefix.count))),
+                  command.domain == .chat,
+                  command.actions.first?.op == "chat.todo_update",
+                  command.actions.first?.arguments["_assistantScopeId"] == .string(scope),
+                  command.actions.first?.arguments["status"] == .string("completed"),
+                  command.actions.first?.arguments["all"] == .bool(true)
+            else { return "error: missing scoped Chat todo mutation" }
+            let response = InfinittyCommandResponse.success(
+                requestId: command.requestId,
+                revision: 10,
+                results: [
+                    InfinittyCommandActionResult(
+                        id: command.actions[0].id,
+                        status: .succeeded,
+                        data: .object(["updated": .bool(true)])),
+                ])
+            guard let data = try? InfinittyCommandCodec.encodeResponse(response) else {
+                return "error: could not encode canonical response"
+            }
+            return String(decoding: data, as: UTF8.self)
         }
+        XCTAssertTrue(server.start())
+        defer { server.stop() }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        var environment = ProcessInfo.processInfo.environment
+        environment["INFINITTY_MCP_PROFILE"] = "workspace-chat"
+        environment["INFINITTY_ASSISTANT_SCOPE"] = scope
+        environment["INFINITTY_APP_SOCKET"] = socketPath
+        process.environment = environment
+        let input = Pipe()
+        let output = Pipe()
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = Pipe()
+        try process.run()
+        let call: [String: Any] = [
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": [
+                "name": "infinitty_chat",
+                "arguments": [
+                    "requestId": "todo-scope-1",
+                    "idempotencyKey": "complete-visible-plan-1",
+                    "operation": "chat.todo_update",
+                    "arguments": ["status": "completed", "all": true],
+                ],
+            ],
+        ]
+        input.fileHandleForWriting.write(
+            try JSONSerialization.data(withJSONObject: call) + Data([0x0A]))
+        try input.fileHandleForWriting.close()
+        process.waitUntilExit()
+
+        let response = try XCTUnwrap(
+            JSONSerialization.jsonObject(
+                with: output.fileHandleForReading.readDataToEndOfFile()) as? [String: Any])
+        let result = try XCTUnwrap(response["result"] as? [String: Any])
+        let structured = try XCTUnwrap(result["structuredContent"] as? [String: Any])
+        XCTAssertEqual(process.terminationStatus, 0)
+        XCTAssertEqual(result["isError"] as? Bool, false)
+        XCTAssertEqual(structured["requestId"] as? String, "todo-scope-1")
+    }
+
+    func testScopedWorkspaceMCPExposesInternalPermissionCallback() throws {
+        let executable = try requireCurrentMCPExecutable()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         var environment = ProcessInfo.processInfo.environment
@@ -210,8 +279,8 @@ final class ProviderDiscoveryTests: XCTestCase {
         input.fileHandleForWriting.write(Data(
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n".utf8))
         try input.fileHandleForWriting.close()
-        process.waitUntilExit()
         let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
         let object = try XCTUnwrap(
             JSONSerialization.jsonObject(with: data) as? [String: Any])
         let result = try XCTUnwrap(object["result"] as? [String: Any])
@@ -223,11 +292,7 @@ final class ProviderDiscoveryTests: XCTestCase {
     }
 
     func testScopedMCPPermissionCallbackRoundTripsNativeDecision() throws {
-        let executable = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent(".build/debug/infinitty-mcp").path
-        guard FileManager.default.isExecutableFile(atPath: executable) else {
-            throw XCTSkip("infinitty-mcp executable is not built")
-        }
+        let executable = try requireCurrentMCPExecutable()
         let socketPath = "/tmp/ia-\(getpid())-\(UUID().uuidString.prefix(8)).sock"
         let server = AppControlServer(
             path: socketPath, publishesCurrentLink: false)
@@ -299,11 +364,7 @@ final class ProviderDiscoveryTests: XCTestCase {
     }
 
     func testAmpPermissionDelegateRoundTripsNativeSessionDecision() throws {
-        let executable = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent(".build/debug/infinitty-mcp").path
-        guard FileManager.default.isExecutableFile(atPath: executable) else {
-            throw XCTSkip("infinitty-mcp executable is not built")
-        }
+        let executable = try requireCurrentMCPExecutable()
         let socketPath = "/tmp/ia-\(getpid())-\(UUID().uuidString.prefix(8)).sock"
         let server = AppControlServer(
             path: socketPath, publishesCurrentLink: false)
@@ -538,12 +599,14 @@ final class ProviderDiscoveryTests: XCTestCase {
         XCTAssertEqual(env?["INFINITTY_APP_SOCKET"], "/tmp/infinitty-app-42.sock")
         XCTAssertEqual(env?["INFINITTY_MCP_PROFILE"], "workspace-chat")
         XCTAssertEqual(env?["INFINITTY_ASSISTANT_SCOPE"], "chat#epoch=2")
+        XCTAssertEqual(server?["alwaysLoad"] as? Bool, true)
 
         // Without a socket path (persistent global config) there is no env.
         let plain = MCPConfiguration.claudeMCPJSON(binaryPath: "/b/infinitty-mcp")
         let plainRoot = try? JSONSerialization.jsonObject(with: plain!) as? [String: Any]
         let plainServer = ((plainRoot?["mcpServers"] as? [String: Any])?["infinitty"]) as? [String: Any]
         XCTAssertNil(plainServer?["env"])
+        XCTAssertEqual(plainServer?["alwaysLoad"] as? Bool, true)
     }
 
     func testCodexConfigOverridesInjectAppSocketEnv() {

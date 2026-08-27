@@ -4,6 +4,14 @@ import PackageDescription
 let package = Package(
     name: "infinitty",
     platforms: [.macOS(.v14)],
+    products: [
+        .executable(name: "infinitty", targets: ["infinitty"]),
+        // Match the app's displayed name as well as the conventional lowercase
+        // CLI spelling, so `swift run Infinitty` is not a casing trap.
+        .executable(name: "Infinitty", targets: ["infinitty"]),
+        .executable(name: "infinitty-mcp", targets: ["infinitty-mcp"]),
+        .executable(name: "infinitty-agent", targets: ["infinitty-agent"]),
+    ],
     dependencies: [
         // ShadKit — SwiftUI port of shadcn/ui + Vercel AI Elements.
         // https://github.com/jasonkneen/ShadKit

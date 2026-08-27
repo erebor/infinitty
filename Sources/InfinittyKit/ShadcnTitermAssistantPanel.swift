@@ -161,6 +161,9 @@ struct TitermAssistantPanel: View {
             .buttonStyle(.plain)
             .padding(4)
             .help("Remove image")
+            .accessibilityLabel("Remove attached image \(index + 1)")
+            .accessibilityHint("Removes this image from the message")
+            .accessibilityIdentifier("chat.attachment.remove.\(index)")
         }
     }
 
@@ -340,6 +343,12 @@ struct TitermAssistantPanel: View {
         .accessibilityLabel(
             "\(agent.name), \(agent.isEnabled ? "enabled" : "disabled")"
                 + (cannotDisable ? ", always enabled" : ""))
+        .accessibilityValue(agent.isEnabled ? "Enabled" : "Disabled")
+        .accessibilityHint(
+            cannotDisable
+                ? "This agent must remain enabled"
+                : "Toggles whether this agent participates in the chat")
+        .accessibilityIdentifier("chat.agent.\(agent.id)")
     }
 
     // MARK: Transcript

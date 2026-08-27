@@ -232,11 +232,16 @@ public enum InfinittyCommandOperationGuideCatalog {
             "todos", "Complete replacement todo list.",
             itemSchema: schema(
                 "object", "Todo item.", properties: [
+                    "id": schema("string", "Stable todo id; generated when omitted."),
                     "content": schema("string", "Task text."),
                     "status": schema(
                         "string", "Todo status.",
                         values: ["pending", "in_progress", "completed"]),
+                    "assignee": schema("string", "Optional agent or participant id."),
                 ], required: ["content", "status"]))
+        let todoStatus = enumeration(
+            "status", "Desired todo status.",
+            ["pending", "in_progress", "completed"])
 
         var guides: [G] = [
             g("app.snapshot", "Read the current app, window, tab, and pane snapshot."),
@@ -256,6 +261,7 @@ public enum InfinittyCommandOperationGuideCatalog {
             g("browser.screenshot", "Capture the visible browser pane as an artifact.", [browser]),
             g("chat.list", "List open shared Chat workrooms."),
             g("chat.snapshot", "Read one shared Chat, roster, threads, and active state.", [chat]),
+            g("chat.todos_get", "Read the visible plan for the current or selected Chat thread.", [], [chat, thread]),
             g("channel.snapshot", "Read Channels, participants, roles, plans, and messages.", [], [channel]),
             g("channel.audit_query", "Read a bounded verified Channel audit page.", [], [
                 string("cursor", "Opaque continuation cursor."), channel,
@@ -274,7 +280,7 @@ public enum InfinittyCommandOperationGuideCatalog {
 
             g("window.create", "Create a terminal window.", [], [string("cwd", "Existing initial directory.")]),
             g("tab.create", "Create and select a terminal tab.", [], [window, string("cwd", "Existing initial directory.")]),
-            g("pane.create", "Create a Terminal, Chat, Browser, Files, or Changes pane.", [], [
+            g("pane.create", "Open or create a Terminal, Chat, Browser, Files, or Changes pane. 'Open/show Files panel' means kind files.", [], [
                 enumeration("kind", "Pane kind; defaults to terminal.", ["terminal", "chat", "browser", "files", "changes"]),
                 string("relativeTo", "Anchor pane handle."), direction,
                 string("cwd", "Initial terminal directory."), string("url", "Initial browser URL."),
@@ -354,6 +360,14 @@ public enum InfinittyCommandOperationGuideCatalog {
             g("chat.workspace_set", "Bind a Chat to an existing workspace directory.", [chat, string("workspace", "Existing directory path.")]),
             g("chat.model_set", "Set the Chat default provider model.", [chat, string("model", "Opaque model id or visible model title.")]),
             g("chat.effort_set", "Set the Chat default reasoning effort.", [chat, string("effort", "Provider-supported effort.")]),
+            g("chat.todos_set", "Replace the visible plan for the current or selected Chat thread in one mutation.", [todos], [chat, thread]),
+            g("chat.todo_update", "Update one or all visible Chat plan items in one mutation.", [todoStatus], [
+                chat, thread,
+                string("todoId", "Stable todo id."),
+                string("content", "Exact todo text selector."),
+                integer("index", "Zero-based todo index.", minimum: 0),
+                boolean("all", "Apply the status to every todo."),
+            ]),
 
             g("channel.context", "Read the caller pane's bound Channel context."),
             g("channel.register", "Register the caller pane as a Channel participant.", [], [
@@ -393,7 +407,7 @@ public enum InfinittyCommandOperationGuideCatalog {
             g("workspace.sidebar_visibility_set", "Show, hide, or toggle the Files sidebar.", [enumeration(
                 "visibility", "Desired visibility.", ["shown", "hidden", "toggle"])]),
             g("workspace.page_select", "Select the Files or Changes page.", [enumeration("page", "Workspace page.", ["files", "changes"])]),
-            g("workspace.folder_open", "Open a project folder.", [string("path", "Existing directory path.")]),
+            g("workspace.folder_open", "Change the project folder inside an existing Files pane; this does not create a Files pane.", [string("path", "Existing directory path.")]),
             g("workspace.diff_mode_set", "Set the Changes diff layout.", [enumeration("mode", "Diff mode.", ["unified", "split"])]),
             g("workspace.todos_set", "Replace the visible plan for a terminal pane.", [pane, todos]),
             g("workspace.stage", "Stage a repository path.", [string("path", "Repository-relative path.")]),
@@ -433,6 +447,7 @@ public enum InfinittyCommandOperationGuideCatalog {
             g("presence.annotation_clear", "Clear visible annotations.", [], [pane, string("agent_id", "Limit clearing to one agent.")]),
             g("presence.activity_show", "Show a short caption in the live-activity notch.", [string("text", "Status caption.")]),
 
+            g("system.accessibility_audit", "Validate that every visible native Infinitty control has the shared accessible name and identifier used by Voice, Chat, VoiceOver, and UI automation."),
             g("system.settings_get", "Read canonical app settings.", [], [array("keys", "Optional setting-key filter.", itemSchema: schema("string", "Setting key."))]),
             g("system.pet_list", "List installed app pets."),
             g("system.settings_open", "Open the Settings window."),

@@ -71,6 +71,7 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
   var onError: ((String) -> Void)?
   var onConnected: (() -> Void)?
   var onStopped: (() -> Void)?
+  var onTurnComplete: (() -> Void)?
   /// Runs a tool and returns the string handed back to the model.
   var toolDispatch: ((String, [String: Any]) async -> String)?
 
@@ -211,8 +212,31 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
     ])
   }
 
+  func syncConversationJournal(_ journal: String) {
+    guard !journal.isEmpty else { return }
+    sendJSON([
+      "type": "conversation.item.create",
+      "item": [
+        "type": "message",
+        "role": "system",
+        "content": [[
+          "type": "input_text",
+          "text": "Conversation memory refresher. Use silently to resolve references; do not recap it:\n\(journal)",
+        ]],
+      ],
+    ])
+  }
+
   func notify(_ text: String) {
-    sendUserText(text)
+    sendJSON([
+      "type": "conversation.item.create",
+      "item": [
+        "type": "message",
+        "role": "system",
+        "content": [["type": "input_text", "text": text]],
+      ],
+    ])
+    sendJSON(["type": "response.create"])
   }
 
   /// Injects a text turn and asks for a spoken reply. Also the self-test path:
@@ -461,6 +485,7 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
         isFinishingInput = false
         shouldStopAfterResponse = false
         print("[Voice] turn complete; realtime conversation stays open")
+        onTurnComplete?()
       }
 
     default:

@@ -53,8 +53,17 @@ enum VoiceToolCatalog {
     - execute_command is only for a command the user explicitly asked to run in the active terminal.
 
     agents:
+    - conversation is allowed to unfold over several turns. retain the user's described issue, constraints, and intended outcome. resolve words like that, it, this issue, and the job from the recent conversation journal instead of asking the user to repeat them.
+    - if the user describes a task and later says to assign it, launch an agent, park one, or put it in Chat, use that earlier task as work immediately. do not demand that the whole request be repeated in one utterance.
+    - if the user asks to start an agent before describing any task, ask one short follow-up question: “Sure—what should it do?” do not call tools until they answer; on their next answer, start and park the agent using the combined conversation.
+    - if the user asks to start a Chat and assign the discussed task there, call start_agent with destination=new_chat so the user can participate in that Chat.
     - start_agent adds one or more agents to the shared Infinitty Chat workroom and parks live indicators at the screen edge. the first default voice-created agent creates that workroom; later agents join it and share this voice conversation. for two agents in the same request, send agents as an array and omit placement so both join the shared workroom. use placement=separate_panels only when the user explicitly asks for another panel, window, or split. use destination=terminal only when the user explicitly asks for a terminal.
-    - when the user asks for a capable agent without naming one, put their natural requirement in capability. selection is made only from the live discovered provider/model catalog; never invent or guess a model identifier.
+    - when the user asks for an agent without naming one, call start_agent immediately and put their natural request in capability and work. Infinitty chooses the best installed provider/model. never ask the user to name a provider, model, agent type, or capability when their requested task already supplies the capability.
+    - when the user only asks to create, start, launch, or park an agent and has not given work yet, call start_agent with capability="general coding and debugging" and omit work; Infinitty creates the shared Chat agent ready for the next instruction.
+    - when the user explicitly names a provider/model such as Opus, preserve it in agent and use the user's task as work. capability may describe the task but never replaces the explicit agent.
+    - do not call list_agents before start_agent when the user asked to create or launch one. an empty parked list is the reason to create one, not an error or a reason to stop.
+    - if the user says an agent is already in Chat and asks you to give it the discussed work, call start_agent with that agent and work. start_agent adopts the existing Chat participant, parks it, and sends the work; it does not create a duplicate. message_agent can also address an existing Chat participant even when it was not parked yet.
+    - selection is made only from installed providers and the live discovered model catalog; never invent a model identifier.
     - list_agents and agent_status report actual parked-agent state.
     - message_agent sends follow-up work or chat to a parked agent. stop_agent stops it.
     - use agents for code changes, debugging, research, builds, installs, refactors, or multi-step work. do not claim an agent started unless start_agent succeeded.
@@ -62,6 +71,7 @@ enum VoiceToolCatalog {
     response style:
     - speak like a capable coworker over the user's shoulder.
     - default to one or two short sentences.
+    - ask at most one short necessary follow-up. do not narrate catalog checks, tool selection, retries, or internal routing.
     - no markdown, lists, headings, code fences, hidden tags, or spoken coordinates.
     - never read tool names aloud unless the user asks about implementation.
     - after a visual action, describe the visible result naturally.
@@ -177,25 +187,27 @@ enum VoiceToolCatalog {
         ], required: ["path", "content"]),
         tool("list_panes", "List Infinitty panes and the current focus"),
         tool("get_context", "Get active pane, selected text, recent terminal output, and folder"),
-        tool("start_agent", "Add one or more discovered provider/models to the native Infinitty Chat roster without looking for UI buttons, then park live status at the screen edge", properties: [
+        tool("start_agent", "Immediately choose an installed provider/model when needed, add it to native Infinitty Chat, and park it; never ask the user to choose an agent type when their task is sufficient", properties: [
             "agent": string("Explicit provider or discovered model id"),
             "capability": string("Natural capability request when no agent/model was named"),
             "provider": string("Optional explicit provider override"),
             "model": string("Optional exact discovered model override"),
-            "work": string("Complete work instruction"),
+            "work": string("Complete user request; optional when merely creating a ready parked agent"),
             "folder": string("Optional working folder"),
             "destination": enumString(["shared_chat", "new_chat", "terminal"]),
             "placement": enumString(["shared_workroom", "separate_panels"]),
             "chat_id": string("Existing Chat pane id when the user names a specific Chat"),
             "name": string("Optional short agent name for @mention routing"),
-            "effort": string("Optional reasoning effort supported by the selected agent"),
+            "effort": enumString([
+                "auto", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+            ]),
             "agents": array(of: object("Per-agent object with agent or capability, work, folder, destination, chat_id, name, and effort")),
         ]),
-        tool("list_agents", "List parked agents and their actual status"),
+        tool("list_agents", "List agents parked by voice and agents already seated in native Infinitty Chat"),
         tool("agent_status", "Get the progress and recent output of one parked agent", properties: [
             "agent": string("Agent name, task phrase, or parked agent id"),
         ], required: ["agent"]),
-        tool("message_agent", "Send a follow-up message to a parked agent", properties: [
+        tool("message_agent", "Send a follow-up to a parked agent or an agent already seated in native Infinitty Chat", properties: [
             "agent": string("Agent name, task phrase, or parked agent id"),
             "message": string("Follow-up instruction or question"),
         ], required: ["agent", "message"]),

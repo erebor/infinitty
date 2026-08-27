@@ -150,6 +150,7 @@ enum CursorViewScanner {
       if let window { [window] } else { NSApp.windows.filter { $0.isVisible } }
     var found: [CursorViewCandidate] = []
     for window in windows {
+      AppAccessibilitySemantics.prepare(window: window)
       guard window.isVisible, let root = window.contentView else { continue }
       collect(root, into: &found)
     }

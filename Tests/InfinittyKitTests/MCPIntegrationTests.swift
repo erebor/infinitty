@@ -69,6 +69,7 @@ final class MCPIntegrationTests: XCTestCase {
         let servers = try XCTUnwrap(root["mcpServers"] as? [String: Any])
         let server = try XCTUnwrap(servers["infinitty"] as? [String: Any])
         XCTAssertEqual(server["command"] as? String, current)
+        XCTAssertEqual(server["alwaysLoad"] as? Bool, true)
         XCTAssertEqual(
             (server["env"] as? [String: String])?["INFINITTY_MCP_MANAGED_BY"],
             "com.jasonkneen.infinitty")

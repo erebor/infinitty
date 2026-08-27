@@ -16,6 +16,8 @@ final class FloatingCursorToolHandler: NSObject {
   var onExecuteCommand: ((String) -> Void)?
   var onGetContext: (() -> VoiceContextSnapshot?)?
   var onStartAgent: ((VoiceAgentStartRequest) throws -> UUID)?
+  var onListAgents: (() -> String)?
+  var onMessageAgent: ((String, String) throws -> String)?
   var onOpenURL: ((String) async throws -> String)?
   var onBrowserAction: (([String: Any]) async throws -> String)?
   var onOpenFolder: ((URL, String) throws -> String)?
@@ -403,7 +405,7 @@ final class FloatingCursorToolHandler: NSObject {
   }
 
   func list_agents(_ args: [String: Any]) async throws -> String {
-    agentStore?.summary() ?? "No agents are parked."
+    onListAgents?() ?? agentStore?.summary() ?? "No agents are parked or seated in Chat."
   }
 
   func agent_status(_ args: [String: Any]) async throws -> String {
@@ -419,14 +421,14 @@ final class FloatingCursorToolHandler: NSObject {
           !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
       return "Error: Agent and message are required"
     }
-    guard let store = agentStore else {
-      return VoiceToolResultEnvelope.failure(
-        tool: "message_agent", code: "agent_store_unavailable",
-        message: "No agents are parked.", category: "unavailable")
+    if let store = agentStore, let item = store.item(matching: query) {
+      try store.send(message, to: item.id)
+      return "Sent the follow-up to \(item.agentName)"
     }
-    let item = try store.requireItem(matching: query)
-    try store.send(message, to: item.id)
-    return "Sent the follow-up to \(item.agentName)"
+    if let onMessageAgent { return try onMessageAgent(query, message) }
+    return VoiceToolResultEnvelope.failure(
+      tool: "message_agent", code: "agent_not_found",
+      message: "No parked or Chat agent matches \(query).", category: "unavailable")
   }
 
   func stop_agent(_ args: [String: Any]) async throws -> String {

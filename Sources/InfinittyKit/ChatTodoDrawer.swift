@@ -11,8 +11,8 @@ import SwiftUI
 /// Naming note: the MCP schema calls the *not started* state "pending". The
 /// drawer follows the user-facing sense instead — "Pending" is the item an
 /// agent is carrying right now — and maps it to `in_progress` at the boundary.
-struct ChatTodo: Identifiable, Equatable {
-    enum Status: String, Equatable, CaseIterable {
+struct ChatTodo: Identifiable, Equatable, Sendable {
+    enum Status: String, Equatable, CaseIterable, Sendable {
         /// Nothing has picked this up.
         case notStarted
         /// Assigned to an agent and in flight.
@@ -33,6 +33,23 @@ struct ChatTodo: Identifiable, Equatable {
             case .notStarted: "Not started"
             case .pending: "Pending"
             case .done: "Done"
+            }
+        }
+
+        init?(canonicalValue: String) {
+            switch canonicalValue.lowercased() {
+            case "pending": self = .notStarted
+            case "in_progress": self = .pending
+            case "completed": self = .done
+            default: return nil
+            }
+        }
+
+        var canonicalValue: String {
+            switch self {
+            case .notStarted: "pending"
+            case .pending: "in_progress"
+            case .done: "completed"
             }
         }
 

@@ -64,6 +64,9 @@ final class VoiceExperienceTests: XCTestCase {
         XCTAssertTrue(instructions.contains("means menu_action"))
         XCTAssertTrue(instructions.contains("means clipboard_action"))
         XCTAssertTrue(instructions.contains("conversation_quality reports"))
+        XCTAssertTrue(instructions.contains("never ask the user to name a provider"))
+        XCTAssertTrue(instructions.contains("do not call list_agents before start_agent"))
+        XCTAssertTrue(instructions.contains("an empty parked list is the reason to create one"))
     }
 
     func testAgentLaunchResolverAcceptsOnlyInstalledNamedProviders() throws {
@@ -130,6 +133,53 @@ final class VoiceExperienceTests: XCTestCase {
         ]))
     }
 
+    func testVoiceAgentRequestCanParkWithoutAnExplicitTask() throws {
+        let capabilityRequest = try VoiceAgentStartRequest(arguments: [
+            "agent": "claude",
+            "capability": "general coding and debugging",
+        ])
+        let readyRequest = try VoiceAgentStartRequest(arguments: [
+            "agent": "claude",
+        ])
+
+        XCTAssertEqual(capabilityRequest.work, "general coding and debugging")
+        XCTAssertEqual(
+            readyRequest.work,
+            "Join this Chat and wait for the user's next instruction.")
+    }
+
+    @MainActor
+    func testMessageAgentFallsBackToAnAgentAlreadyInChat() async throws {
+        let handler = FloatingCursorToolHandler()
+        var received: (agent: String, message: String)?
+        handler.onMessageAgent = { agent, message in
+            received = (agent, message)
+            return "Adopted and sent"
+        }
+
+        let result = try await handler.message_agent([
+            "agent": "opus",
+            "message": "Fix the voice cursor spinner",
+        ])
+
+        XCTAssertEqual(result, "Adopted and sent")
+        XCTAssertEqual(received?.agent, "opus")
+        XCTAssertEqual(received?.message, "Fix the voice cursor spinner")
+    }
+
+    @MainActor
+    func testListAgentsUsesCombinedParkedAndChatRoster() async throws {
+        let handler = FloatingCursorToolHandler()
+        handler.onListAgents = {
+            "Agents already in Chat:\nchat-1: Claude Opus 5 (@opus)"
+        }
+
+        let result = try await handler.list_agents([:])
+
+        XCTAssertTrue(result.contains("Claude Opus 5"))
+        XCTAssertTrue(result.contains("chat-1"))
+    }
+
     @MainActor
     func testParkedAgentLifecycleAndLookup() throws {
         let store = VoiceAgentDockStore()
@@ -164,6 +214,31 @@ final class VoiceExperienceTests: XCTestCase {
 
         store.dismiss(second)
         XCTAssertEqual(store.items.map(\.id), [first])
+    }
+
+    @MainActor
+    func testParkedAgentCompletionIsRelayedOnceToActiveVoiceSession() {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let controller = VoiceController(conversationQualityLog: ConversationQualityLog(
+            directoryURL: directory))
+        let session = VoiceSessionHandleSpy()
+        controller.installSessionHandleForTesting(session)
+        let store = VoiceAgentDockStore()
+        store.onCompletion = { item in controller.reportAgentCompletion(item) }
+        let id = store.park(agentName: "Claude Opus 5", task: "Fix the cursor spinner")
+
+        store.update(
+            id, status: .done, detail: "Completed",
+            recentOutput: "The spinner now stops after speech playback drains.")
+        store.update(id, status: .done, detail: "Completed")
+
+        XCTAssertEqual(session.notifications.count, 1)
+        XCTAssertTrue(session.notifications[0].contains("Claude Opus 5"))
+        XCTAssertTrue(session.notifications[0].contains("Fix the cursor spinner"))
+        XCTAssertTrue(session.notifications[0].contains(
+            "The spinner now stops after speech playback drains."))
     }
 
     @MainActor
@@ -309,4 +384,15 @@ final class VoiceExperienceTests: XCTestCase {
             overwrite: true)
         XCTAssertEqual(try String(contentsOf: created), "second")
     }
+}
+
+private final class VoiceSessionHandleSpy: VoiceSessionHandle {
+    var notifications: [String] = []
+
+    func stop() {}
+    func beginInput() throws {}
+    func finishInput() {}
+    func syncContext(_ context: VoiceContextSnapshot) {}
+    func syncConversationJournal(_ journal: String) {}
+    func notify(_ text: String) { notifications.append(text) }
 }

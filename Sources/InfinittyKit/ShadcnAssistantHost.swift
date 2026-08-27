@@ -85,6 +85,7 @@ final class AssistantRunPresentationState: ObservableObject {
     /// agent (see `setTodos`), then editable by the user from the drawer.
     @Published var todos: [ChatTodo] = []
     @Published var todosExpanded = false
+    private var lastTodoAssignees: [String: String] = [:]
     /// Fired after the user moves an item. `assignee` is non-nil exactly when
     /// the item became `.pending`; the host decides how to deliver it (the
     /// prompt queue lives there, not here).
@@ -102,8 +103,13 @@ final class AssistantRunPresentationState: ObservableObject {
             if todo.assignee == nil, todo.status == .pending {
                 todo.assignee = previous[todo.text] ?? nil
             }
+            if let assignee = todo.assignee {
+                lastTodoAssignees[todo.id] = assignee
+            }
             return todo
         }
+        let liveIDs = Set(todos.map(\.id))
+        lastTodoAssignees = lastTodoAssignees.filter { liveIDs.contains($0.key) }
         if todos.isEmpty { todosExpanded = false }
     }
 
@@ -129,7 +135,11 @@ final class AssistantRunPresentationState: ObservableObject {
         switch next {
         case .pending:
             todos[index].assignee = ChatTodoAssignment.nextAssignee(
-                agents: agents, todos: todos, current: previousAssignee)
+                agents: agents, todos: todos,
+                current: previousAssignee ?? lastTodoAssignees[id])
+            if let assignee = todos[index].assignee {
+                lastTodoAssignees[id] = assignee
+            }
         case .notStarted:
             todos[index].assignee = nil
         case .done:
@@ -552,6 +562,8 @@ struct AssistantRunDeck: View {
     let chrome: AIAssistantPanelChrome
     let onOpenLink: ((URL) -> Bool)?
 
+    @Environment(\.shadcnTheme) private var theme
+
     var body: some View {
         VStack(spacing: 0) {
             AIAssistantPanelTopBar(model: model, chrome: chrome) {
@@ -577,6 +589,7 @@ struct AssistantRunDeck: View {
                 model: model, runState: runState, chrome: chrome,
                 onOpenLink: onOpenLink)
         }
+        .clipShape(RoundedRectangle(cornerRadius: theme.radius.lg, style: .continuous))
     }
 }
 

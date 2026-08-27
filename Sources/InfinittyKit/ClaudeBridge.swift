@@ -547,6 +547,9 @@ final class ClaudeBridge: @unchecked Sendable {
             let mcpURL = mcpExecutableURLOverride
                 ?? MCPConfiguration.mcpExecutablePath().map(URL.init(fileURLWithPath:))
             let permissionPromptTool = MCPConfiguration.claudePermissionPromptToolName
+            let appControlTools = mcpURL == nil
+                ? ""
+                : " " + MCPConfiguration.claudeAppControlToolNames.joined(separator: " ")
             let usesApprovalBroker = mcpURL != nil
                 && eventScopeID?.isEmpty == false
                 && !ProviderPermissionPolicy.allowsDangerBypass()
@@ -560,9 +563,10 @@ final class ClaudeBridge: @unchecked Sendable {
                         "--settings",
                         #"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}"#,
                         "--allowedTools",
-                        "Read Write Edit Glob Grep Bash BashOutput KillShell"
+                        "Read Write Edit Glob Grep Bash BashOutput KillShell TodoWrite"
+                            + appControlTools
                             + (usesApprovalBroker ? " \(permissionPromptTool)" : ""),
-                        "--disallowedTools", "WebFetch WebSearch Task TodoWrite",
+                        "--disallowedTools", "WebFetch WebSearch Task",
                     ]
                 case .visibleTerminal:
                     // Terminal mode performs shell/interactive work through
@@ -570,6 +574,7 @@ final class ClaudeBridge: @unchecked Sendable {
                     // available, but hidden subprocess shell tools do not.
                     args += [
                         "--allowedTools", "Read Write Edit Glob Grep"
+                            + appControlTools
                             + (usesApprovalBroker ? " \(permissionPromptTool)" : ""),
                         "--disallowedTools",
                         "Bash BashOutput KillShell WebFetch WebSearch Task TodoWrite",

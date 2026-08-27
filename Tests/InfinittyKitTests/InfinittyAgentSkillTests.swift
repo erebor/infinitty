@@ -27,6 +27,7 @@ final class InfinittyAgentSkillTests: XCTestCase {
         for operation in [
             "pane.list", "terminal.capture", "pane.create", "pane.split",
             "terminal.run", "terminal.send", "chat.create", "chat.submit",
+            "chat.todos_get", "chat.todos_set", "chat.todo_update",
             "browser.snapshot", "browser.click", "presence.cursor_set",
             "presence.cursor_remove",
         ] {
@@ -41,6 +42,9 @@ final class InfinittyAgentSkillTests: XCTestCase {
         XCTAssertTrue(skill.contains("`agent_id`"))
         XCTAssertTrue(normalized.contains("normalized pane coordinates from 0 through 1"))
         XCTAssertTrue(skill.contains("It is not a desktop screenshot"))
+        for phrase in ["check off", "mark done", "complete plan item", "todo"] {
+            XCTAssertTrue(normalized.contains(phrase), phrase)
+        }
     }
 
     func testWorkspaceAndVisibleTerminalPromptsInjectTheSameSkill() {

@@ -87,6 +87,7 @@ enum ProviderModels: Equatable {
 /// `-m low|medium|high|ultra` flag is the only model-adjacent lever it has.
 actor ModelDiscovery {
     static let shared = ModelDiscovery()
+    static let codexFallbackModelID = "gpt-5.6-luna"
 
     private var state: [PetAssistant.AgentChoice.Kind: ProviderModels] = [:]
 
@@ -292,18 +293,18 @@ actor ModelDiscovery {
         case .claude:
             let efforts = NativeReasoningEffort.claudeSupportedValues
             return [
-                model("claude-fable-5", "Claude Fable 5", isDefault: true,
+                model("claude-haiku-4-5", "Claude Haiku 4.5", isDefault: true,
                       efforts: efforts),
+                model("claude-fable-5", "Claude Fable 5", efforts: efforts),
                 model("claude-opus-5", "Claude Opus 5", efforts: efforts),
                 model("claude-opus-4-8", "Claude Opus 4.8", efforts: efforts),
                 model("claude-sonnet-5", "Claude Sonnet 5", efforts: efforts),
-                model("claude-haiku-4-5", "Claude Haiku 4.5", efforts: efforts),
             ]
         case .codex:
             return [
-                model("gpt-5.6-sol", "GPT-5.6-Sol", isDefault: true),
+                model(codexFallbackModelID, "GPT-5.6-Luna", isDefault: true),
+                model("gpt-5.6-sol", "GPT-5.6-Sol"),
                 model("gpt-5.6-terra", "GPT-5.6-Terra"),
-                model("gpt-5.6-luna", "GPT-5.6-Luna"),
                 model("gpt-5.5", "GPT-5.5"),
                 model("gpt-5.4", "GPT-5.4"),
                 model("gpt-5.4-mini", "GPT-5.4-Mini"),

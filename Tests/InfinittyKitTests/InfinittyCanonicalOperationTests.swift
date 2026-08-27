@@ -116,9 +116,25 @@ final class InfinittyCanonicalOperationTests: XCTestCase {
         XCTAssertTrue(operations.contains("window.geometry_set"))
         XCTAssertTrue(operations.contains("system.settings_set"))
         XCTAssertTrue(operations.contains("system.pet_visibility_set"))
+        XCTAssertTrue(operations.contains("system.accessibility_audit"))
         XCTAssertTrue(operations.contains("browser.click"))
         XCTAssertFalse(operations.contains("browser.back"))
         XCTAssertFalse(operations.contains("chat.agent_start"))
+    }
+
+    @MainActor
+    func testAccessibilityAuditExecutesThroughCanonicalSystemTool() throws {
+        let result = AppDelegate().executeCanonicalActionForTesting(
+            operation: "system.accessibility_audit", arguments: [:])
+        let data = try XCTUnwrap(result["data"] as? [String: Any])
+
+        XCTAssertEqual(result["changed"] as? Bool, false)
+        XCTAssertNotNil(data["complete"] as? Bool)
+        XCTAssertEqual(data["scope"] as? String, "visible_native_controls")
+        XCTAssertNotNil(data["interactiveCount"] as? Int)
+        XCTAssertNotNil(data["namedCount"] as? Int)
+        XCTAssertNotNil(data["identifiedCount"] as? Int)
+        XCTAssertEqual(data["issues"] as? [[String: String]], [])
     }
 
     func testConcurrentSameKeyExecutesAtMostOnce() {

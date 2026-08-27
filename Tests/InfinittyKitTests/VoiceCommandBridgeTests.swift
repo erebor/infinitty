@@ -4,6 +4,59 @@ import XCTest
 @testable import InfinittyKit
 
 final class VoiceCommandBridgeTests: XCTestCase {
+    @MainActor
+    func testNextRealtimeSessionReceivesBoundedPersistentVoiceJournal() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let log = ConversationQualityLog(directoryURL: directory)
+        log.recordMessage(
+            conversationID: "voice-before-reconnect", surface: "voice", role: "user",
+            text: "The cursor activity indicator keeps spinning after you stop talking.")
+        log.recordMessage(
+            conversationID: "voice-before-reconnect", surface: "voice", role: "assistant",
+            text: "I understand the cursor indicator issue.")
+        log.recordMessage(
+            conversationID: "voice-after-reconnect", surface: "voice", role: "user",
+            text: "Can you assign an agent to do that?")
+        let controller = VoiceController(conversationQualityLog: log)
+
+        let instructions = await controller.instructionsForNextSessionForTesting()
+
+        XCTAssertTrue(instructions.contains("Recent voice conversation journal"))
+        XCTAssertTrue(instructions.contains(
+            "The cursor activity indicator keeps spinning after you stop talking."))
+        XCTAssertTrue(instructions.contains("Can you assign an agent to do that?"))
+        XCTAssertLessThan(
+            try XCTUnwrap(instructions.range(of: "cursor activity indicator")?.lowerBound),
+            try XCTUnwrap(instructions.range(of: "assign an agent")?.lowerBound))
+    }
+
+    @MainActor
+    func testLiveTranscriptIsUsedAsTurnMemoryWithoutRequiringOneShotRequest() async {
+        let controller = VoiceController(conversationQualityLog: ConversationQualityLog(
+            directoryURL: FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)))
+        controller.transcript = [
+            VoiceTranscriptTurn(
+                id: "1", role: "user",
+                text: "There is a bug in the floating cursor spinner.", timestamp: Date()),
+            VoiceTranscriptTurn(
+                id: "2", role: "assistant",
+                text: "What should I do with it?", timestamp: Date()),
+            VoiceTranscriptTurn(
+                id: "3", role: "user",
+                text: "Assign an agent to fix that.", timestamp: Date()),
+        ]
+
+        let instructions = await controller.instructionsForNextSessionForTesting()
+
+        XCTAssertTrue(instructions.contains("There is a bug in the floating cursor spinner."))
+        XCTAssertTrue(instructions.contains("Assign an agent to fix that."))
+        XCTAssertTrue(instructions.contains("resolve words like that, it, this issue, and the job"))
+        XCTAssertTrue(instructions.contains("ask one short follow-up question"))
+    }
+
     func testGenericVoiceCommandSchemaCoversEveryCanonicalDomainAndOperation() throws {
         let tool = try XCTUnwrap(VoiceToolCatalog.definitions.first {
             $0["name"] as? String == "infinitty_command"
@@ -91,21 +144,141 @@ final class VoiceCommandBridgeTests: XCTestCase {
         XCTAssertEqual(resolved["effort"] as? String, "high")
     }
 
-    func testCapabilitySelectionDoesNotGuessFromProviderFallbacks() {
+    func testCapabilitySelectionFallsBackToBestInstalledProviderWithoutAskingUser() throws {
         let catalog = AgentCapabilityCatalog(providers: [
             .init(provider: .claude, isAvailable: true, models: []),
             .init(provider: .codex, isAvailable: true, models: []),
         ])
 
-        XCTAssertThrowsError(try VoiceAgentCapabilityHandoff.resolve(arguments: [
+        let automatic = try VoiceAgentCapabilityHandoff.resolve(arguments: [
             "capability": "a good coding agent for 3D",
             "work": "Build the scene editor",
-        ], catalog: catalog))
-        XCTAssertThrowsError(try VoiceAgentCapabilityHandoff.resolve(arguments: [
+        ], catalog: catalog)
+        let explicit = try VoiceAgentCapabilityHandoff.resolve(arguments: [
             "capability": "a good coding agent for 3D",
             "provider": "codex",
             "work": "Build the scene editor",
-        ], catalog: catalog))
+        ], catalog: catalog)
+
+        XCTAssertEqual(automatic["agent"] as? String, "claude")
+        XCTAssertEqual(automatic["selected_provider"] as? String, "claude")
+        XCTAssertEqual(explicit["agent"] as? String, "codex")
+        XCTAssertEqual(explicit["selected_provider"] as? String, "codex")
+    }
+
+    @MainActor
+    func testExplicitOpusTaskDoesNotDiscardAgentNameForCapabilitySelection() async throws {
+        let handler = FloatingCursorToolHandler()
+        var requests: [VoiceAgentStartRequest] = []
+        handler.onStartAgent = { request in
+            requests.append(request)
+            return UUID()
+        }
+        let controller = VoiceController()
+        controller.toolHandler = handler
+        var catalogRequests = 0
+        controller.agentCapabilityCatalogProvider = {
+            catalogRequests += 1
+            return AgentCapabilityCatalog(providers: [])
+        }
+
+        let output = await controller.dispatchToolForTesting(
+            name: "start_agent",
+            args: [
+                "agent": "opus",
+                "capability": "debug voice UI behavior",
+                "placement": "shared_workroom",
+                "work": "Stop the cursor activity indicator when voice stops talking",
+            ])
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
+
+        XCTAssertEqual(catalogRequests, 0)
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(requests.first?.agent, "opus")
+        XCTAssertEqual(
+            requests.first?.work,
+            "Stop the cursor activity indicator when voice stops talking")
+        XCTAssertEqual(object["ok"] as? Bool, true)
+    }
+
+    @MainActor
+    func testCapabilityOnlyCreateAgentChoosesInstalledProviderAndParksReady() async throws {
+        let handler = FloatingCursorToolHandler()
+        var request: VoiceAgentStartRequest?
+        handler.onStartAgent = { value in
+            request = value
+            return UUID()
+        }
+        let controller = VoiceController()
+        controller.toolHandler = handler
+        controller.agentCapabilityCatalogProvider = {
+            AgentCapabilityCatalog(providers: [
+                .init(provider: .claude, isAvailable: true, models: []),
+                .init(provider: .codex, isAvailable: true, models: []),
+            ])
+        }
+
+        let output = await controller.dispatchToolForTesting(
+            name: "start_agent",
+            args: [
+                "capability": "general coding and debugging",
+                "effort": "high",
+            ])
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
+
+        XCTAssertEqual(request?.agent, "claude")
+        XCTAssertEqual(request?.work, "general coding and debugging")
+        XCTAssertEqual(request?.destination, .sharedChat)
+        XCTAssertEqual(object["ok"] as? Bool, true)
+    }
+
+    @MainActor
+    func testCapabilityLaunchIgnoresProseAccidentallyPlacedInOptionalEffort() async throws {
+        let handler = FloatingCursorToolHandler()
+        var request: VoiceAgentStartRequest?
+        handler.onStartAgent = { value in
+            request = value
+            return UUID()
+        }
+        let controller = VoiceController()
+        controller.toolHandler = handler
+        controller.agentCapabilityCatalogProvider = {
+            AgentCapabilityCatalog(providers: [
+                .init(provider: .claude, isAvailable: true, models: []),
+                .init(provider: .codex, isAvailable: true, models: []),
+            ])
+        }
+
+        let output = await controller.dispatchToolForTesting(
+            name: "start_agent",
+            args: [
+                "capability": "voice UI behavior and cursor/indicator animation troubleshooting",
+                "effort": "identify and fix the cursor spinner after voice playback",
+                "work": "Fix the cursor spinner so it stops when voice playback ends",
+            ])
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
+
+        XCTAssertEqual(object["ok"] as? Bool, true)
+        XCTAssertEqual(request?.agent, "claude")
+        XCTAssertEqual(request?.effort, "Auto")
+        XCTAssertEqual(
+            request?.work,
+            "Fix the cursor spinner so it stops when voice playback ends")
+    }
+
+    func testStartAgentEffortSchemaRejectsFreeFormProse() throws {
+        let definition = try XCTUnwrap(
+            VoiceToolCatalog.definitions.first { $0["name"] as? String == "start_agent" })
+        let parameters = try XCTUnwrap(definition["parameters"] as? [String: Any])
+        let properties = try XCTUnwrap(parameters["properties"] as? [String: Any])
+        let effort = try XCTUnwrap(properties["effort"] as? [String: Any])
+
+        XCTAssertEqual(
+            effort["enum"] as? [String],
+            ["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"])
     }
 
     @MainActor
@@ -220,5 +393,79 @@ final class VoiceCommandBridgeTests: XCTestCase {
 
         XCTAssertEqual(summary.toolCallCount, 1)
         XCTAssertEqual(summary.failedToolCallCount, 0)
+    }
+
+    @MainActor
+    func testCompletedRealtimeTurnClearsProcessingCursorState() async throws {
+        let controller = VoiceController()
+        let session = RealtimeVoiceSession(config: .init(
+            provider: .openai,
+            url: try XCTUnwrap(URL(string: "wss://example.invalid/realtime")),
+            apiKey: "test", voice: "test", instructions: "test", tools: [],
+            inputDeviceID: nil))
+        controller.installRealtimeCallbacks(on: session)
+
+        session.onConnected?()
+        await Task.yield()
+        XCTAssertEqual(controller.status, .listening)
+
+        session.onTurnComplete?()
+        await Task.yield()
+        XCTAssertEqual(controller.status, .idle)
+        XCTAssertNil(controller.activity)
+    }
+
+    @MainActor
+    func testCodeInspectionTerminalAttemptIsDelegatedToOneParkedChatAgent() async throws {
+        let controller = VoiceController()
+        let handler = FloatingCursorToolHandler()
+        controller.toolHandler = handler
+        controller.agentCapabilityCatalogProvider = {
+            AgentCapabilityCatalog(providers: [
+                .init(provider: .claude, isAvailable: true, models: []),
+            ])
+        }
+        var started: [VoiceAgentStartRequest] = []
+        handler.onStartAgent = { request in
+            started.append(request)
+            return UUID()
+        }
+        var canonicalCalls = 0
+        controller.canonicalCommandDispatch = { _ in
+            canonicalCalls += 1
+            return "{\"ok\":true,\"results\":[]}"
+        }
+        let session = RealtimeVoiceSession(config: .init(
+            provider: .openai,
+            url: try XCTUnwrap(URL(string: "wss://example.invalid/realtime")),
+            apiKey: "test", voice: "test", instructions: "test", tools: [],
+            inputDeviceID: nil))
+        controller.installRealtimeCallbacks(on: session)
+        let request = "Well, can you check the code and see what's changed? See if it's something to do with the activity indicator on the cursor."
+        session.onTranscript?(VoiceTranscriptTurn(
+            id: "user-code-inspection", role: "user", text: request,
+            timestamp: Date()))
+        await Task.yield()
+
+        let output = await controller.dispatchToolForTesting(
+            name: "infinitty_command",
+            args: [
+                "domain": "terminal",
+                "actions": [[
+                    "op": "terminal.run",
+                    "arguments": [
+                        "command": "rg -n \"activity indicator|voice|spin\" .",
+                        "paneId": 2,
+                    ],
+                ]],
+            ])
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
+
+        XCTAssertEqual(object["tool"] as? String, "start_agent")
+        XCTAssertEqual(canonicalCalls, 0)
+        XCTAssertEqual(started.count, 1)
+        XCTAssertEqual(started.first?.work, request)
+        XCTAssertEqual(started.first?.destination, .sharedChat)
     }
 }

@@ -114,6 +114,9 @@ public enum InfinittyCommandOperationCatalog {
             "workspace.snapshot", "workspace.todos_get", "surface.list",
         ], readOnly: true, idempotent: true, capability: "app.observe")
 
+        add(.chat, ["chat.todos_get"], readOnly: true, idempotent: true,
+            capability: "chat.observe")
+
         add(.layout, ["window.create", "tab.create", "pane.create", "pane.split"],
             capability: "ui.manage")
         add(.layout, [
@@ -141,6 +144,8 @@ public enum InfinittyCommandOperationCatalog {
             "chat.focus", "chat.close", "chat.cancel", "chat.select_thread", "chat.rename",
             "chat.workspace_set", "chat.model_set", "chat.effort_set",
         ], destructive: true, idempotent: true, openWorld: true, capability: "chat.manage")
+        add(.chat, ["chat.todos_set", "chat.todo_update"], idempotent: true,
+            capability: "chat.manage")
 
         add(.channel, ["channel.context"], readOnly: true, idempotent: true,
             capability: "channel.observe")
@@ -171,7 +176,8 @@ public enum InfinittyCommandOperationCatalog {
         add(.presence, ["presence.activity_show"], capability: "presence.manage")
 
         add(.system, [
-            "system.settings_get", "system.pet_list", "system.permission_status",
+            "system.accessibility_audit", "system.settings_get", "system.pet_list",
+            "system.permission_status",
         ],
             readOnly: true, idempotent: true,
             capability: "system.observe")

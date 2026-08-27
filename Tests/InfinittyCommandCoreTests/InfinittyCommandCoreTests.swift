@@ -151,6 +151,38 @@ final class InfinittyCommandCoreTests: XCTestCase {
         }
     }
 
+    func testChatTodoOperationsAreCanonicalAndAtomic() throws {
+        let names = Set(InfinittyCommandOperationCatalog.operations(in: .chat).map(\.name))
+        XCTAssertTrue(names.isSuperset(of: [
+            "chat.todos_get", "chat.todos_set", "chat.todo_update",
+        ]))
+        let update = try XCTUnwrap(
+            InfinittyCommandOperationGuideCatalog.guide(for: "chat.todo_update"))
+        XCTAssertEqual(update.requiredArguments.map(\.name), ["status"])
+        XCTAssertTrue(update.optionalArguments.map(\.name).contains("all"))
+        XCTAssertFalse(update.requiredArguments.map(\.name).contains("chatId"))
+    }
+
+    func testAccessibilityAuditIsAFirstClassReadOnlySystemOperation() throws {
+        let operation = try XCTUnwrap(
+            InfinittyCommandOperationCatalog.operation(
+                named: "system.accessibility_audit"))
+        XCTAssertEqual(operation.domain, .system)
+        XCTAssertTrue(operation.effects.readOnly)
+        XCTAssertTrue(operation.effects.idempotent)
+        XCTAssertFalse(operation.effects.destructive)
+        XCTAssertFalse(operation.effects.openWorld)
+        XCTAssertFalse(operation.effects.requiresApproval)
+
+        let guide = try XCTUnwrap(
+            InfinittyCommandOperationGuideCatalog.guide(
+                for: "system.accessibility_audit"))
+        XCTAssertTrue(guide.requiredArguments.isEmpty)
+        XCTAssertTrue(guide.optionalArguments.isEmpty)
+        XCTAssertTrue(guide.summary.contains("Voice"))
+        XCTAssertTrue(guide.summary.contains("Chat"))
+    }
+
     func testSecuritySensitiveSettingsMutationRequiresApprovalMetadata() throws {
         let operation = try XCTUnwrap(
             InfinittyCommandOperationCatalog.operation(

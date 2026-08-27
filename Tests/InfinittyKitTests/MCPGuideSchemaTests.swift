@@ -36,7 +36,7 @@ final class MCPGuideSchemaTests: XCTestCase {
                 XCTAssertEqual(
                     (items["allOf"] as? [[String: Any]])?.count,
                     InfinittyCommandOperationCatalog.all.count)
-                XCTAssertTrue(
+                XCTAssertFalse(
                     (schema["required"] as? [String])?.contains(
                         "idempotencyKey") == true)
                 continue
@@ -69,13 +69,54 @@ final class MCPGuideSchemaTests: XCTestCase {
                 XCTAssertEqual(
                     arguments["additionalProperties"] as? Bool, false,
                     operation.name)
-                let requiresKey = (then["required"] as? [String])?
-                    .contains("idempotencyKey") == true
-                XCTAssertEqual(
-                    requiresKey, !operation.effects.readOnly,
+                XCTAssertFalse(
+                    (then["required"] as? [String])?
+                        .contains("idempotencyKey") == true,
                     operation.name)
             }
         }
+    }
+
+    func testGroupedMutationGeneratesIdempotencyKeyWhenCallerOmitsIt() throws {
+        let socketPath = "/tmp/mcp-key-\(getpid())-\(UUID().uuidString.prefix(8)).sock"
+        let server = AppControlServer(
+            path: socketPath, publishesCurrentLink: false)
+        var capturedKey: String?
+        server.handler = { request in
+            guard request.hasPrefix("app ") else {
+                return "error: unexpected request"
+            }
+            let encoded = String(request.dropFirst("app ".count))
+            guard let command = try? InfinittyCommandCodec.decodeRequestBase64URL(
+                encoded) else {
+                return "error: invalid command"
+            }
+            capturedKey = command.idempotencyKey
+            let response = InfinittyCommandResponse.success(
+                requestId: command.requestId,
+                results: command.actions.map {
+                    InfinittyCommandActionResult(id: $0.id, status: .succeeded)
+                })
+            guard let data = try? InfinittyCommandCodec.encodeResponse(response)
+            else { return "error: invalid response" }
+            return String(decoding: data, as: UTF8.self)
+        }
+        XCTAssertTrue(server.start())
+        defer { server.stop() }
+
+        let response = try runMCP([
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": [
+                "name": "infinitty_workspace",
+                "arguments": [
+                    "operation": "workspace.page_select",
+                    "arguments": ["page": "files"],
+                ],
+            ],
+        ], environment: ["INFINITTY_APP_SOCKET": socketPath])
+
+        XCTAssertNil(response["error"])
+        XCTAssertTrue(capturedKey?.hasPrefix("mcp:") == true)
     }
 
     func testLegacyChatAndSurfacePayloadsKeepTextAndGainCanonicalStructuredContent() throws {

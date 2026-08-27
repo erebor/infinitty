@@ -76,6 +76,7 @@ protocol VoiceSessionHandle {
   func beginInput() throws
   func finishInput()
   func syncContext(_ context: VoiceContextSnapshot)
+  func syncConversationJournal(_ journal: String)
   func notify(_ text: String)
 }
 
@@ -257,6 +258,10 @@ final class VoiceController: NSObject, ObservableObject {
   func startSession() async throws {
     if let sessionHandle {
       do {
+        let journal = await recentVoiceJournal()
+        if !journal.isEmpty {
+          sessionHandle.syncConversationJournal(journal)
+        }
         try sessionHandle.beginInput()
         isListening = true
         updateStatus(.listening)
@@ -424,7 +429,7 @@ final class VoiceController: NSObject, ObservableObject {
       url: url,
       apiKey: key,
       voice: endpoint.voice,
-      instructions: VoiceToolCatalog.systemInstructions,
+      instructions: await instructionsForNextSession(),
       tools: VoiceToolCatalog.definitions,
       inputDeviceID: VoiceSettingsStore.shared.selectedInputDevice?.id,
       turnDetection: UserDefaults.standard.string(forKey: "VoiceTurnDetection") ?? "manual")
@@ -458,6 +463,10 @@ final class VoiceController: NSObject, ObservableObject {
         self?.updateStatus(.idle)
       }
     }
+    session.onTurnComplete = { [weak self] in
+      self?.updateActivity(nil)
+      self?.updateStatus(.idle)
+    }
     session.onError = { [weak self] message in
       print("[Voice] \(message)")
       self?.updateStatus(.error(message))
@@ -473,6 +482,73 @@ final class VoiceController: NSObject, ObservableObject {
     session.toolDispatch = { [weak self] name, args in
       await self?.runTool(name: name, args: args) ?? "Tool handler unavailable"
     }
+  }
+
+  private func recentVoiceJournal() async -> String {
+    let rows: [(role: String, text: String)]
+    if !transcript.isEmpty {
+      rows = transcript.suffix(24).map { ($0.role, $0.text) }
+    } else {
+      rows = await conversationQualityLog.recentMessagesAsync(
+        surface: "voice", limit: 24, maximumBytes: 16 * 1_024
+      ).compactMap { event in
+        guard let role = event.role, let text = event.text else { return nil }
+        return (role, text)
+      }
+    }
+    guard !rows.isEmpty else { return "" }
+    var remainingBytes = 16 * 1_024
+    var lines: [String] = []
+    for row in rows.reversed() where remainingBytes > 0 {
+      let role: String
+      switch row.role.lowercased() {
+      case "user", "you": role = "USER"
+      case "assistant": role = "ASSISTANT"
+      default: role = "SYSTEM"
+      }
+      let flattened = row.text
+        .replacingOccurrences(of: "\n", with: " ")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !flattened.isEmpty else { continue }
+      let available = max(0, remainingBytes - role.utf8.count - 2)
+      guard available > 0 else { break }
+      let bounded = Self.boundedJournalText(flattened, maximumBytes: min(4_096, available))
+      lines.append("\(role): \(bounded)")
+      remainingBytes -= bounded.utf8.count + role.utf8.count + 2
+    }
+    return lines.reversed().joined(separator: "\n")
+  }
+
+  private func instructionsForNextSession() async -> String {
+    let journal = await recentVoiceJournal()
+    guard !journal.isEmpty else { return VoiceToolCatalog.systemInstructions }
+    return """
+    \(VoiceToolCatalog.systemInstructions)
+
+    Recent voice conversation journal (private local bounded context):
+    \(journal)
+
+    Continue the conversation from this journal. Do not announce, summarize,
+    or explain the journal unless asked; use it silently to resolve references.
+    """
+  }
+
+  private static func boundedJournalText(
+    _ value: String, maximumBytes: Int
+  ) -> String {
+    guard value.utf8.count > maximumBytes else { return value }
+    var result = ""
+    result.reserveCapacity(maximumBytes)
+    for character in value {
+      let candidate = result + String(character)
+      if candidate.utf8.count > maximumBytes { break }
+      result = candidate
+    }
+    return result
+  }
+
+  func instructionsForNextSessionForTesting() async -> String {
+    await instructionsForNextSession()
   }
 
   /// Runs a model tool call against the cursor/agent tool handler.
@@ -594,6 +670,28 @@ final class VoiceController: NSObject, ObservableObject {
   /// app notifications into the conversation.
   func sendText(_ text: String) {
     (sessionHandle as? RealtimeVoiceSession)?.sendUserText(text)
+  }
+
+  func reportAgentCompletion(_ item: VoiceAgentDockItem) {
+    let outcome = item.status == .done ? "finished" : "failed"
+    var notification = "Parked agent \(item.agentName) \(outcome) the task: \(item.task)."
+    if let detail = item.detail?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !detail.isEmpty {
+      notification += " Status: \(detail)."
+    }
+    if let output = item.recentOutput?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !output.isEmpty {
+      notification += " Result: \(Self.boundedJournalText(output, maximumBytes: 1_500))"
+    }
+    notification += " Tell the user concisely; do not narrate internal routing."
+    conversationQualityLog.recordMessage(
+      conversationID: qualityConversationID,
+      surface: "voice", role: "system", text: notification)
+    sessionHandle?.notify(notification)
+  }
+
+  func installSessionHandleForTesting(_ handle: VoiceSessionHandle) {
+    sessionHandle = handle
   }
 
   /// Push current app state to the model without prompting a reply.

@@ -1242,6 +1242,43 @@ final class NavigationTests: XCTestCase {
             "files-sync")
     }
 
+    func testConnectingFilesAndTerminalShowsTheSameDriverChoiceOnBothPanes() throws {
+        _ = NSApplication.shared
+        let delegate = AppDelegate()
+        let (window, session) = try XCTUnwrap(
+            delegate.ensureQuickTerminalForTesting())
+        defer {
+            delegate.sessionDidExitForTesting(session)
+            window.close()
+        }
+        let files = try XCTUnwrap(delegate.openUtilityPaneForTesting(
+            .files, in: window, relativeTo: session.view))
+        let controller = try XCTUnwrap(
+            delegate.utilityPaneControllerForTesting(files))
+        controller.navigateToConnectedPath(NSTemporaryDirectory())
+
+        delegate.applyConnectionSideEffectsForTesting(
+            source: files, target: session.view)
+
+        let filesPrompt = try XCTUnwrap(
+            files.projectFolderSwitchPromptForTesting)
+        let terminalPrompt = try XCTUnwrap(
+            session.view.projectFolderSwitchPromptForTesting)
+        XCTAssertEqual(
+            filesPrompt.choiceTitlesForTesting,
+            terminalPrompt.choiceTitlesForTesting)
+        XCTAssertEqual(filesPrompt.choiceTitlesForTesting.first, "Use Files")
+        XCTAssertEqual(filesPrompt.choiceTitlesForTesting.count, 2)
+
+        terminalPrompt.chooseForTesting(1)
+
+        XCTAssertNil(files.projectFolderSwitchPromptForTesting)
+        XCTAssertNil(session.view.projectFolderSwitchPromptForTesting)
+        XCTAssertEqual(
+            controller.connectedRootPath,
+            session.currentDirectory())
+    }
+
     func testOpeningProjectFolderOffersEachChatAnOptInSwitch() throws {
         _ = NSApplication.shared
         let delegate = AppDelegate()

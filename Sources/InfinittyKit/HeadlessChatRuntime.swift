@@ -151,6 +151,7 @@ final class HeadlessChatRuntime: @unchecked Sendable {
                             createdAt: $0.createdAt,
                             tokenCount: $0.tokenCount)
                     },
+                    todos: [],
                     updatedAt: thread.updatedAt)
             },
             queuedRequests: pending.map(\.text),

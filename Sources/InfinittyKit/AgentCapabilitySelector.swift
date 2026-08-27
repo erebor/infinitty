@@ -74,10 +74,10 @@ enum VoiceAgentCapabilityHandoff {
     static func needsSelection(_ arguments: [String: Any]) -> Bool {
         let agent = (arguments["agent"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return agent.isEmpty
-            || nonEmpty(arguments["capability"] as? String) != nil
-            || nonEmpty(arguments["provider"] as? String) != nil
-            || nonEmpty(arguments["model"] as? String) != nil
+        // An explicit agent/model query is already the strongest selection
+        // signal. A capability describes its work; it must not erase "Opus"
+        // and turn the request back into an unrelated catalog search.
+        return agent.isEmpty || nonEmpty(arguments["model"] as? String) != nil
     }
 
     static func resolve(
@@ -91,7 +91,10 @@ enum VoiceAgentCapabilityHandoff {
             ?? nonEmpty(arguments["work"] as? String)
             ?? "general assistance"
         let rawEffort = nonEmpty(arguments["effort"] as? String)
-        let effort = rawEffort?.lowercased() == "auto" ? nil : rawEffort
+        // `effort` is optional selection metadata, never task text. Realtime
+        // models can occasionally spill a work phrase into an optional string
+        // field; that must not veto every otherwise valid installed agent.
+        let effort = rawEffort.flatMap(NativeReasoningEffort.concreteValue)
         let candidates = AgentCapabilitySelector.rankedCandidates(
             for: AgentCapabilityRequest(
                 text: capability,
@@ -100,14 +103,12 @@ enum VoiceAgentCapabilityHandoff {
                 effortOverride: effort,
                 maximumResults: 1),
             in: catalog)
-        let verifiedCandidates = (explicitCapability == nil || modelOverride != nil)
-            ? candidates
-            : candidates.filter { candidate in
-                candidate.modelID != nil && candidate.reasons.contains {
-                    $0.contains("Catalog metadata matches")
-                }
-            }
-        guard let candidate = verifiedCandidates.first else {
+        // Every candidate is already constrained to a live installed provider
+        // and, when available, a discovered model. Metadata matches improve
+        // ranking, but are not a precondition: ordinary task language should
+        // fall back to the best installed provider without interrogating the
+        // user for an implementation detail.
+        guard let candidate = candidates.first else {
             throw VoiceAgentCapabilitySelectionError.noVerifiedCandidate(capability)
         }
 
@@ -116,7 +117,11 @@ enum VoiceAgentCapabilityHandoff {
         resolved["agent"] = destination == "terminal"
             ? candidate.provider.rawValue
             : candidate.chatQuery
-        if let effort = candidate.effort { resolved["effort"] = effort }
+        if let effort = candidate.effort {
+            resolved["effort"] = effort
+        } else if rawEffort != nil {
+            resolved.removeValue(forKey: "effort")
+        }
         resolved["selected_provider"] = candidate.provider.rawValue
         if let modelID = candidate.modelID { resolved["selected_model"] = modelID }
         resolved["selection_reasons"] = candidate.reasons

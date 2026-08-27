@@ -58,6 +58,22 @@ final class ChatEnsembleTests: XCTestCase {
         XCTAssertEqual(agent("architect").alias, "architect")
     }
 
+    func testVoiceControlReusesAgentAlreadySeatedInChat() throws {
+        let opus = PetAssistant.AgentChoice(
+            kind: .claude, modelID: "claude-opus-5",
+            displayName: "Claude Opus 5", symbolName: "a.circle")
+        let assistant = PetAssistant(
+            config: AppConfig(), availableChoices: [.auto, opus],
+            requestRunner: { _, _, _, _ in })
+
+        let seated = try assistant.addAgentFromControl(query: "claude-opus-5")
+        let adopted = try assistant.addOrReuseAgentFromControl(query: "opus")
+
+        XCTAssertEqual(adopted.id, seated.id)
+        XCTAssertEqual(assistant.configuredAgentsForTesting.count, 1)
+        XCTAssertTrue(assistant.agentRosterSummaryFromControl().first?.contains("Claude Opus 5") == true)
+    }
+
     func testGeneratedAliasesUseModelIdentityInsteadOfProviderOrder() {
         XCTAssertEqual(
             ChatEnsemble.suggestedAlias(

@@ -313,6 +313,31 @@ final class ConversationQualityLog: @unchecked Sendable {
         }
     }
 
+    /// Returns a small chronological slice of the private JSONL journal for
+    /// conversational continuity. This deliberately exposes message text only;
+    /// tool payload values remain excluded from storage and replay.
+    func recentMessagesAsync(
+        surface: String,
+        limit: Int = 24,
+        maximumBytes: Int = 16 * 1_024
+    ) async -> [ConversationQualityEvent] {
+        await withCheckedContinuation { continuation in
+            ioQueue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: [])
+                    return
+                }
+                let messages = (try? self.withDirectoryLock {
+                    self.recentMessagesLocked(
+                        surface: surface,
+                        limit: max(1, min(limit, 100)),
+                        maximumBytes: max(256, min(maximumBytes, 64 * 1_024)))
+                }) ?? []
+                continuation.resume(returning: messages)
+            }
+        }
+    }
+
     func legacyUnresolvedSegmentCount() -> Int {
         synchronousReadObserver?()
         return ioQueue.sync {
@@ -598,6 +623,48 @@ final class ConversationQualityLog: @unchecked Sendable {
             }
             processedBytes[name] = data.count
         }
+    }
+
+    private func recentMessagesLocked(
+        surface: String, limit: Int, maximumBytes: Int
+    ) -> [ConversationQualityEvent] {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let files = sortedLogFiles((try? fileManager.contentsOfDirectory(
+            at: directoryURL, includingPropertiesForKeys: nil)) ?? [])
+        var newestFirst: [ConversationQualityEvent] = []
+        var remainingBytes = maximumBytes
+        for url in files.reversed() {
+            guard newestFirst.count < limit,
+                  let data = try? readData(url) else { continue }
+            let events = scanCompleteRecords(data, decoder: decoder).events
+            for event in events.reversed() where newestFirst.count < limit {
+                guard event.surface == surface,
+                      event.kind == "message",
+                      let role = event.role,
+                      let text = event.text,
+                      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      remainingBytes > 0 else { continue }
+                let bounded = Self.boundedUTF8(
+                    text, limit: min(4_096, remainingBytes))
+                guard !bounded.isEmpty else { continue }
+                newestFirst.append(ConversationQualityEvent(
+                    timestamp: event.timestamp,
+                    conversationID: event.conversationID,
+                    surface: event.surface,
+                    kind: event.kind,
+                    role: role,
+                    text: bounded,
+                    tool: nil,
+                    toolPhase: nil,
+                    toolSucceeded: nil,
+                    toolErrorCode: nil,
+                    argumentKeys: nil,
+                    signals: event.signals))
+                remainingBytes -= bounded.utf8.count
+            }
+        }
+        return newestFirst.reversed()
     }
 
     private func scanEvents(

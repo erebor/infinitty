@@ -194,11 +194,16 @@ struct VoiceAgentStartRequest: Equatable {
     init(arguments: [String: Any]) throws {
         let agent = (arguments["agent"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let work = (arguments["work"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !agent.isEmpty, !work.isEmpty else {
+        let explicitWork = (arguments["work"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let capability = (arguments["capability"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let work = explicitWork
+            ?? capability
+            ?? "Join this Chat and wait for the user's next instruction."
+        guard !agent.isEmpty else {
             throw VoiceAgentDockError.actionUnavailable(
-                "start without an agent and work description")
+                "start without a resolved agent")
         }
         let chatID = (arguments["chat_id"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
@@ -228,8 +233,11 @@ struct VoiceAgentStartRequest: Equatable {
         self.chatID = chatID
         self.name = (arguments["name"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-        self.effort = (arguments["effort"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "Auto"
+        let rawEffort = (arguments["effort"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        self.effort = rawEffort.flatMap {
+            NativeReasoningEffort.concreteValue($0) == nil ? nil : $0
+        } ?? "Auto"
     }
 }
 
@@ -292,6 +300,7 @@ final class VoiceAgentDockStore: ObservableObject {
     @Published private(set) var items: [VoiceAgentDockItem] = []
     @Published private(set) var page = 0
     var onItemsChanged: (() -> Void)?
+    var onCompletion: ((VoiceAgentDockItem) -> Void)?
     private var bindings: [UUID: Binding] = [:]
 
     @discardableResult
@@ -332,8 +341,13 @@ final class VoiceAgentDockStore: ObservableObject {
         if let detail { candidate.detail = detail }
         if let recentOutput { candidate.recentOutput = recentOutput }
         guard candidate != items[index] else { return }
+        let previousStatus = items[index].status
         items[index] = candidate
         changed()
+        if candidate.status != previousStatus,
+           candidate.status == .done || candidate.status == .failed {
+            onCompletion?(candidate)
+        }
     }
 
     func item(matching query: String) -> VoiceAgentDockItem? {
@@ -720,6 +734,9 @@ private struct VoiceAgentDockRootView: View {
                 Image(systemName: "chevron.up")
             }
             .disabled(store.page == 0)
+            .accessibilityLabel("Previous parked agents page")
+            .accessibilityHint("Shows the previous page of parked agents")
+            .accessibilityIdentifier("voice.agent-dock.previous-page")
             Text("\(store.page + 1)/\(store.pageCount(panelHeight: panelHeight))")
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                 .frame(minWidth: 28)
@@ -727,6 +744,9 @@ private struct VoiceAgentDockRootView: View {
                 Image(systemName: "chevron.down")
             }
             .disabled(store.page + 1 >= store.pageCount(panelHeight: panelHeight))
+            .accessibilityLabel("Next parked agents page")
+            .accessibilityHint("Shows the next page of parked agents")
+            .accessibilityIdentifier("voice.agent-dock.next-page")
         }
         .buttonStyle(.plain)
         .frame(width: 82, height: VoiceAgentDockLayout.avatarSize, alignment: .leading)
@@ -766,6 +786,7 @@ private struct VoiceAgentDockRootView: View {
         .accessibilityLabel("\(item.agentName) agent")
         .accessibilityValue(item.status.label)
         .accessibilityHint(item.task)
+        .accessibilityIdentifier("voice.agent-dock.agent.\(item.id.uuidString)")
     }
 
     private func setHover(_ hovering: Bool, for itemID: UUID) {
@@ -801,6 +822,10 @@ private struct VoiceAgentDockRootView: View {
                         Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss \(item.agentName) agent")
+                    .accessibilityHint("Removes this finished agent from the parked agent dock")
+                    .accessibilityIdentifier(
+                        "voice.agent-dock.dismiss.\(item.id.uuidString)")
                 }
             }
             Text(item.task)
@@ -828,9 +853,15 @@ private struct VoiceAgentDockRootView: View {
                     TextField("Message agent", text: draftBinding(for: item.id))
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { send(item) }
+                        .accessibilityLabel("Message \(item.agentName) agent")
+                        .accessibilityIdentifier(
+                            "voice.agent-dock.message.\(item.id.uuidString)")
                     Button("Send") { send(item) }
                         .buttonStyle(.borderedProminent)
                         .tint(Color(red: 0.49, green: 0.23, blue: 0.93))
+                        .accessibilityLabel("Send message to \(item.agentName) agent")
+                        .accessibilityIdentifier(
+                            "voice.agent-dock.send.\(item.id.uuidString)")
                 }
                 if let error = sendErrors[item.id] {
                     Text(error)
@@ -841,10 +872,16 @@ private struct VoiceAgentDockRootView: View {
             }
             HStack {
                 Button("Open") { try? store.open(item.id) }
+                    .accessibilityLabel("Open \(item.agentName) agent chat")
+                    .accessibilityIdentifier(
+                        "voice.agent-dock.open.\(item.id.uuidString)")
                 Spacer()
                 if item.status == .starting || item.status == .running {
                     Button("Stop") { try? store.stop(item.id) }
                         .foregroundStyle(.red)
+                        .accessibilityLabel("Stop \(item.agentName) agent")
+                        .accessibilityIdentifier(
+                            "voice.agent-dock.stop.\(item.id.uuidString)")
                 }
             }
             .buttonStyle(.borderless)

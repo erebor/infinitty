@@ -104,6 +104,9 @@ struct ChatThread: Identifiable {
     var title: String
     var messages: [AssistantChatMessage]
     var updatedAt: Date
+    /// Chat-scoped plan rendered above the composer. This is the single source
+    /// of truth for user checkbox clicks, provider-native plans, and MCP tools.
+    var todos: [ChatTodo]
     /// File hand-off state belongs to the conversation that produced it.
     var lastFiles: [String]
     var lastQuery: String?
@@ -137,6 +140,7 @@ struct ChatThread: Identifiable {
         title: String = "New chat",
         messages: [AssistantChatMessage] = [],
         updatedAt: Date = Date(),
+        todos: [ChatTodo] = [],
         lastFiles: [String] = [],
         lastQuery: String? = nil,
         backendSessionSignature: String? = nil,
@@ -153,6 +157,7 @@ struct ChatThread: Identifiable {
         self.title = title
         self.messages = messages
         self.updatedAt = updatedAt
+        self.todos = todos
         self.lastFiles = lastFiles
         self.lastQuery = lastQuery
         self.backendSessionSignature = backendSessionSignature
@@ -178,6 +183,13 @@ struct ChatThread: Identifiable {
 }
 
 struct AssistantChatControlState: Equatable, Sendable {
+    struct Todo: Equatable, Sendable {
+        let id: String
+        let content: String
+        let status: String
+        let assignee: String?
+    }
+
     struct Message: Equatable, Sendable {
         let role: String
         let text: String
@@ -189,6 +201,7 @@ struct AssistantChatControlState: Equatable, Sendable {
         let id: String
         let title: String
         let messages: [Message]
+        let todos: [Todo]
         let updatedAt: Date
     }
 
@@ -222,6 +235,17 @@ struct AssistantChatControlState: Equatable, Sendable {
                         ]
                         if let tokenCount = message.tokenCount {
                             value["tokenCount"] = tokenCount
+                        }
+                        return value
+                    },
+                    "todos": thread.todos.map { todo in
+                        var value: [String: Any] = [
+                            "id": todo.id,
+                            "content": todo.content,
+                            "status": todo.status,
+                        ]
+                        if let assignee = todo.assignee {
+                            value["assignee"] = assignee
                         }
                         return value
                     },
@@ -557,7 +581,9 @@ final class PetAssistantPanelView: NSView {
     var onOpenLink: ((URL) -> Bool)?
     var onTerminalAccessChange: ((Bool) -> Void)?
     var onAddAgent: ((String, String, String?) -> Void)?
+    var onSuggestComplementaryAgent: (() -> (String?, String?))?
     var onFastModeChange: ((Bool) -> Void)?
+    var onTodoChanged: ((ChatTodo) -> Void)?
     var onToggleAgent: ((String) -> Void)?
     var onEditQueuedPrompt: ((String, String) -> Void)?
     var onDeleteQueuedPrompt: ((String) -> Void)?
@@ -1072,6 +1098,9 @@ final class PetAssistantPanelView: NSView {
         host.runState.onFastModeChange = { [weak self] enabled in
             self?.onFastModeChange?(enabled)
         }
+        host.runState.onTodoChanged = { [weak self] todo in
+            self?.onTodoChanged?(todo)
+        }
         host.model.onTerminalAccessChange = { [weak self] enabled in
             self?.onTerminalAccessChange?(enabled)
         }
@@ -1204,6 +1233,10 @@ final class PetAssistantPanelView: NSView {
         if enabled && !available {
             onFastModeChange?(false)
         }
+    }
+
+    func setTodos(_ todos: [ChatTodo]) {
+        shadcnPanel?.runState.setTodos(todos)
     }
 
     private func headerConstraints() -> [NSLayoutConstraint] {
@@ -1524,8 +1557,11 @@ final class PetAssistantPanelView: NSView {
     @objc private func sendTapped(_ sender: Any?) { submit() }
     @objc private func showFilesTapped(_ sender: Any?) { onShowFiles?() }
     @objc private func addAgentTapped(_ sender: Any?) {
-        let model = selectedChoice.displayName
-        let effort = selectedEffort
+        // In auto mode, suggest a complementary agent automatically
+        let (suggestedModel, suggestedEffort) =
+            onSuggestComplementaryAgent?() ?? (nil, nil)
+        let model = suggestedModel ?? selectedChoice.displayName
+        let effort = suggestedEffort ?? selectedEffort
 
         // Show a sheet to allow the user to optionally customize the agent name
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 140), styleMask: [.titled, .closable, .utilityWindow], backing: .buffered, defer: false)
@@ -2342,6 +2378,12 @@ final class PetAssistantPanelView: NSView {
     var shadcnReasoningSummaryForTesting: String? {
         shadcnPanel?.runState.reasoningSummary
     }
+    var shadcnTodosForTesting: [ChatTodo] {
+        shadcnPanel?.runState.todos ?? []
+    }
+    func addShadcnTodoForTesting(_ text: String) {
+        shadcnPanel?.runState.addTodo(text)
+    }
     var showsEmptyStateForTesting: Bool { !emptyStateLabel.isHidden }
     var showsFilesButtonForTesting: Bool {
         shadcnPanel?.model.hasFiles ?? !showFilesButton.isHidden
@@ -2488,7 +2530,10 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
     // request below that ceiling so the final suffix-preserving assembly can
     // retain it in full while discarding older history/context first.
     private static let maxComposerBytes = 6_000
-    private static let maxBackendUserBytes = 10_000
+    // The embedded canonical Infinitty tool guide is intentionally model-visible.
+    // Reserve enough room for that complete system contract plus a substantial
+    // current request on bridges that combine system and user into one item.
+    private static let maxBackendUserBytes = 20_000
     private static let maxTerminalContextBytes = 6_000
     private static let maxRecoveryContextBytes = 8_000
     private static let maxStatelessHistoryBytes = 6_000
@@ -2547,6 +2592,22 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
     /// Invalidation can therefore release all live epochs, not just the one
     /// currently streaming.
     private var registeredConversationIDs = Set<String>()
+    private var conversationToolSubscriptions:
+        [String: AssistantToolEventBus.Subscription] = [:]
+    private static let chatToolAnalysisQueue = DispatchQueue(
+        label: "com.jasonkneen.infinitty.chat-tool-analysis", qos: .utility)
+    private struct ObservedChatTool {
+        let name: String
+        let input: String?
+        let startedAt: TimeInterval
+    }
+    private final class WeakAssistantBox: @unchecked Sendable {
+        weak var value: PetAssistant?
+        init(_ value: PetAssistant) { self.value = value }
+    }
+    private var observedChatTools: [String: ObservedChatTool] = [:]
+    private var completedChatToolKeys: [String] = []
+    private var completedChatToolKeySet = Set<String>()
     /// Recovery belongs to the thread it was imported into. A new thread must
     /// never inherit a previous session's transcript.
     private var recoveryContexts: [UUID: String] = [:]
@@ -2832,6 +2893,13 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
                             createdAt: $0.createdAt,
                             tokenCount: $0.tokenCount)
                     },
+                    todos: thread.todos.map {
+                        AssistantChatControlState.Todo(
+                            id: $0.id,
+                            content: $0.text,
+                            status: $0.status.canonicalValue,
+                            assignee: $0.assignee)
+                    },
                     updatedAt: thread.updatedAt)
             },
             queuedRequests: pendingRequests.map(\.text),
@@ -2844,6 +2912,171 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             terminalAccessEffective: effectiveTerminalAccessEnabled,
             executionMode: executionProfile.rawValue,
             ensembleAgents: activeThread?.ensembleAgents.map(\.displayName) ?? [])
+    }
+
+    /// Resolves an optional control target. Omitting a thread deliberately
+    /// means the thread visible in this Chat, which is the zero-discovery path
+    /// used by a scope-bound agent.
+    private func todoThreadID(_ rawThreadID: String?) -> UUID? {
+        let candidate: UUID
+        if let rawThreadID, !rawThreadID.isEmpty {
+            guard let parsed = UUID(uuidString: rawThreadID) else { return nil }
+            candidate = parsed
+        } else {
+            candidate = activeThreadId
+        }
+        return threads.contains(where: { $0.id == candidate }) ? candidate : nil
+    }
+
+    func ownsAssistantScopeID(_ scopeID: String) -> Bool {
+        guard let prefix = scopeID.split(separator: "#", maxSplits: 1).first,
+              let threadID = UUID(uuidString: String(prefix)) else { return false }
+        return threads.contains(where: { $0.id == threadID })
+    }
+
+    func todosFromControl(threadID rawThreadID: String? = nil) -> [ChatTodo]? {
+        guard let threadID = todoThreadID(rawThreadID) else { return nil }
+        return threads.first(where: { $0.id == threadID })?.todos
+    }
+
+    private func visibleChatPlanContext(threadID: UUID) -> String {
+        guard let todos = threads.first(where: { $0.id == threadID })?.todos,
+              !todos.isEmpty else { return "" }
+        let rows = todos.prefix(100).enumerated().map { index, todo in
+            let text = todo.text
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return "\(index). id=\(todo.id) status=\(todo.status.canonicalValue) content=\(text)"
+        }
+        return """
+
+        --- visible Chat plan ---
+        This is first-class state for this Chat thread. Native TodoWrite updates
+        are mirrored into it; Infinitty Chat todo tools can also mutate it directly.
+        \(rows.joined(separator: "\n"))
+        """
+    }
+
+    @discardableResult
+    func replaceTodosFromControl(
+        _ incoming: [ChatTodo], threadID rawThreadID: String? = nil
+    ) -> [ChatTodo]? {
+        guard let threadID = todoThreadID(rawThreadID),
+              let index = threadIndex(threadID) else { return nil }
+        let previous = threads[index].todos
+        let previousByID = Dictionary(
+            previous.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let previousByText = Dictionary(
+            previous.map { ($0.text.lowercased(), $0) },
+            uniquingKeysWith: { first, _ in first })
+        var usedIDs = Set<String>()
+        var normalized: [ChatTodo] = []
+        for value in incoming {
+            let text = value.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            let prior = previousByID[value.id] ?? previousByText[text.lowercased()]
+            var id = value.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            if id.isEmpty { id = prior?.id ?? "todo-\(UUID().uuidString.lowercased())" }
+            if usedIDs.contains(id) { id = "todo-\(UUID().uuidString.lowercased())" }
+            usedIDs.insert(id)
+            normalized.append(ChatTodo(
+                id: id, text: text, status: value.status,
+                assignee: value.assignee ?? prior?.assignee))
+        }
+        if normalized != previous {
+            threads[index].todos = normalized
+            threads[index].updatedAt = Date()
+            if threadID == activeThreadId { updatePanels() }
+        }
+        return normalized
+    }
+
+    @discardableResult
+    func updateTodosFromControl(
+        threadID rawThreadID: String? = nil,
+        todoID: String? = nil,
+        content: String? = nil,
+        index requestedIndex: Int? = nil,
+        all: Bool = false,
+        status: ChatTodo.Status
+    ) -> (todos: [ChatTodo], changed: Bool, matched: Bool)? {
+        guard let threadID = todoThreadID(rawThreadID),
+              let threadIndex = threadIndex(threadID) else { return nil }
+        let current = threads[threadIndex].todos
+        let targets: [Int]
+        if all {
+            targets = Array(current.indices)
+        } else if let todoID {
+            targets = current.indices.filter { current[$0].id == todoID }
+        } else if let content {
+            let needle = content.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            targets = current.indices.filter {
+                current[$0].text.lowercased() == needle
+            }
+        } else if let requestedIndex, current.indices.contains(requestedIndex) {
+            targets = [requestedIndex]
+        } else {
+            targets = []
+        }
+        guard !targets.isEmpty else { return (current, false, false) }
+        var changed = false
+        for target in targets where threads[threadIndex].todos[target].status != status {
+            threads[threadIndex].todos[target].status = status
+            if status == .notStarted {
+                threads[threadIndex].todos[target].assignee = nil
+            }
+            changed = true
+        }
+        if changed {
+            threads[threadIndex].updatedAt = Date()
+            if threadID == activeThreadId { updatePanels() }
+        }
+        return (threads[threadIndex].todos, changed, true)
+    }
+
+    private nonisolated static func parseNativeTodoToolInput(
+        _ input: String
+    ) -> [PaneTodo]? {
+        guard let data = input.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawTodos = object["todos"],
+              JSONSerialization.isValidJSONObject(rawTodos),
+              let todoData = try? JSONSerialization.data(withJSONObject: rawTodos),
+              let todoJSON = String(data: todoData, encoding: .utf8),
+              let parsed = PaneTodoParser.parse(todoJSON)
+        else { return nil }
+        return parsed
+    }
+
+    private func applyParsedNativeTodos(
+        _ parsed: [PaneTodo], threadID rawThreadID: String
+    ) -> Bool {
+        guard let existing = todosFromControl(threadID: rawThreadID) else {
+            return false
+        }
+        let byText = Dictionary(
+            existing.map { ($0.text.lowercased(), $0.id) },
+            uniquingKeysWith: { first, _ in first })
+        let incoming = parsed.map { todo in
+            ChatTodo(
+                id: byText[todo.text.lowercased()]
+                    ?? "todo-\(UUID().uuidString.lowercased())",
+                text: todo.text,
+                status: todo.done ? .done : (todo.active ? .pending : .notStarted))
+        }
+        return replaceTodosFromControl(incoming, threadID: rawThreadID) != nil
+    }
+
+    private func applyTodoChangeFromPanel(_ todo: ChatTodo) {
+        guard let index = threadIndex(activeThreadId) else { return }
+        if let todoIndex = threads[index].todos.firstIndex(where: { $0.id == todo.id }) {
+            threads[index].todos[todoIndex] = todo
+        } else {
+            threads[index].todos.append(todo)
+        }
+        threads[index].updatedAt = Date()
+        updatePanels()
     }
 
     func submitFromControl(
@@ -2878,6 +3111,51 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         }
         updatePanels()
         return agent
+    }
+
+    /// Resolve a participant already seated in the visible Chat before adding
+    /// another copy. Voice uses this when the user says "use the Opus agent in
+    /// this chat"; the Chat roster is authoritative even if the agent has not
+    /// yet been mirrored into the parked-agent dock.
+    @discardableResult
+    func addOrReuseAgentFromControl(
+        query: String, alias: String? = nil, effort: String = "Auto"
+    ) throws -> ConfiguredChatAgent {
+        guard let index = threadIndex(activeThreadId) else {
+            throw ChatEnsembleError.missingAgent
+        }
+        let needle = ChatEnsemble.normalizedAlias(query)
+        let requestedAlias = alias.map(ChatEnsemble.normalizedAlias)
+        let resolved = ChatEnsemble.resolve(
+            query, choices: availableChoices, effort: effort)
+        if let agentIndex = threads[index].ensembleAgents.firstIndex(where: { agent in
+            if let requestedAlias, !requestedAlias.isEmpty, agent.alias == requestedAlias {
+                return true
+            }
+            let values = [
+                agent.id, agent.alias, agent.provider, agent.modelID,
+                agent.modelTitle, agent.displayName,
+            ].compactMap { $0 }.map(ChatEnsemble.normalizedAlias)
+            if values.contains(needle) { return true }
+            if let resolved {
+                return agent.provider == resolved.provider
+                    && agent.modelID == resolved.modelID
+            }
+            return values.contains { !$0.isEmpty && ($0.contains(needle) || needle.contains($0)) }
+        }) {
+            if !threads[index].ensembleAgents[agentIndex].isEnabled {
+                threads[index].ensembleAgents[agentIndex].isEnabled = true
+                updatePanels()
+            }
+            return threads[index].ensembleAgents[agentIndex]
+        }
+        return try addAgentFromControl(query: query, alias: alias, effort: effort)
+    }
+
+    func agentRosterSummaryFromControl() -> [String] {
+        (activeThread?.ensembleAgents ?? []).filter { !$0.isDefault }.map { agent in
+            "\(agent.displayName) (@\(agent.alias), \(agent.provider), \(agent.modelTitle))"
+        }
     }
 
     /// Seats a capability selector result without inventing a provider/model
@@ -3057,6 +3335,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         panel.setApprovalEventScopeID(backendConversationID(for: activeThreadId))
         panel.setRunTelemetry(
             activeThread?.runTelemetry ?? AssistantRunTelemetrySnapshot())
+        panel.setTodos(activeThread?.todos ?? [])
         panel.setMessages(sidebarMessages)
         panel.setQueuedMessages(queuedPrompts(for: activeThreadId))
         panel.setQueuedPromptGroups(queuedPromptGroups(for: activeThreadId))
@@ -3078,8 +3357,14 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         panel.onAddAgent = { [weak self] model, effort, alias in
             self?.addSelectedAgent(model: model, effort: effort, alias: alias)
         }
+        panel.onSuggestComplementaryAgent = { [weak self] in
+            self?.suggestComplementaryAgent() ?? (nil, nil)
+        }
         panel.onFastModeChange = { [weak self] enabled in
             self?.setFastModeEnabled(enabled)
+        }
+        panel.onTodoChanged = { [weak self] todo in
+            self?.applyTodoChangeFromPanel(todo)
         }
         panel.setFastModeEnabled(activeThread?.lastSelectedFastMode ?? false)
         panel.onToggleAgent = { [weak self] id in
@@ -3125,7 +3410,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         if let active = activeThread {
             bumpGeneration(of: active.id)
             shouldResumeOtherThreads = dropPending(for: active.id)
-            if active.messages.isEmpty {
+            if active.messages.isEmpty && active.todos.isEmpty {
                 lastFiles.removeAll()
                 lastQuery = nil
                 recoveryContexts.removeValue(forKey: active.id)
@@ -3388,6 +3673,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             panel.setApprovalEventScopeID(activeBackendID)
             panel.setRunTelemetry(
                 activeThread?.runTelemetry ?? AssistantRunTelemetrySnapshot())
+            panel.setTodos(activeThread?.todos ?? [])
             panel.setFastModeEnabled(activeThread?.lastSelectedFastMode ?? false)
             panel.setMessages(sidebarMessages)
             panel.setQueuedMessages(activePending)
@@ -3488,6 +3774,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             updatePanels()
             return
         }
+
         enqueueTurnGroup(request, model: model, effort: effort)
         updatePanels()
         processNextRequest()
@@ -3766,6 +4053,28 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
     private func addSelectedAgent(model: String, effort: String, alias: String? = nil) {
         addAgent(query: model, alias: alias, effort: effort)
         updatePanels()
+    }
+
+    private func suggestComplementaryAgent() -> (String?, String?) {
+        guard let thread = activeThread else { return (nil, nil) }
+        let existing = Set(thread.ensembleAgents.map { $0.provider })
+        let provider: String?
+        if existing.contains("claude") && !existing.contains("codex") {
+            provider = "codex"
+        } else if existing.contains("codex") && !existing.contains("claude") {
+            provider = "claude"
+        } else if !existing.contains("hermes") {
+            provider = "hermes"
+        } else if !existing.contains("opencode") {
+            provider = "opencode"
+        } else {
+            provider = nil
+        }
+        guard let provider,
+              let choice = availableChoices.first(where: {
+                  $0.configuredProvider == provider
+              }) else { return (nil, nil) }
+        return (choice.displayName, activeThread?.lastSelectedEffort ?? "Auto")
     }
 
     private func toggleAgent(id: String) {
@@ -4645,6 +4954,8 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
               --- current user request ---
               \(request)
               """
+        let visiblePlanContext = visibleChatPlanContext(
+            threadID: requestIdentity.threadId)
 
         let backendWork = { [weak self] in
             guard let self,
@@ -4668,7 +4979,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
                 last command: \(lastCommand)
                 --- recent terminal output ---
                 \(terminalHistory)
-                """
+                """ + visiblePlanContext
             } else {
                 context = """
                 workspace cwd: \(runCwd)
@@ -4677,7 +4988,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
                 native workspace file/edit/test tools for ordinary coding work. \
                 Infinitty app-control tools remain available for explicit requests, \
                 but no terminal pane is implicitly attached or selected.
-                """
+                """ + visiblePlanContext
             }
             let requestItem = requestWithHistory
                 + (effortNote.isEmpty ? "" : "\n" + effortNote)
@@ -5411,6 +5722,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
     ) {
         guard Self.isStateful(backend) else { return }
         registeredConversationIDs.insert(conversationID)
+        observeChatTools(conversationID: conversationID)
         if let conversationRegistrar {
             conversationRegistrar(backend, system, cwd, conversationID)
             return
@@ -5444,11 +5756,104 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
     private func releaseRegisteredBackendConversation(_ conversationID: String) {
         AssistantApprovalBroker.shared.cancel(scopeID: conversationID)
         registeredConversationIDs.remove(conversationID)
+        conversationToolSubscriptions.removeValue(forKey: conversationID)?.cancel()
+        observedChatTools = observedChatTools.filter {
+            !$0.key.hasPrefix(conversationID + "|")
+        }
+        completedChatToolKeys.removeAll { key in
+            guard key.hasPrefix(conversationID + "|") else { return false }
+            completedChatToolKeySet.remove(key)
+            return true
+        }
         if let conversationReleaser {
             conversationReleaser(conversationID)
         } else {
             Self.releaseBackendConversation(conversationID)
         }
+    }
+
+    private func observeChatTools(conversationID: String) {
+        guard conversationToolSubscriptions[conversationID] == nil else { return }
+        conversationToolSubscriptions[conversationID] = AssistantToolEventBus.subscribe(
+            scopeID: conversationID
+        ) { [weak self] event in
+            self?.handleObservedChatTool(event, conversationID: conversationID)
+        }
+    }
+
+    @MainActor
+    private func handleObservedChatTool(
+        _ event: AssistantToolEvent, conversationID: String
+    ) {
+        let key = conversationID + "|" + event.id
+        switch event.state {
+        case .running:
+            observedChatTools[key] = ObservedChatTool(
+                name: event.name, input: event.input,
+                startedAt: ProcessInfo.processInfo.systemUptime)
+        case .completed, .failed:
+            guard !completedChatToolKeySet.contains(key) else { return }
+            completedChatToolKeySet.insert(key)
+            completedChatToolKeys.append(key)
+            if completedChatToolKeys.count > 1_024 {
+                let expired = completedChatToolKeys.removeFirst()
+                completedChatToolKeySet.remove(expired)
+            }
+            let observed = observedChatTools.removeValue(forKey: key)
+            let name = event.name.isEmpty ? observed?.name ?? "unknown" : event.name
+            let qualityConversationID = (
+                conversationID.split(separator: "#", maxSplits: 1)
+                    .first.map(String.init) ?? conversationID
+            ).lowercased()
+            let input = observed?.input ?? event.input
+            let state = event.state
+            let output = event.output
+            let errorText = event.errorText
+            let log = conversationQualityLog
+            let assistantBox = WeakAssistantBox(self)
+            Self.chatToolAnalysisQueue.async {
+                let argumentKeys: [String]
+                if let input,
+                   let data = input.data(using: .utf8),
+                   let object = try? JSONSerialization.jsonObject(
+                    with: data) as? [String: Any] {
+                    argumentKeys = Array(object.keys)
+                } else {
+                    argumentKeys = []
+                }
+                log?.recordTool(
+                    conversationID: qualityConversationID,
+                    surface: "chat",
+                    tool: name,
+                    phase: state == .completed ? "done" : "error",
+                    argumentKeys: argumentKeys,
+                    result: output,
+                    errorMessage: errorText)
+                guard state == .completed,
+                      name.caseInsensitiveCompare("TodoWrite") == .orderedSame,
+                      let input,
+                      let parsed = Self.parseNativeTodoToolInput(input),
+                      UUID(uuidString: qualityConversationID) != nil else { return }
+                DispatchQueue.main.async {
+                    _ = assistantBox.value?.applyParsedNativeTodos(
+                        parsed, threadID: qualityConversationID)
+                }
+            }
+            if let observed {
+                let elapsed = ProcessInfo.processInfo.systemUptime - observed.startedAt
+                PetLog.log(String(
+                    format: "Chat.tool %@ %@ in %.1fs scope=%@",
+                    name, event.state.rawValue, elapsed,
+                    String(conversationID.prefix(8))))
+            }
+        }
+    }
+
+    @MainActor
+    func handleObservedChatToolForTesting(
+        _ event: AssistantToolEvent, conversationID: String
+    ) {
+        handleObservedChatTool(event, conversationID: conversationID)
     }
 
     private func markBackendBootstrapNeeded(after request: PendingRequest) {
@@ -5623,7 +6028,8 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             Task {
                 do {
                     let reply = try await CodexAppServer.server(for: profile).turn(
-                        prompt: prompt, cwd: cwd, model: model ?? "gpt-5.4",
+                        prompt: prompt, cwd: cwd,
+                        model: model ?? ModelDiscovery.codexFallbackModelID,
                         effort: NativeReasoningEffort.codexValue(effort),
                         serviceTier: fastModeEnabled ? "priority" : nil,
                         timeout: timeout ?? defaultTurnTimeout,

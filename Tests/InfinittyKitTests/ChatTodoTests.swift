@@ -36,6 +36,16 @@ final class ChatTodoTests: XCTestCase {
         XCTAssertEqual(todos.map(\.status), [.pending, .notStarted])
     }
 
+    func testCanonicalStatusVocabularyRoundTrips() {
+        XCTAssertEqual(ChatTodo.Status(canonicalValue: "pending"), .notStarted)
+        XCTAssertEqual(ChatTodo.Status(canonicalValue: "in_progress"), .pending)
+        XCTAssertEqual(ChatTodo.Status(canonicalValue: "completed"), .done)
+        XCTAssertNil(ChatTodo.Status(canonicalValue: "blocked"))
+        XCTAssertEqual(ChatTodo.Status.notStarted.canonicalValue, "pending")
+        XCTAssertEqual(ChatTodo.Status.pending.canonicalValue, "in_progress")
+        XCTAssertEqual(ChatTodo.Status.done.canonicalValue, "completed")
+    }
+
     // MARK: Assignment
 
     func testAssignsToLeastBusyAgent() {
@@ -158,5 +168,156 @@ final class ChatTodoTests: XCTestCase {
         state.advanceTodo("nope", agents: ["opus"])
         XCTAssertEqual(state.todos[0].status, .notStarted)
         XCTAssertFalse(fired)
+    }
+
+    @MainActor
+    func testAssistantTodoControlIsPerThreadAndCompletesAllInOneMutation() throws {
+        let assistant = PetAssistant(config: AppConfig(), availableChoices: [.auto])
+        let panel = assistant.makeSidebarPanelView()
+        let firstThreadID = assistant.controlState().activeThreadID
+        let published = try XCTUnwrap(assistant.replaceTodosFromControl([
+            ChatTodo(id: "build", text: "Build the app"),
+            ChatTodo(id: "test", text: "Run focused tests"),
+            ChatTodo(id: "review", text: "Review the result"),
+        ]))
+
+        XCTAssertEqual(published.map(\.id), ["build", "test", "review"])
+        XCTAssertEqual(panel.shadcnTodosForTesting.map(\.id), published.map(\.id))
+
+        let mutation = try XCTUnwrap(assistant.updateTodosFromControl(
+            all: true, status: .done))
+        XCTAssertTrue(mutation.changed)
+        XCTAssertTrue(mutation.matched)
+        XCTAssertEqual(mutation.todos.map(\.status), [.done, .done, .done])
+        XCTAssertEqual(panel.shadcnTodosForTesting.map(\.status), [.done, .done, .done])
+        let idempotent = try XCTUnwrap(assistant.updateTodosFromControl(
+            todoID: "build", status: .done))
+        XCTAssertFalse(idempotent.changed)
+        XCTAssertTrue(idempotent.matched)
+
+        assistant.startNewChat()
+        XCTAssertEqual(assistant.todosFromControl(), [])
+        XCTAssertTrue(assistant.selectThreadFromControl(firstThreadID))
+        XCTAssertEqual(assistant.todosFromControl()?.map(\.status), [.done, .done, .done])
+    }
+
+    @MainActor
+    func testComposerAddTodoPersistsInThreadStateAndProviderContext() throws {
+        let started = expectation(description: "provider received plan")
+        var providerUser = ""
+        let assistant = PetAssistant(
+            config: AppConfig(), availableChoices: [.auto],
+            backendRunner: { _, _, user, _, _, _, _, done in
+                providerUser = user
+                started.fulfill()
+                done(.text("ok"))
+            })
+        let panel = assistant.makeSidebarPanelView()
+
+        panel.addShadcnTodoForTesting("Check the release")
+        XCTAssertEqual(assistant.todosFromControl()?.map(\.text), ["Check the release"])
+
+        panel.submitForTesting("continue")
+        wait(for: [started], timeout: 2)
+        XCTAssertTrue(providerUser.contains("--- visible Chat plan ---"))
+        XCTAssertTrue(providerUser.contains("content=Check the release"))
+    }
+
+    @MainActor
+    func testTodoWriteInputPublishesTheNativeClaudePlan() async throws {
+        let assistant = PetAssistant(config: AppConfig(), availableChoices: [.auto])
+        let threadID = assistant.controlState().activeThreadID
+        let conversationID = threadID + "#epoch=1"
+        let input = #"{"todos":[{"content":"Inspect","status":"completed"},{"content":"Fix","status":"in_progress"},{"content":"Test","status":"pending"}]}"#
+
+        assistant.handleObservedChatToolForTesting(AssistantToolEvent(
+            id: "todo-write", name: "TodoWrite", state: .running, input: input),
+            conversationID: conversationID)
+        assistant.handleObservedChatToolForTesting(AssistantToolEvent(
+            id: "todo-write", name: "TodoWrite", state: .completed),
+            conversationID: conversationID)
+        try await waitForTodoCount(3, in: assistant)
+        let todos = try XCTUnwrap(assistant.todosFromControl())
+        XCTAssertEqual(todos.map(\.text), ["Inspect", "Fix", "Test"])
+        XCTAssertEqual(todos.map(\.status), [.done, .pending, .notStarted])
+    }
+
+    @MainActor
+    func testNativeTodoWriteOnlyPublishesAfterSuccessfulCompletion() async throws {
+        let assistant = PetAssistant(config: AppConfig(), availableChoices: [.auto])
+        let threadID = assistant.controlState().activeThreadID
+        let conversationID = threadID + "#epoch=1"
+        let input = #"{"todos":[{"content":"Ship","status":"completed"}]}"#
+
+        assistant.handleObservedChatToolForTesting(AssistantToolEvent(
+            id: "failed", name: "TodoWrite", state: .running, input: input),
+            conversationID: conversationID)
+        XCTAssertEqual(assistant.todosFromControl(), [])
+        assistant.handleObservedChatToolForTesting(AssistantToolEvent(
+            id: "failed", name: "TodoWrite", state: .failed,
+            errorText: "provider rejected update"),
+            conversationID: conversationID)
+        XCTAssertEqual(assistant.todosFromControl(), [])
+
+        assistant.handleObservedChatToolForTesting(AssistantToolEvent(
+            id: "success", name: "TodoWrite", state: .running, input: input),
+            conversationID: conversationID)
+        XCTAssertEqual(assistant.todosFromControl(), [])
+        assistant.handleObservedChatToolForTesting(AssistantToolEvent(
+            id: "success", name: "TodoWrite", state: .completed),
+            conversationID: conversationID)
+        try await waitForTodoCount(1, in: assistant)
+        XCTAssertEqual(assistant.todosFromControl()?.map(\.text), ["Ship"])
+        XCTAssertEqual(assistant.todosFromControl()?.map(\.status), [.done])
+    }
+
+    @MainActor
+    func testToolLoggingUsesThreadIdentityAndDeduplicatesTerminalEvents() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("chat-tool-log-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let log = ConversationQualityLog(directoryURL: directory)
+        let assistant = PetAssistant(
+            config: AppConfig(), availableChoices: [.auto],
+            conversationQualityLog: log)
+        let threadID = assistant.controlState().activeThreadID
+        let conversationID = AgentConversationIdentity.transportID(
+            threadID: try XCTUnwrap(UUID(uuidString: threadID)),
+            agentID: "claude", epoch: 3)
+        let running = AssistantToolEvent(
+            id: "same-call", name: "Read", state: .running,
+            input: #"{"file_path":"README.md"}"#)
+        let completed = AssistantToolEvent(
+            id: "same-call", name: "Read", state: .completed, output: "ok")
+
+        assistant.handleObservedChatToolForTesting(
+            running, conversationID: conversationID)
+        assistant.handleObservedChatToolForTesting(
+            completed, conversationID: conversationID)
+        assistant.handleObservedChatToolForTesting(
+            completed, conversationID: conversationID)
+        for _ in 0..<100 where log.summary().toolCallCount != 1 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(log.summary().toolCallCount, 1)
+
+        let text = try FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "jsonl" }
+            .map { try String(contentsOf: $0, encoding: .utf8) }
+            .joined(separator: "\n")
+        XCTAssertTrue(text.contains("\"conversationID\":\"\(threadID)\""))
+        XCTAssertFalse(text.contains(conversationID))
+    }
+
+    @MainActor
+    private func waitForTodoCount(
+        _ count: Int, in assistant: PetAssistant
+    ) async throws {
+        for _ in 0..<100 {
+            if assistant.todosFromControl()?.count == count { return }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTFail("Timed out waiting for \(count) mirrored todos")
     }
 }

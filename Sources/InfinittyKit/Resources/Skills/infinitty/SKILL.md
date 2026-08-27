@@ -25,9 +25,9 @@ Prefer the eleven grouped tools: `infinitty_inspect`, `infinitty_layout`,
 prefix them with an MCP namespace; the operation is unchanged.
 
 Each domain tool takes `operation` and an `arguments` object. Its schema lists
-the exact allowed operations. State-changing calls require a stable
-`idempotencyKey`; reuse the same key only when retrying the same intended
-mutation. Use `preconditions.instanceId` and
+the exact allowed operations. Omit `idempotencyKey` for normal state-changing
+calls so the bridge creates a fresh one; supply and reuse a key only when
+retrying the exact same payload. Use `preconditions.instanceId` and
 `preconditions.stateRevision` when a command depends on a prior inspection.
 Use `infinitty_batch` with ordered `{id, op, arguments}` actions when the user
 asked for one compound change. Set `execution.failureMode` to `stop` or
@@ -45,28 +45,28 @@ action, field, pane ID, Chat ID, Browser ID, snapshot ID, or Channel identity.
 
 ## Exact common call signatures
 
-The grouped tools use these shapes (JSON shown without the outer MCP envelope):
-
 ```text
-infinitty_inspect {"operation":"pane.list","arguments":{}}
-infinitty_inspect {"operation":"terminal.capture","arguments":{"paneId":"<pane>"}}
-infinitty_layout {"operation":"pane.create","arguments":{"kind":"chat","relativeTo":"<pane>","direction":"right"},"idempotencyKey":"create-chat-<stable-intent>"}
-infinitty_layout {"operation":"pane.split","arguments":{"paneId":"<pane>","direction":"right"},"idempotencyKey":"split-<stable-intent>"}
-infinitty_terminal {"operation":"terminal.run","arguments":{"paneId":"<pane>","command":"<finite command>"},"idempotencyKey":"run-<stable-intent>"}
-infinitty_terminal {"operation":"terminal.send","arguments":{"paneId":"<pane>","text":"<input>","submit":true},"idempotencyKey":"send-<stable-intent>"}
-infinitty_chat {"operation":"chat.create","arguments":{"name":"<workroom>","workspace":"<existing directory>"},"idempotencyKey":"chat-create-<stable-intent>"}
-infinitty_chat {"operation":"chat.submit","arguments":{"chatId":"<chat>","text":"<message>"},"idempotencyKey":"chat-submit-<stable-intent>"}
-infinitty_browser {"operation":"browser.snapshot","arguments":{"browserId":"<browser>"}}
-infinitty_browser {"operation":"browser.click","arguments":{"browserId":"<browser>","snapshotId":"<fresh snapshot>","ref":"<ref>"},"idempotencyKey":"browser-click-<stable-intent>"}
-infinitty_presence {"operation":"presence.cursor_set","arguments":{"agent_id":"<your stable agent id>","paneId":"<visible pane>","x":0.5,"y":0.5,"note":"<short caption>"},"idempotencyKey":"cursor-<stable-intent>"}
-infinitty_presence {"operation":"presence.cursor_remove","arguments":{"agent_id":"<your stable agent id>"},"idempotencyKey":"cursor-remove-<stable-intent>"}
+{"operation":"pane.list","arguments":{}}
+{"operation":"terminal.capture","arguments":{"paneId":"<pane>"}}
+{"operation":"pane.create","arguments":{"kind":"chat","relativeTo":"<pane>","direction":"right"}}
+{"operation":"pane.split","arguments":{"paneId":"<pane>","direction":"right"}}
+{"operation":"terminal.run","arguments":{"paneId":"<pane>","command":"<finite command>"}}
+{"operation":"terminal.send","arguments":{"paneId":"<pane>","text":"<input>","submit":true}}
+{"operation":"chat.create","arguments":{"name":"<workroom>","workspace":"<directory>"}}
+{"operation":"chat.submit","arguments":{"chatId":"<chat>","text":"<message>"}}
+{"operation":"chat.todos_get","arguments":{}}
+{"operation":"chat.todos_set","arguments":{"todos":[...]}}
+{"operation":"chat.todo_update","arguments":{"status":"completed","all":true}}
+{"operation":"browser.snapshot","arguments":{"browserId":"<browser>"}}
+{"operation":"browser.click","arguments":{"browserId":"<browser>","snapshotId":"<snapshot>","ref":"<ref>"}}
+{"operation":"presence.cursor_set","arguments":{"agent_id":"<agent>","paneId":"<pane>","x":0.5,"y":0.5,"note":"<caption>"}}
+{"operation":"presence.cursor_remove","arguments":{"agent_id":"<agent>"}}
 ```
 
-`chat.submit` targets the shared Chat workroom, not a shell and not an isolated
-agent process. Do not invent or pass an `agentId`: the Chat's `Auto` default
-agent is always enabled, and the Chat applies its enabled roster. Use the
-returned `chatId`; after `chat.new_thread`, use returned thread state rather
-than assuming a provider session id is a Chat thread id.
+Omit `idempotencyKey` for normal mutations; the Infinitty MCP bridge generates
+a unique key. Supply one only when retrying the exact same payload. `chat.submit` targets the
+shared Chat workroom; the Chat's `Auto` default agent is always enabled and its
+roster handles delivery. Do not invent or pass an `agentId`.
 
 ## Immediate common operations
 
@@ -76,6 +76,8 @@ than assuming a provider session id is a Chat thread id.
 - Open a Files, Changes, Chat, Browser, or Terminal pane with
   `infinitty_layout` and `pane.create`; use `relativeTo` plus `direction` for
   placement. Use `pane.split` when the requested new pane is a Terminal.
+  “Open/show the Files panel” is one `pane.create` call with `kind:"files"`;
+  `workspace.folder_open` only changes the directory inside an existing panel.
 - For a finite command in a known terminal, call `infinitty_terminal` with
   `terminal.run`; it already
   returns exact output and exit status. Use `terminal.send` for interactive or
@@ -88,6 +90,17 @@ than assuming a provider session id is a Chat thread id.
   desired-state operation. A Chat is the shared workroom and `Auto` is its
   always-enabled default agent; do not target a made-up agent ID. Reuse returned
   Chat and thread IDs instead of relisting.
+- The visible checklist in a Chat is first-class Chat state. Route “check off”,
+  “mark done”, “complete plan item”, and “todo” requests directly to
+  `chat.todo_update`; do not search for a plan file, inspect the shell, or look
+  for a checkbox button. A scope-bound Chat agent can omit `chatId` and
+  `threadId`. Let the bridge generate the idempotency key unless retrying the
+  exact same payload. To complete every visible
+  item in one call use
+  `{"operation":"chat.todo_update","arguments":{"status":"completed","all":true}}`.
+  Read with `{"operation":"chat.todos_get","arguments":{}}` only when the
+  requested item is ambiguous, and replace the whole Chat plan with
+  `{"operation":"chat.todos_set","arguments":{"todos":[...]}}`.
 - For Browser, use `browser.open` or `browser.navigate` directly when the
   destination is known. Take a
   fresh DOM snapshot only when an interaction needs a current element ref, and
@@ -98,8 +111,8 @@ than assuming a provider session id is a Chat thread id.
   pane coordinates from 0 through 1, and target only a pane known to be visible.
   These are virtual presentation controls; computer-use clicks and typing remain
   separate permissioned actions.
-- Publish todos only when a visible plan helps the user, and replace the full
-  list when status changes. Use a surface only when a rendered artifact helps.
+- Publish terminal-pane plans through `workspace.todos_set`. Chat plans use the
+  Chat todo operations above. Use a surface only when a rendered artifact helps.
 
 Do not call instance discovery, `pane.list`, Chat list, Browser
 list, screen, history, or snapshot merely to prove the tools exist. Discover

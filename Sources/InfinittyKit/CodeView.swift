@@ -502,7 +502,14 @@ final class CodeViewController: NSViewController, NSOutlineViewDataSource, NSOut
         outlineView.indentationPerLevel = 13
         outlineView.dataSource = self
         outlineView.delegate = self
+        outlineView.setAccessibilityLabel("Files and changes")
+        outlineView.identifier = NSUserInterfaceItemIdentifier(
+            "workspace.files-and-changes")
         treeScroll.documentView = outlineView
+        treeScroll.verticalScroller?.setAccessibilityLabel(
+            "Files and changes scrollbar")
+        treeScroll.verticalScroller?.identifier = NSUserInterfaceItemIdentifier(
+            "workspace.files-and-changes.scrollbar")
 
         // Preview header: file name + markdown Rendered/Raw toggle.
         let previewHeader = NSView()

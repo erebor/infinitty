@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import InfinittyCommandCore
 
 public enum ExternalMCPComponentState: String, Equatable, Sendable {
     case notInstalled
@@ -65,6 +66,9 @@ public enum MCPConfiguration {
     private static let mutationLock = NSLock()
     static let claudePermissionPromptToolName =
         "mcp__infinitty__infinitty_permission_prompt"
+    static let claudeAppControlToolNames = InfinittyCommandDomain.allCases.map {
+        "mcp__\(serverName)__infinitty_\($0.rawValue)"
+    }
 
     private static let channelHookEvents = ["SessionStart", "UserPromptSubmit"]
 
@@ -446,13 +450,15 @@ public enum MCPConfiguration {
     ) -> Data? {
         let server: [String: Any]
         if let appSocketPath, let profile {
-            server = embeddedServerDescriptor(
+            var embedded = embeddedServerDescriptor(
                 binaryPath: binaryPath,
                 appSocketPath: appSocketPath,
                 profile: profile,
                 assistantScopeID: assistantScopeID).standardServerObject
+            embedded["alwaysLoad"] = true
+            server = embedded
         } else {
-            server = ["command": binaryPath]
+            server = ["command": binaryPath, "alwaysLoad": true]
         }
         let obj: [String: Any] = ["mcpServers": [serverName: server]]
         return try? JSONSerialization.data(
@@ -720,6 +726,7 @@ public enum MCPConfiguration {
         servers[serverName] = [
             "command": binaryPath,
             "env": [ownershipEnvironmentKey: ownershipIdentifier],
+            "alwaysLoad": true,
         ]
         root["mcpServers"] = servers
         return try? JSONSerialization.data(

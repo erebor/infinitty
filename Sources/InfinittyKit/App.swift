@@ -467,6 +467,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var launchCompleted = false
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        // Accessibility is the shared semantic map for VoiceOver, built-in
+        // voice/Chat targeting, and UI automation. Normalize every window as
+        // it appears; live audits and voice scans refresh dynamic content too.
+        AppAccessibilitySemantics.installWindowPreparation()
         // Voice: arm the push-to-talk shortcut, and bring the cursor companion
         // back if the user left it enabled.
         VoicePushToTalk.shared.install()
@@ -3297,8 +3301,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         state.targetView.flatMap(paneHeader(for:))?.setChannelDropTarget(false)
         state.overlay.close()
         guard !cancelled, let target = state.targetView else { return }
-        linkCollaborationPanes(source: state.sourceView, target: target)
-        applyConnectionSideEffects(source: state.sourceView, target: target)
+        linkCollaborationPanes(
+            source: state.sourceView,
+            target: target
+        ) { [weak self, weak source = state.sourceView, weak target] result in
+            guard case .success = result, let self, let source, let target else {
+                return
+            }
+            self.applyConnectionSideEffects(source: source, target: target)
+        }
     }
 
     /// Every pane connection creates a shared Channel, but some kinds carry
@@ -3336,37 +3347,59 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         return nil
     }
 
-    /// Ask which way a Files connection should sync, then move the losing
-    /// side. Files-wins is the default: you usually navigate the tree first
-    /// and want the terminal to follow.
+    /// Ask which connected pane owns the shared folder direction. The same
+    /// non-blocking choice is mirrored into both panes so either endpoint can
+    /// resolve it without a modal alert interrupting the connection gesture.
     private func promptFilePathSync(files: UtilityPaneView, other: NSView) {
         guard let controller = utilityRecord(forPane: files)?.controller else { return }
         let filesPath = controller.connectedRootPath
         let otherPath = connectedPanePath(other)
-        // Nothing to reconcile if neither side knows where it is, or they
-        // already agree.
+        // Equal paths still need a direction: selecting the terminal makes
+        // Files follow its live cwd, while selecting Files detaches that
+        // tracking and makes the terminal adopt the tree's root.
         guard filesPath != nil || otherPath != nil else { return }
-        if let filesPath, let otherPath, filesPath == otherPath { return }
-
         let otherLabel = paneHeader(for: other)?.title ?? "pane"
-        let alert = NSAlert()
-        alert.messageText = "Sync folder between panes?"
-        alert.informativeText = """
-            Files: \(filesPath.map(abbreviatedPath) ?? "unknown")
-            \(otherLabel): \(otherPath.map(abbreviatedPath) ?? "unknown")
-            """
-        alert.addButton(withTitle: "Files → \(otherLabel)")
-        alert.addButton(withTitle: "\(otherLabel) → Files")
-        alert.addButton(withTitle: "Don't Sync")
-        switch alert.runModal() {
-        case .alertFirstButtonReturn:
-            guard let filesPath else { return }
-            applyPathToPane(other, path: filesPath)
-        case .alertSecondButtonReturn:
-            guard let otherPath else { return }
-            controller.navigateToConnectedPath(otherPath)
-        default:
-            return
+        var choices: [ProjectFolderSwitchChoice] = []
+        var actions: [() -> Bool] = []
+        if let filesPath {
+            choices.append(ProjectFolderSwitchChoice(
+                title: "Use Files", path: filesPath))
+            actions.append { [weak self, weak controller, weak other] in
+                guard let self, let controller, let other,
+                      self.applyPathToPane(other, path: filesPath) else {
+                    return false
+                }
+                // Files is authoritative, so it must no longer be following
+                // whichever terminal happened to be focused before linking.
+                controller.navigateToConnectedPath(filesPath)
+                return true
+            }
+        }
+        if let otherPath {
+            choices.append(ProjectFolderSwitchChoice(
+                title: "Use \(otherLabel)", path: otherPath))
+            actions.append { [weak self, weak controller, weak other] in
+                guard let self, let controller, let other else { return false }
+                if let terminal = other as? TerminalView,
+                   let session = self.sessions.first(where: {
+                       $0.view === terminal
+                   }) {
+                    controller.track(session: session)
+                } else {
+                    controller.navigateToConnectedPath(otherPath)
+                }
+                return true
+            }
+        }
+        guard !choices.isEmpty else { return }
+        showPairedProjectFolderSwitchPrompt(
+            first: files,
+            second: other,
+            choices: choices,
+            interfaceFontFamily: config.interfaceFontFace
+        ) { index in
+            guard actions.indices.contains(index) else { return false }
+            return actions[index]()
         }
     }
 
@@ -5146,6 +5179,20 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         return nil
     }
 
+    /// Scope-bound Chat MCP processes know their conversation identity even
+    /// when the model has never had to discover a Chat id. Resolve that
+    /// identity directly so plan updates stay a one-tool operation.
+    private func chatRecord(withAssistantScopeID scopeID: String) -> UtilityPanelRecord? {
+        for records in utilityPanels.values {
+            if let record = records.first(where: {
+                $0.kind == .chat && $0.assistant?.ownsAssistantScopeID(scopeID) == true
+            }) {
+                return record
+            }
+        }
+        return nil
+    }
+
     private func removeUtilityRecord(_ record: UtilityPanelRecord, windowKey id: ObjectIdentifier) {
         utilityPanels[id]?.removeAll { $0 === record }
         if utilityPanels[id]?.isEmpty == true { utilityPanels.removeValue(forKey: id) }
@@ -5556,6 +5603,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         if filesConnection(source, target) != nil { return "files-sync" }
         if browserConnection(source, target) != nil { return "browser-tool" }
         return nil
+    }
+
+    func applyConnectionSideEffectsForTesting(
+        source: NSView, target: NSView
+    ) {
+        applyConnectionSideEffects(source: source, target: target)
     }
 
     func collaborationContextForTesting(
@@ -7031,6 +7084,29 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         return state
     }
 
+    private func chatTodoState(
+        _ record: UtilityPanelRecord,
+        threadID: String?,
+        todos: [ChatTodo]
+    ) -> [String: Any] {
+        let resolvedThreadID = threadID
+            ?? record.assistant?.controlState().activeThreadID
+            ?? ""
+        return [
+            "chatId": record.ledgerID,
+            "threadId": resolvedThreadID,
+            "todos": todos.map { todo -> [String: Any] in
+                var value: [String: Any] = [
+                    "id": todo.id,
+                    "content": todo.text,
+                    "status": todo.status.canonicalValue,
+                ]
+                value["assignee"] = todo.assignee ?? NSNull()
+                return value
+            },
+        ]
+    }
+
     private enum ChatConfigurationResult {
         case success(AppConfig)
         case failure(String)
@@ -8252,6 +8328,115 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                     arguments, operation: chatOperation,
                     handler: handleChatControl),
                 changed: !["chat.list", "chat.snapshot"].contains(operation))
+        case "chat.todos_get", "chat.todos_set", "chat.todo_update":
+            let explicitChatID = requiredHandle(["chatId", "chat"])
+            let scopeID = requiredHandle(["_assistantScopeId"])
+            let explicitThreadID = requiredHandle(["threadId", "thread"])
+            let scopedThreadID = scopeID.flatMap {
+                $0.split(separator: "#", maxSplits: 1).first.map(String.init)
+            }
+            let threadID = explicitThreadID ?? scopedThreadID
+            return onMain { () -> CanonicalActionExecution in
+                let record: UtilityPanelRecord?
+                if let explicitChatID {
+                    record = self.chatRecord(withID: explicitChatID)
+                } else {
+                    record = scopeID.flatMap(self.chatRecord(withAssistantScopeID:))
+                }
+                guard let record, let assistant = record.assistant else {
+                    if let explicitChatID {
+                        return self.canonicalResourceNotFound("chat", id: explicitChatID)
+                    }
+                    return (nil, self.canonicalError(
+                        code: "CHAT_SCOPE_NOT_FOUND", category: "state",
+                        message: "The calling agent is not bound to a live Chat.",
+                        field: "chatId",
+                        remediation: "Run this from an Infinitty Chat or pass chatId explicitly."), false)
+                }
+
+                switch operation {
+                case "chat.todos_get":
+                    guard let todos = assistant.todosFromControl(threadID: threadID) else {
+                        return self.canonicalResourceNotFound(
+                            "chat thread", id: threadID ?? "active")
+                    }
+                    return (self.chatTodoState(record, threadID: threadID, todos: todos), nil, false)
+
+                case "chat.todos_set":
+                    guard let rawTodos = arguments["todos"] as? [[String: Any]] else {
+                        return (nil, self.canonicalError(
+                            code: "INVALID_TODOS", category: "validation",
+                            message: "todos must be an array of todo objects.",
+                            field: "todos"), false)
+                    }
+                    var todos: [ChatTodo] = []
+                    todos.reserveCapacity(rawTodos.count)
+                    for (index, rawTodo) in rawTodos.enumerated() {
+                        guard let content = rawTodo["content"] as? String,
+                              !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                              let rawStatus = rawTodo["status"] as? String,
+                              let status = ChatTodo.Status(canonicalValue: rawStatus) else {
+                            return (nil, self.canonicalError(
+                                code: "INVALID_TODO", category: "validation",
+                                message: "Todo \(index) requires non-empty content and status pending, in_progress, or completed.",
+                                field: "todos"), false)
+                        }
+                        todos.append(ChatTodo(
+                            id: rawTodo["id"] as? String ?? "",
+                            text: content,
+                            status: status,
+                            assignee: rawTodo["assignee"] as? String))
+                    }
+                    let previous = assistant.todosFromControl(threadID: threadID) ?? []
+                    guard let saved = assistant.replaceTodosFromControl(
+                        todos, threadID: threadID) else {
+                        return self.canonicalResourceNotFound(
+                            "chat thread", id: threadID ?? "active")
+                    }
+                    return (
+                        self.chatTodoState(record, threadID: threadID, todos: saved),
+                        nil, saved != previous)
+
+                default:
+                    guard let rawStatus = arguments["status"] as? String,
+                          let status = ChatTodo.Status(canonicalValue: rawStatus) else {
+                        return (nil, self.canonicalError(
+                            code: "INVALID_TODO_STATUS", category: "validation",
+                            message: "status must be pending, in_progress, or completed.",
+                            field: "status"), false)
+                    }
+                    let update = assistant.updateTodosFromControl(
+                        threadID: threadID,
+                        todoID: arguments["todoId"] as? String,
+                        content: arguments["content"] as? String,
+                        index: arguments["index"] as? Int,
+                        all: arguments["all"] as? Bool == true,
+                        status: status)
+                    guard let update else {
+                        return self.canonicalResourceNotFound(
+                            "chat thread", id: threadID ?? "active")
+                    }
+                    let hasSelector = arguments["all"] as? Bool == true
+                        || arguments["todoId"] != nil
+                        || arguments["content"] != nil
+                        || arguments["index"] != nil
+                    guard hasSelector else {
+                        return (nil, self.canonicalError(
+                            code: "MISSING_TODO_SELECTOR", category: "validation",
+                            message: "todoId, content, index, or all:true is required.",
+                            field: "todoId"), false)
+                    }
+                    if !update.matched, arguments["all"] as? Bool != true {
+                        return (nil, self.canonicalError(
+                            code: "TODO_NOT_FOUND", category: "state",
+                            message: "No visible Chat todo matched the selector.",
+                            remediation: "Read chat.todos_get and retry with a current id, content, or index."), false)
+                    }
+                    return (
+                        self.chatTodoState(record, threadID: threadID, todos: update.todos),
+                        nil, update.changed)
+                }
+            } ?? (nil, canonicalTimeoutError(), false)
         case "chat.model_set", "chat.effort_set":
             guard let chatID = requiredHandle(["chatId", "chat"]) else {
                 return missing("chatId")
@@ -8519,6 +8704,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                     code: "INVALID_VISIBILITY", category: "validation",
                     message: "visibility must be shown, hidden, or toggle.",
                     field: "visibility"), false)
+        case "system.accessibility_audit":
+            return onMain {
+                MainActor.assumeIsolated {
+                    (AppAccessibilitySemantics.auditVisibleWindows().dictionary, nil, false)
+                }
+            } ?? (nil, canonicalTimeoutError(), false)
         case "system.settings_get":
             let requestedKeys = arguments["keys"] as? [String]
             return onMain { () -> CanonicalActionExecution in
@@ -8896,6 +9087,40 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                         field: "workspace"), false)
                 }
             }
+        case "chat.todos_get", "chat.todos_set", "chat.todo_update":
+            let chatID = string(["chatId", "chat"])
+            let scopeID = string(["_assistantScopeId"])
+            guard chatID != nil || scopeID != nil else { return missing("chatId") }
+            let record = onMain { () -> UtilityPanelRecord? in
+                if let chatID { return self.chatRecord(withID: chatID) }
+                return scopeID.flatMap(self.chatRecord(withAssistantScopeID:))
+            } ?? nil
+            guard let record, let assistant = record.assistant else {
+                return canonicalResourceNotFound("chat", id: chatID ?? scopeID ?? "current")
+            }
+            let threadID = string(["threadId", "thread"])
+                ?? scopeID?.split(separator: "#", maxSplits: 1).first.map(String.init)
+            guard onMain({ assistant.todosFromControl(threadID: threadID) != nil }) == true else {
+                return canonicalResourceNotFound("chat thread", id: threadID ?? "active")
+            }
+            if operation == "chat.todos_set", arguments["todos"] == nil {
+                return missing("todos")
+            }
+            if operation == "chat.todo_update" {
+                guard let status = arguments["status"] as? String,
+                      ChatTodo.Status(canonicalValue: status) != nil else {
+                    return missing("status")
+                }
+                guard arguments["all"] as? Bool == true
+                        || arguments["todoId"] != nil
+                        || arguments["content"] != nil
+                        || arguments["index"] != nil else {
+                    return (nil, canonicalError(
+                        code: "MISSING_TODO_SELECTOR", category: "validation",
+                        message: "todoId, content, index, or all:true is required.",
+                        field: "todoId"), false)
+                }
+            }
         case "chat.snapshot", "chat.submit", "chat.new_thread", "chat.focus",
              "chat.close", "chat.cancel", "chat.select_thread", "chat.rename",
              "chat.workspace_set", "chat.provider_set", "chat.model_set",
@@ -8996,6 +9221,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
                     message: "shape and at least two normalized points are required."), false)
             }
         case "presence.annotation_clear": break
+        case "system.accessibility_audit": break
         case "system.settings_get":
             if let keys = arguments["keys"] as? [String] {
                 let known = Set(canonicalSettingsSnapshot().keys)
@@ -9693,7 +9919,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             "chat.list", "chat.snapshot", "chat.create", "chat.submit",
             "chat.new_thread", "chat.focus", "chat.close", "chat.cancel",
             "chat.select_thread", "chat.rename", "chat.workspace_set",
-            "chat.model_set", "chat.effort_set",
+            "chat.model_set", "chat.effort_set", "chat.todos_get",
+            "chat.todos_set", "chat.todo_update",
             "channel.snapshot", "channel.audit_query", "channel.audit_verify",
             "channel.context", "channel.register", "channel.unregister",
             "channel.link", "channel.role_assign", "channel.post",
@@ -9709,6 +9936,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             "presence.activity_show",
             "system.settings_open", "system.about_open", "system.permission_open",
             "system.permission_status", "system.permission_request",
+            "system.accessibility_audit",
             "system.config_reload", "system.voice_set", "system.updates_check",
             "system.app_quit", "system.settings_get", "system.settings_set",
             "system.pet_list", "system.pet_select", "system.pet_visibility_set",
@@ -10930,6 +11158,9 @@ final class VoiceHub: ObservableObject {
         elementDetector = detector
         toolHandler.elementDetector = detector
         toolHandler.agentStore = agentStore
+        agentStore.onCompletion = { [weak controller] item in
+            controller?.reportAgentCompletion(item)
+        }
         toolHandler.computerUse.visionAPIKey = VoiceSettingsStore.shared.openAIKey
             .nilIfBlank ?? ProcessInfo.processInfo.environment["OPENAI_API_KEY"]
         toolHandler.computerUse.visionModel = UserDefaults.standard.string(
@@ -10949,6 +11180,16 @@ final class VoiceHub: ObservableObject {
                 throw VoiceAgentDockError.actionUnavailable("start")
             }
             return try delegate.voiceStartAgent(request)
+        }
+        toolHandler.onListAgents = { [weak delegate] in
+            delegate?.voiceAgentSummary()
+                ?? "No agents are parked or seated in Chat."
+        }
+        toolHandler.onMessageAgent = { [weak delegate] agent, message in
+            guard let delegate else {
+                throw VoiceAgentDockError.actionUnavailable("message")
+            }
+            return try delegate.voiceMessageAgent(agent: agent, message: message)
         }
         toolHandler.onOpenURL = { [weak delegate] url in
             guard let delegate else { return "Infinitty is unavailable" }
@@ -11098,6 +11339,39 @@ extension AppDelegate {
         }
     }
 
+    @MainActor
+    func voiceAgentSummary() -> String {
+        var sections: [String] = []
+        let store = VoiceHub.shared.agentStore
+        if !store.items.isEmpty {
+            sections.append("Parked agents:\n\(store.summary())")
+        }
+        let chatLines = utilityPanels.values.flatMap { records in
+            records.compactMap { record -> String? in
+                guard record.kind == .chat, let assistant = record.assistant else { return nil }
+                let roster = assistant.agentRosterSummaryFromControl()
+                guard !roster.isEmpty else { return nil }
+                return "\(record.ledgerID): " + roster.joined(separator: ", ")
+            }
+        }
+        if !chatLines.isEmpty {
+            sections.append("Agents already in Chat:\n" + chatLines.joined(separator: "\n"))
+        }
+        return sections.isEmpty
+            ? "No agents are parked or seated in Chat."
+            : sections.joined(separator: "\n")
+    }
+
+    @MainActor
+    func voiceMessageAgent(agent: String, message: String) throws -> String {
+        let id = try voiceStartAgent(VoiceAgentStartRequest(arguments: [
+            "agent": agent,
+            "work": message,
+            "destination": "shared_chat",
+        ]))
+        return "Adopted, parked, and sent the follow-up to \(agent) [\(id.uuidString.prefix(8))]."
+    }
+
     /// Keep the common spoken thread live inside every Chat that voice has
     /// launched into. PetAssistant de-duplicates turns by thread and id.
     @MainActor
@@ -11166,6 +11440,15 @@ extension AppDelegate {
             if let id = hub.voiceWorkroomChatID,
                let existing = chatRecord(withID: id) {
                 record = existing
+            } else if let existing = voicePreferredChatRecord(in: window) {
+                record = existing
+                guard let assistant = existing.assistant else {
+                    throw VoiceAgentDockError.actionUnavailable(
+                        "reach the current Chat pane")
+                }
+                hub.setVoiceWorkroom(
+                    chatID: existing.ledgerID,
+                    threadID: assistant.controlState().activeThreadID)
             } else {
                 guard let created = openUtilityPanel(
                     .chat, in: window, forceNewInstance: true,
@@ -11196,7 +11479,7 @@ extension AppDelegate {
         if let cwd { assistant.setWorkspaceDirectory(cwd) }
         assistant.mergeVoiceConversation(hub.controller.transcript)
         let agentThreadID = assistant.controlState().activeThreadID
-        let configured = try assistant.addAgentFromControl(
+        let configured = try assistant.addOrReuseAgentFromControl(
             query: request.agent, alias: request.name, effort: request.effort)
         hub.registerVoiceChat(chatID: record.ledgerID, threadID: agentThreadID)
 
@@ -11245,6 +11528,18 @@ extension AppDelegate {
                 caption: "\(configured.displayName) is working in Chat")
         }
         return itemID
+    }
+
+    @MainActor
+    private func voicePreferredChatRecord(in window: NSWindow) -> UtilityPanelRecord? {
+        if let focusedView = window.firstResponder as? NSView,
+           let focused = utilityRecords(in: window).last(where: { record in
+               record.kind == .chat
+                   && (focusedView === record.pane || focusedView.isDescendant(of: record.pane))
+           }) {
+            return focused
+        }
+        return utilityRecord(.chat, in: window)
     }
 
     @MainActor

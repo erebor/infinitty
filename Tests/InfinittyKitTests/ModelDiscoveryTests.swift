@@ -258,7 +258,10 @@ final class ModelDiscoveryTests: XCTestCase {
 
     func testCodexSeedCatalogNeverShowsConfiguredDefaultPlaceholder() {
         let models = ModelDiscovery.staticModels(for: .codex)
-        XCTAssertTrue(models.contains { $0.id == "gpt-5.6-sol" && $0.isDefault })
+        XCTAssertTrue(models.contains {
+            $0.id == ModelDiscovery.codexFallbackModelID && $0.isDefault
+        })
+        XCTAssertEqual(ModelDiscovery.codexFallbackModelID, "gpt-5.6-luna")
         XCTAssertFalse(models.contains { $0.name.localizedCaseInsensitiveContains(
             "configured default") })
     }

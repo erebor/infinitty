@@ -2108,7 +2108,14 @@ private func canonicalCommandCall(
                     code: "MISSING_OPERATION",
                     message: "operation is required.")
             }
-            let actionArguments = raw["arguments"] as? [String: Any] ?? [:]
+            var actionArguments = raw["arguments"] as? [String: Any] ?? [:]
+            if domain == .chat,
+               ["chat.todos_get", "chat.todos_set", "chat.todo_update"].contains(operation),
+               actionArguments["chatId"] == nil,
+               actionArguments["chat"] == nil,
+               let assistantScopeID, !assistantScopeID.isEmpty {
+                actionArguments["_assistantScopeId"] = assistantScopeID
+            }
             actions = [
                 InfinittyCommandAction(
                     id: raw["actionId"] as? String ?? "action-1",
@@ -2127,7 +2134,11 @@ private func canonicalCommandCall(
         let request = InfinittyCommandRequest(
             domain: domain,
             requestId: requestID,
-            idempotencyKey: raw["idempotencyKey"] as? String,
+            idempotencyKey: (raw["idempotencyKey"] as? String) ?? (
+                actions.contains { action in
+                    InfinittyCommandOperationCatalog.operation(named: action.op)?
+                        .effects.readOnly == false
+                } ? "mcp:\(UUID().uuidString.lowercased())" : nil),
             preconditions: preconditions,
             execution: execution,
             actions: actions)
@@ -2202,10 +2213,7 @@ private func canonicalToolSchema(
             let thenProperties: [String: Any] = [
                 "arguments": foundationJSON(guide.argumentsJSONSchema),
             ]
-            let thenRequired = operation.effects.readOnly
-                ? [] : ["idempotencyKey"]
-            var then: [String: Any] = ["properties": thenProperties]
-            if !thenRequired.isEmpty { then["required"] = thenRequired }
+            let then: [String: Any] = ["properties": thenProperties]
             return [
                 "if": [
                     "properties": ["operation": ["const": operation.name]],
@@ -2224,7 +2232,7 @@ private func canonicalToolSchema(
         "idempotencyKey": [
             "type": "string",
             "minLength": 1,
-            "description": "Required for state-changing work. Reuse the same stable key when retrying the same intent.",
+            "description": "Optional. Omit for normal state-changing work so Infinitty generates a unique key. Supply one only when retrying the exact same payload.",
         ],
         "preconditions": [
             "type": "object",
@@ -2289,7 +2297,7 @@ private func canonicalToolSchema(
         ]
         return [
             "type": "object", "properties": properties,
-            "required": ["actions", "idempotencyKey"],
+            "required": ["actions"],
             "additionalProperties": false,
         ]
     }
@@ -2311,12 +2319,12 @@ private func canonicalToolSchema(
 
 let canonicalToolDescriptions: [InfinittyCommandDomain: String] = [
     .inspect: "Inspect live Infinitty capabilities and app, pane, terminal, browser, Chat, Channel, workspace, surface, or event state.",
-    .layout: "Create, focus, move, resize, zoom, select, rename, pin, minimize, or close Infinitty windows, tabs, panes, and Quick Terminal.",
+    .layout: "Open, create, focus, move, resize, zoom, select, rename, pin, minimize, or close Infinitty windows, tabs, and panes. Use pane.create with kind files for requests such as open or show the Files panel.",
     .terminal: "Send, run, cancel, or reset work in an Infinitty terminal pane.",
     .browser: "Open and control Infinitty browser panes, viewport, site access, and annotations.",
     .chat: "Create and control shared Infinitty Chat workrooms, agents, threads, models, and submissions.",
     .channel: "Read and mutate Infinitty collaboration Channels, roles, proposals, posts, and audit data.",
-    .workspace: "Control Files and Changes panes, project folders, Git state, files, diffs, and todos.",
+    .workspace: "Operate an existing Files or Changes pane: project folders, Git state, files, diffs, and todos. This tool does not create a Files panel; use infinitty_layout pane.create for that.",
     .surface: "Present, update, list, and close agent-owned Infinitty display surfaces.",
     .presence: "Move or remove the floating cursor, show captions/activity, and draw or clear annotations.",
     .system: "Open Infinitty settings and permission recovery, reload config, control voice, check updates, or quit.",
@@ -2346,13 +2354,16 @@ let canonicalTools: [Tool] = InfinittyCommandDomain.allCases.map { domain in
 /// externally launched MCP client.
 let mcpToolProfile = ProcessInfo.processInfo.environment["INFINITTY_MCP_PROFILE"]
     ?? "visible-terminal"
+let canonicalToolNames = Set(canonicalTools.map(\.name))
 func toolIsAvailableForProfile(_ tool: Tool) -> Bool {
     if tool.name == "infinitty_permission_prompt" {
         return assistantScopeID?.isEmpty == false
     }
+    if mcpToolProfile == "workspace-chat" {
+        return canonicalToolNames.contains(tool.name)
+    }
     return true
 }
-let canonicalToolNames = Set(canonicalTools.map(\.name))
 let availableTools = (
     canonicalTools + tools.filter { !canonicalToolNames.contains($0.name) }
 ).filter(toolIsAvailableForProfile)

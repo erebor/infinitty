@@ -152,12 +152,21 @@ for line in sys.stdin:
         XCTAssertTrue(chatArgs.contains(
             #"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}"#))
         XCTAssertTrue(chatArgs.contains {
-            $0.contains("Read Write Edit Glob Grep Bash BashOutput KillShell")
+            $0.contains("Read Write Edit Glob Grep Bash BashOutput KillShell TodoWrite")
                 && $0.contains(MCPConfiguration.claudePermissionPromptToolName)
         })
-        XCTAssertTrue(chatArgs.contains("WebFetch WebSearch Task TodoWrite"))
+        let chatAllowedTools = try XCTUnwrap(
+            value(after: "--allowedTools", in: chatArgs))
+        for tool in MCPConfiguration.claudeAppControlToolNames {
+            XCTAssertTrue(
+                chatAllowedTools.split(separator: " ").contains(Substring(tool)),
+                "workspace Chat omitted \(tool) from Claude's actual function allowlist")
+        }
+        XCTAssertTrue(chatArgs.contains("WebFetch WebSearch Task"))
+        XCTAssertFalse(
+            value(after: "--disallowedTools", in: chatArgs)?.contains("TodoWrite") == true)
         XCTAssertFalse(chatArgs.contains(
-            "Bash BashOutput KillShell WebFetch WebSearch Task TodoWrite"))
+            "Bash BashOutput KillShell WebFetch WebSearch Task"))
         XCTAssertEqual(
             value(after: "--permission-prompt-tool", in: chatArgs),
             MCPConfiguration.claudePermissionPromptToolName)
@@ -185,6 +194,13 @@ for line in sys.stdin:
             $0.contains("Read Write Edit Glob Grep")
                 && $0.contains(MCPConfiguration.claudePermissionPromptToolName)
         })
+        let terminalAllowedTools = try XCTUnwrap(
+            value(after: "--allowedTools", in: terminalArgs))
+        for tool in MCPConfiguration.claudeAppControlToolNames {
+            XCTAssertTrue(
+                terminalAllowedTools.split(separator: " ").contains(Substring(tool)),
+                "visible Terminal omitted \(tool) from Claude's actual function allowlist")
+        }
         XCTAssertTrue(terminalArgs.contains {
             $0.contains("Bash BashOutput KillShell")
         })

@@ -1,7 +1,7 @@
 import AppKit
 
 /// One item of an agent-published plan/todo list attached to a pane.
-struct PaneTodo: Equatable {
+struct PaneTodo: Equatable, Sendable {
     let text: String
     let done: Bool
     let active: Bool

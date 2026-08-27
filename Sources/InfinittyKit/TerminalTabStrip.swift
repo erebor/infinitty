@@ -81,11 +81,16 @@ final class TabCommandPaletteViewController: NSViewController,
         table.delegate = self
         table.target = self
         table.action = #selector(runSelected)
+        table.setAccessibilityLabel("Tab search results")
+        table.identifier = NSUserInterfaceItemIdentifier("tabs.search.results")
 
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.documentView = table
+        scroll.verticalScroller?.setAccessibilityLabel("Tab search results scrollbar")
+        scroll.verticalScroller?.identifier = NSUserInterfaceItemIdentifier(
+            "tabs.search.results.scrollbar")
         surface.addSubview(searchField)
         surface.addSubview(scroll)
         view = surface
