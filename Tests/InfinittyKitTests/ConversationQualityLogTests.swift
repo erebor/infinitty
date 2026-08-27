@@ -734,8 +734,22 @@ final class ConversationQualityLogTests: XCTestCase {
                 try FileManager.default.removeItem(at: url)
             })
         XCTAssertEqual(restarted.summary().eventCount, 2)
+        let tailEvent = ConversationQualityEvent(
+            timestamp: replacementDate.addingTimeInterval(1),
+            conversationID: "live", surface: "chat", kind: "message",
+            role: "You", text: "crash tail", tool: nil, toolPhase: nil,
+            toolSucceeded: nil, toolErrorCode: nil, argumentKeys: nil,
+            signals: [])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var tailData = try encoder.encode(tailEvent)
+        tailData.append(0x0A)
+        let tailHandle = try FileHandle(forWritingTo: segmentURL)
+        try tailHandle.seekToEnd()
+        try tailHandle.write(contentsOf: tailData)
+        try tailHandle.close()
         allowEvidenceRemoval = true
-        XCTAssertEqual(restarted.summary().eventCount, 2)
+        XCTAssertEqual(restarted.summary().eventCount, 3)
         XCTAssertEqual(restarted.legacyUnresolvedSegmentCount(), 0)
     }
 
@@ -909,6 +923,35 @@ final class ConversationQualityLogTests: XCTestCase {
         XCTAssertEqual(log.summary().eventCount, 2)
         let restarted = ConversationQualityLog(directoryURL: directory)
         XCTAssertEqual(restarted.summary().eventCount, 2)
+    }
+
+    func testMalformedInterveningAppendPreservesLocalAggregateAcrossRestart() {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var injected = false
+        let log = ConversationQualityLog(
+            directoryURL: directory,
+            beforeDataFileAppend: { url in
+                guard !injected else { return }
+                injected = true
+                guard let handle = try? FileHandle(forWritingTo: url) else {
+                    return
+                }
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: Data("partial".utf8))
+            })
+        log.recordMessage(
+            conversationID: "main", surface: "chat", role: "You",
+            text: "must remain aggregated",
+            timestamp: Date(timeIntervalSince1970: 1_800_000_000))
+        XCTAssertEqual(log.summary().eventCount, 1)
+        XCTAssertEqual(log.legacyUnresolvedSegmentCount(), 1)
+
+        let restarted = ConversationQualityLog(directoryURL: directory)
+        XCTAssertEqual(restarted.summary().eventCount, 1)
+        XCTAssertEqual(restarted.legacyUnresolvedSegmentCount(), 1)
     }
 
     func testConcurrentSelectionHonorsFileAndTotalRetentionCaps() throws {

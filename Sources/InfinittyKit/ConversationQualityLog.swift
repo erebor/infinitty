@@ -366,8 +366,12 @@ final class ConversationQualityLog: @unchecked Sendable {
                 try handle.write(contentsOf: data)
                 let finalOffset = Int(handle.offsetInFile)
                 if finalOffset > expectedOffset + data.count {
-                    replayEvents(
-                        in: url, from: replayOffset, through: finalOffset)
+                    if !replayEvents(
+                        in: url, from: replayOffset, through: finalOffset) {
+                        applyToAggregate(storedEvent)
+                        legacyUnresolvedSegments.insert(
+                            url.lastPathComponent)
+                    }
                 } else {
                     applyToAggregate(storedEvent)
                 }
@@ -489,19 +493,23 @@ final class ConversationQualityLog: @unchecked Sendable {
         }
     }
 
-    private func replayEvents(in url: URL, from offset: Int, through end: Int) {
+    private func replayEvents(
+        in url: URL, from offset: Int, through end: Int
+    ) -> Bool {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let data = try? Data(contentsOf: url) else { return }
+        guard let data = try? Data(contentsOf: url) else { return false }
         let lower = min(max(0, offset), data.count)
         let upper = min(max(lower, end), data.count)
-        guard lower < upper else { return }
-        for line in data.subdata(in: lower..<upper).split(separator: 0x0A) {
-            if let event = try? decoder.decode(
-                ConversationQualityEvent.self, from: Data(line)) {
-                applyToAggregate(event)
-            }
+        guard lower < upper else { return false }
+        let lines = data.subdata(in: lower..<upper).split(separator: 0x0A)
+        let events = lines.compactMap {
+            try? decoder.decode(
+                ConversationQualityEvent.self, from: Data($0))
         }
+        guard !events.isEmpty, events.count == lines.count else { return false }
+        events.forEach(applyToAggregate)
+        return true
     }
 
     private func logURL(for date: Date, anticipatedBytes: Int) -> URL {
@@ -870,11 +878,25 @@ final class ConversationQualityLog: @unchecked Sendable {
                 legacyCheckpointedReplacementIdentities.removeValue(
                     forKey: name)
             }
-            if fileIdentity(at: url) == checkpointedIdentity,
-               processedBytes[name] == size {
-                legacyUnresolvedSegments.remove(name)
+            guard fileIdentity(at: url) == checkpointedIdentity,
+                  let checkpointedOffset = processedBytes[name] else {
+                legacyUnresolvedSegments.insert(name)
+                processedBytes[name] = size
                 return
             }
+            guard size >= checkpointedOffset else {
+                legacyUnresolvedSegments.insert(name)
+                processedBytes[name] = size
+                return
+            }
+            guard replacementSuffixIsDecodable(
+                at: url, from: checkpointedOffset, through: size) else {
+                legacyUnresolvedSegments.insert(name)
+                processedBytes[name] = size
+                return
+            }
+            legacyUnresolvedSegments.remove(name)
+            return
         }
         if !isInitialRecovery {
             if let currentIdentity = fileIdentity(at: url),
@@ -908,6 +930,23 @@ final class ConversationQualityLog: @unchecked Sendable {
         } else {
             legacyUnresolvedSegments.insert(name)
             processedBytes[name] = size
+        }
+    }
+
+    private func replacementSuffixIsDecodable(
+        at url: URL, from offset: Int, through end: Int
+    ) -> Bool {
+        guard offset < end else { return true }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let data = try? readData(url) else { return false }
+        let lower = min(max(0, offset), data.count)
+        let upper = min(max(lower, end), data.count)
+        guard upper == end else { return false }
+        let lines = data.subdata(in: lower..<upper).split(separator: 0x0A)
+        return !lines.isEmpty && lines.allSatisfy {
+            (try? decoder.decode(
+                ConversationQualityEvent.self, from: Data($0))) != nil
         }
     }
 
@@ -975,11 +1014,15 @@ final class ConversationQualityLog: @unchecked Sendable {
         var unresolvedTotal = pendingEvidenceBytes + zip(files, sizes).reduce(0) {
             result, entry in
             legacyUnresolvedSegments.contains(entry.0.lastPathComponent)
+                && legacyCheckpointedReplacementIdentities[
+                    entry.0.lastPathComponent] == nil
                 ? result + entry.1 : result
         }
         while unresolvedTotal > unresolvedBudget,
               let expiredIndex = files.firstIndex(where: {
                 legacyUnresolvedSegments.contains($0.lastPathComponent)
+                    && legacyCheckpointedReplacementIdentities[
+                        $0.lastPathComponent] == nil
               }) {
             let expired = files[expiredIndex]
             guard let discardID = discardLegacyEvidence(at: expired) else { break }
