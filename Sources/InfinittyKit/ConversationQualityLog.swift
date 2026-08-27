@@ -346,31 +346,64 @@ final class ConversationQualityLog: @unchecked Sendable {
                 encoder.dateEncodingStrategy = .iso8601
                 var storedEvent = event
                 var data = try encoder.encode(storedEvent)
-                if data.count + 1 > maximumFileBytes {
+                if data.count + 2 > maximumFileBytes {
                     storedEvent = compactStorageEvent(from: event)
                     data = try encoder.encode(storedEvent)
                 }
-                guard data.count + 1 <= maximumFileBytes else { return }
+                guard data.count + 2 <= maximumFileBytes else { return }
+                data.insert(0x0A, at: data.startIndex)
                 data.append(0x0A)
-                let url = logURL(
+                var url = logURL(
                     for: event.timestamp, anticipatedBytes: data.count)
                 beforeDataFileOpen?(url)
-                let opened = try openLogFile(at: url)
+                var opened = try openLogFile(at: url)
                 if let identity = opened.createdIdentity {
                     processCreatedFileIdentities[
                         url.lastPathComponent] = identity
                 }
-                let handle = opened.handle
+                var handle = opened.handle
                 defer { try? handle.close() }
                 try handle.seekToEnd()
-                let expectedOffset = Int(handle.offsetInFile)
-                let replayOffset = min(
+                var expectedOffset = Int(handle.offsetInFile)
+                var replayOffset = min(
                     processedBytes[url.lastPathComponent] ?? expectedOffset,
                     expectedOffset)
                 beforeDataFileAppend?(url)
                 try handle.seekToEnd()
-                let repairedRecordBoundary = try ensureRecordBoundary(
-                    on: handle)
+                let observedOffset = Int(handle.offsetInFile)
+                if observedOffset + data.count > maximumFileBytes {
+                    if observedOffset > expectedOffset {
+                        if let replay = scanEvents(
+                            in: url, from: replayOffset,
+                            through: observedOffset) {
+                            replay.events.forEach(applyToAggregate)
+                            if replay.hasDamage {
+                                legacyUnresolvedSegments.insert(
+                                    url.lastPathComponent)
+                            }
+                        } else {
+                            legacyUnresolvedSegments.insert(
+                                url.lastPathComponent)
+                        }
+                        processedBytes[url.lastPathComponent] = observedOffset
+                    }
+                    try handle.close()
+                    url = logURL(
+                        for: event.timestamp, anticipatedBytes: data.count)
+                    beforeDataFileOpen?(url)
+                    opened = try openLogFile(at: url)
+                    if let identity = opened.createdIdentity {
+                        processCreatedFileIdentities[
+                            url.lastPathComponent] = identity
+                    }
+                    handle = opened.handle
+                    try handle.seekToEnd()
+                    expectedOffset = Int(handle.offsetInFile)
+                    replayOffset = min(
+                        processedBytes[url.lastPathComponent]
+                            ?? expectedOffset,
+                        expectedOffset)
+                }
                 try handle.write(contentsOf: data)
                 let finalOffset = Int(handle.offsetInFile)
                 if finalOffset > expectedOffset + data.count {
@@ -393,9 +426,6 @@ final class ConversationQualityLog: @unchecked Sendable {
                     }
                 } else {
                     applyToAggregate(storedEvent)
-                }
-                if repairedRecordBoundary {
-                    legacyUnresolvedSegments.insert(url.lastPathComponent)
                 }
                 processedBytes[url.lastPathComponent] = finalOffset
                 if let identity = processCreatedFileIdentities[
@@ -535,8 +565,11 @@ final class ConversationQualityLog: @unchecked Sendable {
         var lineStart = data.startIndex
         while let newline = data[lineStart...].firstIndex(of: 0x0A) {
             let line = data[lineStart..<newline]
-            if !line.isEmpty,
-               let event = try? decoder.decode(
+            if line.isEmpty {
+                lineStart = data.index(after: newline)
+                continue
+            }
+            if let event = try? decoder.decode(
                 ConversationQualityEvent.self, from: Data(line)) {
                 events.append(event)
             } else {
@@ -547,26 +580,6 @@ final class ConversationQualityLog: @unchecked Sendable {
         if lineStart != data.endIndex { hasDamage = true }
         return ConversationQualityRecordScan(
             events: events, hasDamage: hasDamage)
-    }
-
-    /// O_APPEND protects concurrent writers, but another process can leave an
-    /// unterminated fragment between our seek and write. Separating that
-    /// fragment keeps the local JSON event independently recoverable if the
-    /// checkpoint write subsequently fails or the process crashes.
-    private func ensureRecordBoundary(on handle: FileHandle) throws -> Bool {
-        let offset = Int(handle.offsetInFile)
-        guard offset > 0 else { return false }
-        var byte: UInt8 = 0
-        let count = withUnsafeMutableBytes(of: &byte) { buffer in
-            pread(
-                handle.fileDescriptor, buffer.baseAddress, 1,
-                off_t(offset - 1))
-        }
-        guard count == 1, byte == 0x0A else {
-            try handle.write(contentsOf: Data([0x0A]))
-            return true
-        }
-        return false
     }
 
     private func logURL(for date: Date, anticipatedBytes: Int) -> URL {
@@ -1126,7 +1139,7 @@ final class ConversationQualityLog: @unchecked Sendable {
     private func openLogFile(
         at url: URL
     ) throws -> (handle: FileHandle, createdIdentity: String?) {
-        let flags = O_RDWR | O_APPEND | O_CLOEXEC | O_NOFOLLOW
+        let flags = O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW
         var descriptor = Darwin.open(
             url.path, flags | O_CREAT | O_EXCL, mode_t(0o600))
         let created = descriptor >= 0

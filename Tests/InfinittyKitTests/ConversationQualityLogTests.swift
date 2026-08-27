@@ -822,7 +822,7 @@ final class ConversationQualityLogTests: XCTestCase {
 
         let restarted = ConversationQualityLog(
             directoryURL: directory, maximumFileBytes: 1_024,
-            maximumTotalBytes: 1_024, removeData: keepEvidence)
+            maximumTotalBytes: 4_096)
         XCTAssertEqual(restarted.summary().eventCount, 2)
         XCTAssertEqual(restarted.legacyUnresolvedSegmentCount(), 1)
     }
@@ -1143,6 +1143,53 @@ final class ConversationQualityLogTests: XCTestCase {
         XCTAssertEqual(
             ConversationQualityLog(directoryURL: directory).summary().eventCount,
             1)
+    }
+
+    func testPostSelectionGrowthRotatesBeforeWritingTheFramedLocalRecord() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var appendNumber = 0
+        let log = ConversationQualityLog(
+            directoryURL: directory, maximumFileBytes: 1_024,
+            maximumTotalBytes: 4_096,
+            beforeDataFileAppend: { url in
+                appendNumber += 1
+                guard appendNumber == 2,
+                      let size = try? url.resourceValues(
+                        forKeys: [.fileSizeKey]).fileSize else { return }
+                let growth = max(1, 1_024 - size - 50)
+                guard let handle = try? FileHandle(forWritingTo: url) else {
+                    return
+                }
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: Data(repeating: 0x78, count: growth))
+            })
+        let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
+        log.recordMessage(
+            conversationID: "main", surface: "chat", role: "You",
+            text: "first", timestamp: timestamp)
+        XCTAssertEqual(log.summary().eventCount, 1)
+        log.recordMessage(
+            conversationID: "main", surface: "chat", role: "You",
+            text: "must rotate", timestamp: timestamp)
+        XCTAssertEqual(log.summary().eventCount, 2)
+
+        let files = try FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.fileSizeKey]).filter {
+                $0.pathExtension == "jsonl"
+            }
+        XCTAssertEqual(files.count, 2)
+        let sizes = try files.map {
+            try $0.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        }
+        XCTAssertTrue(sizes.allSatisfy { $0 <= 1_024 })
+        XCTAssertEqual(
+            ConversationQualityLog(
+                directoryURL: directory, maximumFileBytes: 1_024,
+                maximumTotalBytes: 4_096).summary().eventCount,
+            2)
     }
 
     func testConcurrentSelectionHonorsFileAndTotalRetentionCaps() throws {
