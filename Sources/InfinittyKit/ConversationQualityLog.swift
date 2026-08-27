@@ -524,10 +524,7 @@ final class ConversationQualityLog: @unchecked Sendable {
         guard !aggregateLoaded else { return }
         aggregateLoaded = true
         isInitialRecovery = !hasCompletedInitialRecovery
-        defer {
-            isInitialRecovery = false
-            hasCompletedInitialRecovery = true
-        }
+        defer { isInitialRecovery = false }
         if let data = try? Data(contentsOf: summaryURL),
            let checkpoint = try? JSONDecoder().decode(
             ConversationQualityCheckpoint.self, from: data) {
@@ -554,6 +551,7 @@ final class ConversationQualityLog: @unchecked Sendable {
         guard persistCheckpoint() else { return }
         if enforceRetention(), !persistCheckpoint() { return }
         recoveryCheckpointReady = true
+        hasCompletedInitialRecovery = true
     }
 
     private func withDirectoryLock<T>(_ body: () throws -> T) throws -> T {

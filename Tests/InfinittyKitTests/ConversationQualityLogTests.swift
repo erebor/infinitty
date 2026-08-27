@@ -193,6 +193,62 @@ final class ConversationQualityLogTests: XCTestCase {
         XCTAssertLessThanOrEqual(rawBytes, 1_024)
     }
 
+    func testTransientInitialCheckpointFailureRetriesReplacementAsInitialRecovery() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        let name = "2026-08-27.jsonl"
+        let markerID = UUID().uuidString.lowercased()
+        let checkpoint: [String: Any] = [
+            "summary": [
+                "eventCount": 0, "messageCount": 0, "toolCallCount": 0,
+                "failedToolCallCount": 0, "signalCounts": [:],
+                "toolFailureCounts": [:],
+            ],
+            "processedBytes": [:],
+            "legacyUnresolvedSegments": [],
+            "legacyDiscardedSegmentCount": 0,
+            "legacyDiscardedSegmentIDs": [markerID],
+        ]
+        try JSONSerialization.data(withJSONObject: checkpoint).write(
+            to: directory.appendingPathComponent("quality-summary.json"))
+        let markerDirectory = directory.appendingPathComponent(
+            "LegacyDiscardMarkers", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: markerDirectory, withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: [
+            "originalName": name, "phase": "quarantined",
+        ]).write(to: markerDirectory.appendingPathComponent(
+            markerID + ".marker"))
+        let event = ConversationQualityEvent(
+            timestamp: Date(timeIntervalSince1970: 1_800_000_000),
+            conversationID: "replacement", surface: "chat", kind: "message",
+            role: "You", text: "retry me", tool: nil, toolPhase: nil,
+            toolSucceeded: nil, toolErrorCode: nil, argumentKeys: nil,
+            signals: [])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var eventData = try encoder.encode(event)
+        eventData.append(0x0A)
+        try eventData.write(to: directory.appendingPathComponent(name))
+
+        var shouldFail = true
+        let log = ConversationQualityLog(
+            directoryURL: directory,
+            persistData: { data, url in
+                if shouldFail {
+                    shouldFail = false
+                    throw CocoaError(.fileWriteNoPermission)
+                }
+                try data.write(to: url, options: .atomic)
+            })
+        XCTAssertEqual(log.summary().eventCount, 1)
+        XCTAssertEqual(log.legacyUnresolvedSegmentCount(), 0)
+        XCTAssertEqual(log.summary().eventCount, 1)
+    }
+
     func testNoOpRetentionDoesNotWriteASecondEventCheckpoint() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -226,9 +282,8 @@ final class ConversationQualityLogTests: XCTestCase {
         log.recordMessage(
             conversationID: "main", surface: "chat", role: "You",
             text: "one ordinary event")
-        wait(
-            for: [firstEventCheckpoint, redundantEventCheckpoint],
-            timeout: 0.25)
+        wait(for: [firstEventCheckpoint], timeout: 2)
+        wait(for: [redundantEventCheckpoint], timeout: 0.25)
         lock.lock()
         let finalWriteCount = eventCheckpointWrites
         lock.unlock()
