@@ -363,6 +363,8 @@ final class ConversationQualityLog: @unchecked Sendable {
                         for: event.timestamp, anticipatedBytes: data.count)
                     let existedBeforeOpenHook = fileManager.fileExists(
                         atPath: candidateURL.path)
+                    let identityBeforeOpenHook = existedBeforeOpenHook
+                        ? fileIdentity(at: candidateURL) : nil
                     beforeDataFileOpen?(candidateURL)
                     let opened = try openLogFile(at: candidateURL)
                     if let identity = opened.createdIdentity {
@@ -373,10 +375,15 @@ final class ConversationQualityLog: @unchecked Sendable {
                     try candidateHandle.seekToEnd()
                     let candidateExpectedOffset = Int(
                         candidateHandle.offsetInFile)
+                    let candidateWasReplaced = existedBeforeOpenHook
+                        && identityBeforeOpenHook != nil
+                        && opened.identity != nil
+                        && identityBeforeOpenHook != opened.identity
                     let candidateReplayOffset = min(
-                        processedBytes[candidateURL.lastPathComponent]
-                            ?? (existedBeforeOpenHook
-                                ? candidateExpectedOffset : 0),
+                        candidateWasReplaced ? 0
+                            : processedBytes[candidateURL.lastPathComponent]
+                                ?? (existedBeforeOpenHook
+                                    ? candidateExpectedOffset : 0),
                         candidateExpectedOffset)
                     if shouldInvokeAppendHook {
                         beforeDataFileAppend?(candidateURL)
@@ -1154,7 +1161,9 @@ final class ConversationQualityLog: @unchecked Sendable {
 
     private func openLogFile(
         at url: URL
-    ) throws -> (handle: FileHandle, createdIdentity: String?) {
+    ) throws -> (
+        handle: FileHandle, createdIdentity: String?, identity: String?
+    ) {
         let flags = O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW
         var descriptor = Darwin.open(
             url.path, flags | O_CREAT | O_EXCL, mode_t(0o600))
@@ -1167,9 +1176,11 @@ final class ConversationQualityLog: @unchecked Sendable {
         }
         let handle = FileHandle(
             fileDescriptor: descriptor, closeOnDealloc: true)
+        let identity = fileIdentity(fileDescriptor: descriptor)
         return (
             handle,
-            created ? fileIdentity(fileDescriptor: descriptor) : nil)
+            created ? identity : nil,
+            identity)
     }
 
     private func fileIdentity(fileDescriptor: Int32) -> String? {

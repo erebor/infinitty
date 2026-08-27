@@ -1177,6 +1177,41 @@ final class ConversationQualityLogTests: XCTestCase {
             2)
     }
 
+    func testSameSizeExistingFileReplacementBeforeOpenReplaysFromZero() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var openNumber = 0
+        let log = ConversationQualityLog(
+            directoryURL: directory,
+            beforeDataFileOpen: { url in
+                openNumber += 1
+                guard openNumber == 2,
+                      let original = try? Data(contentsOf: url),
+                      var replacement = String(
+                        data: original, encoding: .utf8) else { return }
+                replacement = replacement.replacingOccurrences(
+                    of: "\"text\":\"first\"",
+                    with: "\"text\":\"alien\"")
+                guard let replacementData = replacement.data(using: .utf8),
+                      replacementData.count == original.count else { return }
+                try? FileManager.default.removeItem(at: url)
+                try? replacementData.write(to: url)
+            })
+        let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
+        log.recordMessage(
+            conversationID: "main", surface: "chat", role: "You",
+            text: "first", timestamp: timestamp)
+        XCTAssertEqual(log.summary().eventCount, 1)
+        log.recordMessage(
+            conversationID: "main", surface: "chat", role: "You",
+            text: "local", timestamp: timestamp)
+        XCTAssertEqual(log.summary().eventCount, 3)
+        XCTAssertEqual(
+            ConversationQualityLog(directoryURL: directory).summary().eventCount,
+            3)
+    }
+
     func testMalformedInterveningAppendKeepsLocalEventAfterCheckpointFailure() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
