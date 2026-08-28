@@ -128,7 +128,7 @@ final class FloatingCursorToolHandler: NSObject {
     var result = try await computerUse.screenContext(
       question: question,
       scope: scope,
-      allowDisplayCloudAnalysis: scope != .activeWindow)
+      allowDisplayCloudAnalysis: false)
     if let selection = onGetContext?()?.selectedText?.trimmingCharacters(
       in: .whitespacesAndNewlines), !selection.isEmpty {
       result += "\n\nUser-selected content in Infinitty:\n\(selection.prefix(6_000))"
@@ -190,8 +190,12 @@ final class FloatingCursorToolHandler: NSObject {
     for capability in plan {
       _ = await access.request(capability)
     }
-    let statuses = requested.map { access.status($0).dictionary }
-    return try jsonString(["ok": true, "permissions": statuses])
+    let statuses = requested.map { access.status($0) }
+    let allGranted = statuses.allSatisfy(\.granted)
+    return try jsonString([
+      "ok": allGranted,
+      "permissions": statuses.map(\.dictionary),
+    ])
   }
 
   func permission_settings(_ args: [String: Any]) async throws -> String {
@@ -285,8 +289,6 @@ final class FloatingCursorToolHandler: NSObject {
     return try jsonString([
       "ok": true,
       "storage": "private_local",
-      "legacy_unresolved_segments": snapshot.legacyUnresolvedSegmentCount,
-      "legacy_discarded_segments": snapshot.legacyDiscardedSegmentCount,
       "events": summary.eventCount,
       "messages": summary.messageCount,
       "tool_calls": summary.toolCallCount,
@@ -311,7 +313,7 @@ final class FloatingCursorToolHandler: NSObject {
       return "Error: The floating cursor is disabled or the action was cancelled"
     }
     try Task.checkCancellation()
-    try computerUse.click(appKitPoint: point)
+    try await computerUse.click(appKitPoint: point)
     return "Clicked the requested screen location"
   }
 
@@ -319,7 +321,7 @@ final class FloatingCursorToolHandler: NSObject {
     guard let text = args["text"] as? String, !text.isEmpty else {
       return "Error: Text is required"
     }
-    try computerUse.typeText(text, submit: args["submit"] as? Bool ?? false)
+    try await computerUse.typeText(text, submit: args["submit"] as? Bool ?? false)
     return "Typed the requested text"
   }
 
@@ -327,13 +329,13 @@ final class FloatingCursorToolHandler: NSObject {
     guard let key = args["key"] as? String, !key.isEmpty else {
       return "Error: A key is required"
     }
-    try computerUse.pressKey(key, modifiers: args["modifiers"] as? [String] ?? [])
+    try await computerUse.pressKey(key, modifiers: args["modifiers"] as? [String] ?? [])
     return "Pressed \(key)"
   }
 
   func scroll(_ args: [String: Any]) async throws -> String {
     let direction = args["direction"] as? String ?? "down"
-    try computerUse.scroll(direction: direction, amount: args["amount"] as? Int ?? 4)
+    try await computerUse.scroll(direction: direction, amount: args["amount"] as? Int ?? 4)
     return "Scrolled \(direction)"
   }
 
@@ -373,8 +375,9 @@ final class FloatingCursorToolHandler: NSObject {
       return "Error: A path and complete file content are required"
     }
     let base = onGetContext?()?.currentDirectory.map(URL.init(fileURLWithPath:))
+    guard let base else { return "Error: No workspace folder is available" }
     let url = try VoiceFileOperations.createFile(
-      path: path, content: content, baseDirectory: base,
+      path: path, content: content, baseDirectory: base, workspaceRoot: base,
       overwrite: args["overwrite"] as? Bool ?? false)
     return "Created \(url.path)"
   }
@@ -498,13 +501,16 @@ final class FloatingCursorToolHandler: NSObject {
   func execute_command(_ args: [String: Any]) async throws -> String {
     let command = args["command"] as? String ?? ""
 
-    print("[VoiceTools] execute_command: \(command)")
-
     guard !command.isEmpty else {
       return "Error: Command required"
     }
-
-    onExecuteCommand?(command)
+    guard computerUse.confirmHID("run \(command)") else {
+      return "Error: The user declined to run that command"
+    }
+    guard let onExecuteCommand else {
+      return "Error: No terminal is available"
+    }
+    onExecuteCommand(command)
     return "Executing: \(command)"
   }
 
@@ -539,7 +545,7 @@ final class FloatingCursorToolHandler: NSObject {
       return "Error: The floating cursor is disabled or the action was cancelled"
     }
     try Task.checkCancellation()
-    try computerUse.click(resolved)
+    try await computerUse.click(resolved)
     return "Clicked \(resolved.label)"
   }
 

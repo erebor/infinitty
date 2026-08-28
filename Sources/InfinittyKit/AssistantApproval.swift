@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// The decisions Infinitty can return through a provider's native approval
@@ -236,6 +237,7 @@ final class AssistantApprovalBroker: @unchecked Sendable {
         let provider: String
         let kind: AssistantApprovalRequest.Kind
         let toolName: String
+        let inputDigest: String
     }
 
     private final class Pending: @unchecked Sendable {
@@ -298,7 +300,8 @@ final class AssistantApprovalBroker: @unchecked Sendable {
         lock.lock()
         if let modeDecision {
             immediateDecision = modeDecision
-        } else if let grantedDecision = sessionGrants[grant] {
+        } else if let grantedDecision = sessionGrants[grant],
+                  request.availableDecisions.contains(grantedDecision) {
             immediateDecision = grantedDecision
         } else if pendingByID[request.id] != nil {
             immediateDecision = .deny
@@ -449,7 +452,13 @@ final class AssistantApprovalBroker: @unchecked Sendable {
             scopeID: request.scopeID,
             provider: request.provider.lowercased(),
             kind: request.kind,
-            toolName: request.toolName)
+            toolName: request.toolName,
+            inputDigest: Self.digest(request.input))
+    }
+
+    static func digest(_ input: String?) -> String {
+        let bytes = Data((input ?? "").utf8)
+        return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
     }
 
     private final class BlockingDecision: @unchecked Sendable {

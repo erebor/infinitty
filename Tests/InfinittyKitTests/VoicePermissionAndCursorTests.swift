@@ -175,6 +175,7 @@ final class VoicePermissionAndCursorTests: XCTestCase {
         let json = try XCTUnwrap(
             JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
         XCTAssertEqual(order, [.camera, .microphone, .screenRecording])
+        XCTAssertEqual(json["ok"] as? Bool, false)
         XCTAssertEqual(
             (json["permissions"] as? [[String: Any]])?.count,
             VoicePermissionCapability.allCases.count)

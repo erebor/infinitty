@@ -14,6 +14,7 @@ final class Updater {
         let notes: String
         let pageURL: URL
         let tarballURL: URL?      // the -macos.tar.gz asset
+        let sha256URL: URL?       // the published .sha256 next to that asset
     }
 
     /// Current app version from the bundle (nil when run as a bare binary).
@@ -64,15 +65,23 @@ final class Updater {
             let notes = (json["body"] as? String) ?? ""
             let page = URL(string: (json["html_url"] as? String) ?? "https://github.com/\(Updater.repo)/releases")!
             var tarball: URL?
+            var sha256: URL?
             if let assets = json["assets"] as? [[String: Any]] {
                 for a in assets {
-                    if let name = a["name"] as? String, name.hasSuffix("-macos.tar.gz"),
-                       let u = a["browser_download_url"] as? String {
-                        tarball = URL(string: u)
+                    guard let name = a["name"] as? String,
+                          let u = a["browser_download_url"] as? String,
+                          let url = URL(string: u),
+                          UpdaterIntegrity.isTrustedDownloadURL(url) else { continue }
+                    if name.hasSuffix("-macos.tar.gz") {
+                        tarball = url
+                    } else if name.hasSuffix("-macos.tar.gz.sha256") {
+                        sha256 = url
                     }
                 }
             }
-            let rel = Release(version: version, tag: tag, notes: notes, pageURL: page, tarballURL: tarball)
+            let rel = Release(
+                version: version, tag: tag, notes: notes, pageURL: page,
+                tarballURL: tarball, sha256URL: sha256)
             DispatchQueue.main.async { done(rel) }
         }.resume()
     }
@@ -201,6 +210,10 @@ final class Updater {
         progress.layout()
         window.makeKeyAndOrderFront(nil)
 
+        guard UpdaterIntegrity.isTrustedDownloadURL(tarball) else {
+            NSWorkspace.shared.open(release.pageURL)
+            return
+        }
         session.downloadTask(with: tarball) { [weak self] tmp, _, error in
             DispatchQueue.main.async {
                 window.orderOut(nil)
@@ -208,9 +221,25 @@ final class Updater {
                     self?.alertText("Download failed", "Could not download the update. Try again later.")
                     return
                 }
-                self.swapAndRelaunch(downloadedTarball: tmp, appURL: appURL)
+                self.verifyAndSwap(downloadedTarball: tmp, release: release, appURL: appURL)
             }
         }.resume()
+    }
+
+    private func verifyAndSwap(downloadedTarball tmp: URL, release: Release, appURL: URL) {
+        guard let shaURL = release.sha256URL,
+              UpdaterIntegrity.isTrustedDownloadURL(shaURL) else {
+            alertText("Update refused", "The release is missing a SHA-256 digest.")
+            return
+        }
+        guard let digestText = try? String(contentsOf: shaURL, encoding: .utf8),
+              let expected = UpdaterIntegrity.parseSHA256File(digestText),
+              let archive = try? Data(contentsOf: tmp),
+              UpdaterIntegrity.sha256Hex(of: archive) == expected else {
+            alertText("Update refused", "The download did not match the published SHA-256 digest.")
+            return
+        }
+        swapAndRelaunch(downloadedTarball: tmp, appURL: appURL)
     }
 
     /// Extract the new .app and hand off to a detached script that waits for
@@ -235,11 +264,13 @@ final class Updater {
         tar -xzf update.tar.gz -C extracted
         NEWAPP=$(find extracted -maxdepth 3 -name Infinitty.app -type d | head -1)
         [ -n "$NEWAPP" ] || exit 1
+        codesign --verify --deep --strict "$NEWAPP"
+        TEAM=$(codesign -dv --verbose=4 "$NEWAPP" 2>&1 | awk -F= '/^TeamIdentifier/{print $2}')
+        [ "$TEAM" = "\(UpdaterIntegrity.expectedTeamID)" ] || exit 1
         # wait for the running app to quit (max ~30s)
         for i in $(seq 1 300); do kill -0 \(pid) 2>/dev/null || break; sleep 0.1; done
         rm -rf "\(appURL.path)"
         ditto "$NEWAPP" "\(appURL.path)"
-        xattr -dr com.apple.quarantine "\(appURL.path)" 2>/dev/null || true
         open "\(appURL.path)"
         rm -rf "\(work.path)"
         """

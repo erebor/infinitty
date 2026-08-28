@@ -5,6 +5,7 @@ enum PaneLog {
     private static let queue = DispatchQueue(label: "infinitty.pane-log")
 
     static func log(_ message: String) {
+        guard ProcessInfo.processInfo.environment["INFINITTY_DEBUG_LOG"] == "1" else { return }
         let line = "[\(ProcessInfo.processInfo.systemUptime)] \(message)\n"
         queue.async {
             guard let data = line.data(using: .utf8) else { return }
@@ -1581,10 +1582,27 @@ final class PaneHeaderView: NSView {
         onFocus?()
         if event.clickCount >= 2 {
             let point = convert(event.locationInWindow, from: nil)
-            if titleLabel.frame.insetBy(dx: -5, dy: -4).contains(point) {
+            let titleWidth = min(
+                titleLabel.frame.width,
+                max(8, ceil(titleLabel.stringValue.size(withAttributes: [
+                    .font: titleLabel.font as Any,
+                ]).width) + 4))
+            let titleHit = NSRect(
+                x: titleLabel.frame.minX, y: titleLabel.frame.minY,
+                width: titleWidth, height: titleLabel.frame.height)
+            if titleHit.contains(point) {
                 beginRename()
                 return
             }
+            let controlAreas = [
+                iconHoverRect,
+                splitRightButton.frame,
+                splitDownButton.frame,
+                todoButton.frame,
+                channelConnector.frame,
+                channelBadge.frame,
+            ]
+            if controlAreas.contains(where: { $0.contains(point) }) { return }
             onToggleZoom?()
             return
         }

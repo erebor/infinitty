@@ -109,6 +109,7 @@ enum AudioInputDeviceCatalog {
 @MainActor
 final class VoiceSettingsStore: ObservableObject {
   static let shared = VoiceSettingsStore()
+  private let secrets: InfinittySecretStore
 
   enum Key {
     static let provider = "VoiceProvider"
@@ -141,8 +142,12 @@ final class VoiceSettingsStore: ObservableObject {
 
   private let defaults: UserDefaults
 
-  init(defaults: UserDefaults = .standard) {
+  init(
+    defaults: UserDefaults = .standard,
+    secrets: InfinittySecretStore = InfinittyKeychainStore()
+  ) {
     self.defaults = defaults
+    self.secrets = secrets
   }
 
   var provider: VoiceProvider {
@@ -163,13 +168,13 @@ final class VoiceSettingsStore: ObservableObject {
   }
 
   var openAIKey: String {
-    get { defaults.string(forKey: Key.openAIKey) ?? "" }
-    set { set(newValue, forKey: Key.openAIKey) }
+    get { secret(Key.openAIKey) }
+    set { setSecret(newValue, account: Key.openAIKey) }
   }
 
   var xaiKey: String {
-    get { defaults.string(forKey: Key.xaiKey) ?? "" }
-    set { set(newValue, forKey: Key.xaiKey) }
+    get { secret(Key.xaiKey) }
+    set { setSecret(newValue, account: Key.xaiKey) }
   }
 
   var openAIModel: String {
@@ -237,6 +242,23 @@ final class VoiceSettingsStore: ObservableObject {
     } else {
       defaults.set(trimmed, forKey: key)
     }
+  }
+
+  private func secret(_ account: String) -> String {
+    if let stored = secrets.get(account), !stored.isEmpty { return stored }
+    if let legacy = defaults.string(forKey: account), !legacy.isEmpty {
+      secrets.set(legacy, account: account)
+      defaults.removeObject(forKey: account)
+      return legacy
+    }
+    return ""
+  }
+
+  private func setSecret(_ value: String, account: String) {
+    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    secrets.set(trimmed.isEmpty ? nil : trimmed, account: account)
+    defaults.removeObject(forKey: account)
+    publishLater()
   }
 }
 

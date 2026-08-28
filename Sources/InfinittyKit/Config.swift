@@ -388,6 +388,11 @@ struct AppConfig: Equatable {
         if paddingX != nil || paddingY != nil {
             margin = max(paddingX ?? 0, paddingY ?? 0)
         }
+        if (aiKey == nil || aiKey?.isEmpty == true),
+           ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+           let stored = InfinittyKeychainStore().get("ai-key"), !stored.isEmpty {
+            aiKey = stored
+        }
     }
 
     private static func parseBool(_ value: String) -> Bool {
@@ -505,7 +510,6 @@ struct AppConfig: Equatable {
         if hints { out += "hints = true\n" }
         if let v = hintCommand, !v.isEmpty { out += "hint-command = \(v)\n" }
         if let v = aiBaseURL, !v.isEmpty { out += "ai-base-url = \(v)\n" }
-        if let v = aiKey, !v.isEmpty { out += "ai-key = \(v)\n" }
         if let v = aiModel, !v.isEmpty { out += "ai-model = \(v)\n" }
         if aiProvider != "auto" { out += "ai-provider = \(aiProvider)\n" }
         if let v = claudeModel, !v.isEmpty { out += "claude-model = \(v)\n" }
@@ -538,6 +542,9 @@ struct AppConfig: Equatable {
 
     /// Write both config files (terminal appearance + app settings).
     func saveAll() throws {
+        if let key = aiKey, !key.isEmpty {
+            InfinittyKeychainStore().set(key, account: "ai-key")
+        }
         let terminalPath = writePath
         let appPath = NSString(string: Self.appSettingsPath).expandingTildeInPath
         try Self.saveFilesAtomically([

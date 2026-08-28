@@ -25,6 +25,7 @@ enum PetLog {
     private static let url = URL(fileURLWithPath: "/tmp/infinitty-pet.log")
     private static let queue = DispatchQueue(label: "infinitty.petlog")
     static func log(_ message: String) {
+        guard ProcessInfo.processInfo.environment["INFINITTY_DEBUG_LOG"] == "1" else { return }
         queue.async {
             let line = "[\(ProcessInfo.processInfo.systemUptime)] \(message)\n"
             guard let data = line.data(using: .utf8) else { return }
@@ -1511,6 +1512,10 @@ final class PetAssistantPanelView: NSView {
 
     func setThreads(_ threads: [(id: String, title: String)], activeId: String?) {
         shadcnPanel?.setThreads(threads, activeId: activeId)
+    }
+
+    func applyToolEvent(_ event: AssistantToolEvent) {
+        shadcnPanel?.applyToolEvent(event)
     }
 
     func setRoster(_ agents: [ConfiguredChatAgent]) {
@@ -3767,6 +3772,11 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         if let index = threadIndex(activeThreadId) {
             threads[index].lastSelectedEffort = effort
         }
+        if let command = ComposerBashMode.command(in: request) {
+            submitBashCommand(command, rawRequest: request)
+            return
+        }
+
         if let command = ChatEnsemble.addAgentArgument(in: request) {
             switch command {
             case .failure(let error):
@@ -3782,6 +3792,58 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         enqueueTurnGroup(request, model: model, effort: effort)
         updatePanels()
         processNextRequest()
+    }
+
+    /// `!cmd` stays in Chat: run `/bin/zsh -c` in the workspace and write the
+    /// output onto the transcript. No model turn, no terminal pane.
+    private func submitBashCommand(_ command: String, rawRequest: String) {
+        let threadID = activeThreadId
+        appendMessage(
+            AssistantChatMessage(role: "You", text: rawRequest),
+            to: threadID,
+            titleFromUser: true)
+        guard !command.isEmpty else {
+            appendMessage(
+                AssistantChatMessage(
+                    role: "System",
+                    text: "Type a shell command after !"),
+                to: threadID)
+            updatePanels()
+            return
+        }
+
+        let cwd = workspaceDirectoryForChat()
+        let toolID = "bash-\(UUID().uuidString)"
+        let running = AssistantToolEvent(
+            id: toolID, name: "Bash", state: .running, input: command)
+        for panel in allVisiblePanels { panel.applyToolEvent(running) }
+        updatePanels()
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = ComposerBashMode.run(command: command, cwd: cwd)
+            DispatchQueue.main.async {
+                guard let self, !self.invalidated else { return }
+                let finished = AssistantToolEvent(
+                    id: toolID,
+                    name: "Bash",
+                    state: result.succeeded ? .completed : .failed,
+                    input: command,
+                    output: result.displayText,
+                    errorText: result.succeeded
+                        ? nil
+                        : (result.timedOut ? "timed out" : "exit \(result.exitCode)"))
+                for panel in self.allVisiblePanels {
+                    panel.applyToolEvent(finished)
+                }
+                self.appendMessage(
+                    AssistantChatMessage(
+                        role: "Assistant",
+                        text: result.displayText,
+                        author: "Bash"),
+                    to: threadID)
+                self.updatePanels()
+            }
+        }
     }
 
     private func setFastModeEnabled(_ enabled: Bool) {

@@ -5,6 +5,7 @@ enum VoiceFileOperationsError: LocalizedError, Equatable {
     case invalidPath
     case alreadyExists(String)
     case notDirectory(String)
+    case outsideWorkspace(String)
 
     var errorDescription: String? {
         switch self {
@@ -16,6 +17,8 @@ enum VoiceFileOperationsError: LocalizedError, Equatable {
             return "A file already exists at \(path). Ask to overwrite it explicitly."
         case .notDirectory(let path):
             return "The folder does not exist at \(path)."
+        case .outsideWorkspace(let path):
+            return "Refusing to write outside the workspace: \(path)"
         }
     }
 }
@@ -52,16 +55,33 @@ enum VoiceFileOperations {
         return url.standardizedFileURL
     }
 
+    static func containsForbiddenComponent(_ url: URL) -> Bool {
+        let forbidden = [".ssh", "Library/LaunchAgents", "Library/LaunchDaemons"]
+        let path = url.path
+        return forbidden.contains { path.contains("/\($0)") || path.hasSuffix("/\($0)") }
+    }
+
+    static func isInside(_ url: URL, workspaceRoot: URL) -> Bool {
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
+        let root = workspaceRoot.resolvingSymlinksInPath().standardizedFileURL.path
+        return resolved == root || resolved.hasPrefix(root.hasSuffix("/") ? root : root + "/")
+    }
+
     @discardableResult
     static func createFile(
         path: String,
         content: String,
         baseDirectory: URL? = nil,
+        workspaceRoot: URL? = nil,
         overwrite: Bool,
         fileManager: FileManager = .default
     ) throws -> URL {
         let url = try resolvedURL(
             path: path, baseDirectory: baseDirectory, fileManager: fileManager)
+        let root = workspaceRoot ?? baseDirectory ?? fileManager.homeDirectoryForCurrentUser
+        guard isInside(url, workspaceRoot: root), !containsForbiddenComponent(url) else {
+            throw VoiceFileOperationsError.outsideWorkspace(url.path)
+        }
         if fileManager.fileExists(atPath: url.path), !overwrite {
             throw VoiceFileOperationsError.alreadyExists(url.path)
         }

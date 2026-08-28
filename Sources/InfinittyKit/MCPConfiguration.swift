@@ -139,6 +139,7 @@ public enum MCPConfiguration {
         var environment = [
             "INFINITTY_APP_SOCKET": appSocketPath,
             "INFINITTY_MCP_PROFILE": profile.rawValue,
+            InfinittyControlAuth.environmentKey: InfinittyControlAuth.token,
         ]
         if let assistantScopeID,
            !assistantScopeID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

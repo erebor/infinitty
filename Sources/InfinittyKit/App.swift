@@ -7712,17 +7712,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             }
             if let revisions = preconditions["resourceRevisions"] as? [String: Any] {
                 let current = currentAppCommandRevision()
-                for (resourceID, value) in revisions {
-                    guard let expected = value as? NSNumber,
-                          onMain({ self.canonicalResourceExists(resourceID) }) == true,
-                          expected.uint64Value == current else {
+                for resourceID in revisions.keys {
+                    guard onMain({ self.canonicalResourceExists(resourceID) }) == true else {
                         return canonicalCommandResponse(
                             requestID: requestID, revision: current,
                             results: [], partial: false,
                             error: canonicalError(
                                 code: "STALE_RESOURCE", category: "precondition",
-                                message: "Resource \(resourceID) is missing or changed.",
-                                remediation: "Inspect the resource and retry with the current revision."))
+                                message: "Resource \(resourceID) is missing.",
+                                remediation: "Inspect the resource and retry."))
                     }
                 }
             }
@@ -9922,6 +9920,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             "ai_permission_mode",
             "ai_approval_timeout_action",
             "mcp_auto_register",
+            "hint_command",
+            "markdown_command",
+            "ai_base_url",
         ]
         return protected.intersection(values.keys)
     }
@@ -10365,7 +10366,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         case "ping":
             return "pong"
         case "version":
-            return "infinitty 0.1"
+            let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+                ?? "dev"
+            return "infinitty \(version)"
         case "instance":
             let descriptor: [String: Any] = [
                 "id": collaborationInstanceID,
@@ -11245,7 +11248,9 @@ final class VoiceHub: ObservableObject {
     private var voiceChatThreads: [String: Set<String>] = [:]
     private var wired = false
 
-    private init() {}
+    private init() {
+        toolHandler.computerUse.confirmHID = { VoiceHIDSessionConsent.confirm($0) }
+    }
     
 
     /// Push-to-talk pressed: bring the session up if it isn't already.

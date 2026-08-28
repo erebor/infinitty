@@ -493,7 +493,9 @@ public final class HeadlessAppHost: @unchecked Sendable {
         case "ping":
             return "pong"
         case "version":
-            return "infinitty 0.1 headless"
+            let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+                ?? "dev"
+            return "infinitty \(version) headless"
         case "instance":
             return jsonString([
                 "id": instanceID,

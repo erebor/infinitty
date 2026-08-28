@@ -52,37 +52,7 @@ final class ControlServer {
 
     @discardableResult
     func start() -> Bool {
-        unlink(path)
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
-
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let pathCapacity = MemoryLayout.size(ofValue: addr.sun_path)
-        let ok = withUnsafeMutablePointer(to: &addr.sun_path) { tuple -> Bool in
-            tuple.withMemoryRebound(to: CChar.self, capacity: pathCapacity) { dst in
-                let bytes = Array(path.utf8)
-                guard bytes.count < pathCapacity else { return false }
-                for (i, b) in bytes.enumerated() { dst[i] = CChar(bitPattern: b) }
-                dst[bytes.count] = 0
-                return true
-            }
-        }
-        guard ok else {
-            close(fd)
-            return false
-        }
-
-        let len = socklen_t(MemoryLayout<sockaddr_un>.size)
-        let bound = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, len) }
-        }
-        guard bound == 0, listen(fd, 16) == 0 else {
-            close(fd)
-            return false
-        }
-        chmod(path, 0o600)
-        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        guard let fd = UnixDomainSocket.bindListen(path: path) else { return false }
         listenFD = fd
 
         let thread = Thread { [weak self] in self?.acceptLoop() }

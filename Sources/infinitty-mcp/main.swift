@@ -148,9 +148,18 @@ func socketRequest(
     return text
 }
 
+func authorizedControlLine(_ line: String) -> String {
+    if line == "subscribe" || line.hasPrefix("auth ") { return line }
+    if let token = ProcessInfo.processInfo.environment["INFINITTY_CONTROL_TOKEN"],
+       !token.isEmpty {
+        return "auth \(token) \(line)"
+    }
+    return line
+}
+
 func infinittyRequest(_ line: String, timeout: Int32 = 130) -> String {
     socketRequest(
-        line,
+        authorizedControlLine(line),
         path: appSocketPath,
         unavailableMessage: "infinitty is not running",
         timeout: timeout)
@@ -2521,7 +2530,11 @@ while let line = readLine(strippingNewline: true) {
             "protocolVersion": (msg["params"] as? [String: Any])?["protocolVersion"] as? String
                 ?? "2024-11-05",
             "capabilities": ["tools": [:] as [String: Any]],
-            "serverInfo": ["name": "infinitty", "version": "0.1"],
+            "serverInfo": [
+                "name": "infinitty",
+                "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+                    ?? "dev",
+            ],
         ]
         if let terminalBootstrapInstructions {
             result["instructions"] = terminalBootstrapInstructions

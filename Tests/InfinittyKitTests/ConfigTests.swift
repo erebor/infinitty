@@ -131,6 +131,14 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(fresh.optionAsAlt, "true")
     }
 
+    func testSerializeAppOmitsAPIKeys() {
+        var config = AppConfig()
+        config.aiKey = "sk-test-must-not-be-written"
+        let serialized = config.serializeApp()
+        XCTAssertFalse(serialized.contains("sk-test-must-not-be-written"))
+        XCTAssertFalse(serialized.contains("ai-key"))
+    }
+
     func testParsePaletteEntry() {
         XCTAssertEqual(AppConfig.parsePaletteEntry("4=#61AFEF")?.index, 4)
         XCTAssertEqual(AppConfig.parsePaletteEntry("4=#61AFEF")?.color, 0x61AFEF)

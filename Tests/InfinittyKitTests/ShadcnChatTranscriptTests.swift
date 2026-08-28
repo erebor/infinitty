@@ -162,6 +162,8 @@ final class ShadcnChatTranscriptTests: XCTestCase {
         XCTAssertEqual(standalone.chrome.rosterPresentation, .menu)
         XCTAssertEqual(standalone.chrome.density, .compact)
         XCTAssertEqual(standalone.newChatActionCountForTesting, 1)
+        // Conversation switching is the external top bar, not the hidden
+        // panel header. Two threads is what turns the title into a menu.
 
         let utilityPaneHost = ShadcnAssistantHost(
             hasExternalNewChatAction: true)

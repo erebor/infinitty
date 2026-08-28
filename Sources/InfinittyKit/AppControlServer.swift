@@ -149,35 +149,7 @@ final class AppControlServer {
         if replacesExistingSocket {
             unlink(path)
         }
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
-
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let capacity = MemoryLayout.size(ofValue: addr.sun_path)
-        let ok = withUnsafeMutablePointer(to: &addr.sun_path) { tuple -> Bool in
-            tuple.withMemoryRebound(to: CChar.self, capacity: capacity) { dst in
-                let bytes = Array(path.utf8)
-                guard bytes.count < capacity else { return false }
-                for (i, b) in bytes.enumerated() { dst[i] = CChar(bitPattern: b) }
-                dst[bytes.count] = 0
-                return true
-            }
-        }
-        guard ok else {
-            close(fd)
-            return false
-        }
-        let len = socklen_t(MemoryLayout<sockaddr_un>.size)
-        let bound = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, len) }
-        }
-        guard bound == 0, listen(fd, 16) == 0 else {
-            close(fd)
-            return false
-        }
-        chmod(path, 0o600)
-        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        guard let fd = UnixDomainSocket.bindListen(path: path) else { return false }
         listenFD = fd
 
         // Stable discovery path for external apps.
@@ -319,7 +291,21 @@ final class AppControlServer {
             }
         }
         if line.last == 0x0D { line.removeLast() }
-        let request = String(decoding: line, as: UTF8.self)
+        let rawRequest = String(decoding: line, as: UTF8.self)
+        let request: String
+        switch InfinittyControlAuth.authorize(
+            request: rawRequest, peerProcessID: context.peerProcessID)
+        {
+        case .success(let command):
+            request = command
+        case .failure(let error):
+            let denied = Array((error.message + "\n").utf8)
+            denied.withUnsafeBufferPointer { p in
+                _ = write(fd, p.baseAddress, p.count)
+            }
+            close(fd)
+            return
+        }
 
         if request == "subscribe" {
             // Relinquish RPC client slot so long-lived streaming subscribers

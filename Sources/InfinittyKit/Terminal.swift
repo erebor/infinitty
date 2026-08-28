@@ -1777,18 +1777,12 @@ final class Terminal {
         case "f", "t":
             guard let pathData = Data(base64Encoded: Data(payload), options: .ignoreUnknownCharacters),
                   let path = String(data: pathData, encoding: .utf8) else { return nil }
-            // kitty's own safety rule: only obvious temp locations.
-            let tmpdir = ProcessInfo.processInfo.environment["TMPDIR"] ?? "/tmp"
-            guard path.contains("tty-graphics-protocol")
-                || path.hasPrefix("/tmp/") || path.hasPrefix(tmpdir)
-                || path.hasPrefix("/private/tmp/") || path.hasPrefix("/private/var/folders/") else {
+            guard let d = KittyGraphicsFileAccess.readFile(
+                at: path,
+                deleteAfter: controls["t"] == "t",
+                maxBytes: Self.maxEncodedImageBytes) else {
                 return nil
             }
-            guard let d = FileManager.default.contents(atPath: path),
-                  d.count <= Self.maxEncodedImageBytes else {
-                return nil
-            }
-            if controls["t"] == "t" { try? FileManager.default.removeItem(atPath: path) }
             data = d
         default:
             return nil

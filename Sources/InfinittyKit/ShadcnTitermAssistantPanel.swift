@@ -1,4 +1,5 @@
 import AIElementsUI
+import AppKit
 import ShadcnUI
 import SwiftUI
 
@@ -771,13 +772,21 @@ struct TitermAssistantPanel: View {
     private var composerStyle: AIPromptInputStyle {
         var style = AIPromptInputStyle.compact
         style.textFieldTrailingAccessoryWidth = 64
+        if ComposerBashMode.isActive(model.input) {
+            let pink = Color(nsColor: .systemPink)
+            style.borderColor = pink
+            style.textColor = pink
+            style.background = pink.opacity(0.08)
+        }
         return style
     }
 
     private var composer: some View {
         AIPromptInput(
             text: $model.input,
-            placeholder: "Ask anything",
+            placeholder: ComposerBashMode.isActive(model.input)
+                ? "Run in terminal"
+                : "Ask anything",
             status: model.status,
             style: composerStyle,
             onSubmit: { submitWithAttachments() },

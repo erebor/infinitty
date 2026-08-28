@@ -151,6 +151,8 @@ final class MCPIntegrationTests: XCTestCase {
         XCTAssertEqual(environment["INFINITTY_APP_SOCKET"], "/tmp/infinitty-app.sock")
         XCTAssertEqual(environment["INFINITTY_MCP_PROFILE"], "workspace-chat")
         XCTAssertEqual(environment["INFINITTY_ASSISTANT_SCOPE"], "chat-thread")
+        XCTAssertEqual(
+            environment[InfinittyControlAuth.environmentKey]?.isEmpty, false)
     }
 
     func testACPChatSessionReceivesBundledInfinittyDescriptor() async throws {

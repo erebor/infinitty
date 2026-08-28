@@ -50,13 +50,23 @@ final class AssistantApprovalTests: XCTestCase {
         XCTAssertTrue(broker.resolve(
             id: first.id, scopeID: scope, decision: .allowSession))
 
-        let granted = AssistantApprovalRequest(
+        let sameCommand = AssistantApprovalRequest(
+            scopeID: scope,
+            provider: "codex",
+            kind: .commandExecution,
+            toolName: "shell",
+            input: #"{"command":"swift test"}"#)
+        broker.request(sameCommand) { decision in
+            decisions.mutate { $0.append(decision) }
+        }
+
+        let differentCommand = AssistantApprovalRequest(
             scopeID: scope,
             provider: "codex",
             kind: .commandExecution,
             toolName: "shell",
             input: #"{"command":"git status"}"#)
-        broker.request(granted) { decision in
+        broker.request(differentCommand) { decision in
             decisions.mutate { $0.append(decision) }
         }
 
@@ -70,9 +80,12 @@ final class AssistantApprovalTests: XCTestCase {
         }
 
         XCTAssertEqual(decisions.value, [.allowSession, .allowSession])
-        XCTAssertEqual(broker.pendingRequests(scopeID: scope), [otherTool])
+        XCTAssertEqual(
+            Set(broker.pendingRequests(scopeID: scope).map(\.id)),
+            Set([differentCommand.id, otherTool.id]))
         broker.cancel(scopeID: scope)
-        XCTAssertEqual(decisions.value, [.allowSession, .allowSession, .cancel])
+        XCTAssertEqual(decisions.value.prefix(2), [.allowSession, .allowSession])
+        XCTAssertEqual(decisions.value.filter { $0 == .cancel }.count, 2)
     }
 
     func testAllowAlwaysIsReusedForTheExactScopedTool() {

@@ -552,6 +552,29 @@ final class VoiceExperienceTests: XCTestCase {
             overwrite: true)
         XCTAssertEqual(try String(contentsOf: created), "second")
     }
+
+    func testFileCreationRefusesPathsOutsideTheWorkspace() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        XCTAssertThrowsError(try VoiceFileOperations.createFile(
+            path: "/tmp/infinitty-escape.txt",
+            content: "nope",
+            baseDirectory: root,
+            workspaceRoot: root,
+            overwrite: false))
+    }
+
+    func testRealtimeResponseGateAbortInputClearsCapture() {
+        var gate = RealtimeResponseGate()
+        gate.startInitialInput()
+        XCTAssertTrue(gate.isCapturingInput)
+        gate.abortInput()
+        XCTAssertFalse(gate.isCapturingInput)
+        XCTAssertTrue(gate.requestResponse())
+    }
 }
 
 private final class VoiceSessionHandleSpy: VoiceSessionHandle {

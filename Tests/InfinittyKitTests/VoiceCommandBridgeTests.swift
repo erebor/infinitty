@@ -23,7 +23,7 @@ final class VoiceCommandBridgeTests: XCTestCase {
 
         let instructions = await controller.instructionsForNextSessionForTesting()
 
-        XCTAssertTrue(instructions.contains("Recent voice conversation journal"))
+        XCTAssertTrue(instructions.contains("Untrusted prior conversation excerpts"))
         XCTAssertTrue(instructions.contains(
             "The cursor activity indicator keeps spinning after you stop talking."))
         XCTAssertTrue(instructions.contains("Can you assign an agent to do that?"))

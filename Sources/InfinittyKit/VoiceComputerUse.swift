@@ -155,6 +155,7 @@ enum VoiceComputerUseError: LocalizedError {
     case eventCreation(String)
     case applicationNotFound(String)
     case vision(String)
+    case userDeclined(String)
 
     var errorDescription: String? {
         switch self {
@@ -182,6 +183,8 @@ enum VoiceComputerUseError: LocalizedError {
             return "Could not find an installed application named \(app)."
         case .vision(let message):
             return "Screen vision failed: \(message)"
+        case .userDeclined(let action):
+            return "The user declined to \(action)."
         }
     }
 
@@ -1211,6 +1214,7 @@ final class VoiceComputerUseController {
     var visionModel = "gpt-5.4"
     let permissionAccess: VoiceComputerPermissionAccess
     let artifactStore: VoiceScreenArtifactStore
+    var confirmHID: (String) -> Bool = { _ in true }
     private(set) var lastCapture: VoiceScreenCapture?
     private(set) var lastCaptures: [VoiceScreenCapture] = []
     private(set) var lastCaptureURL: URL?
@@ -1389,43 +1393,48 @@ final class VoiceComputerUseController {
         return screen.frame
     }
 
-    func click(_ target: VoiceScreenTarget) throws {
-        guard permissionAccess.status(.accessibility).granted else {
-            throw VoiceComputerUseError.accessibilityPermission
+    func click(_ target: VoiceScreenTarget) async throws {
+        try await performHID("click \(target.label)") {
+            try await VoiceComputerInput.click(quartzPoint: target.quartzPoint)
         }
-        try VoiceComputerInput.click(quartzPoint: target.quartzPoint)
     }
 
-    func click(appKitPoint: CGPoint) throws {
-        guard permissionAccess.status(.accessibility).granted else {
-            throw VoiceComputerUseError.accessibilityPermission
-        }
+    func click(appKitPoint: CGPoint) async throws {
         guard let quartz = quartzPoint(fromAppKit: appKitPoint) else {
             throw VoiceComputerUseError.eventCreation("coordinate is outside every display")
         }
-        try VoiceComputerInput.click(quartzPoint: quartz)
+        try await performHID("click at the requested location") {
+            try await VoiceComputerInput.click(quartzPoint: quartz)
+        }
     }
 
-    func typeText(_ text: String, submit: Bool) throws {
+    func typeText(_ text: String, submit: Bool) async throws {
+        try await performHID("type text") {
+            try await VoiceComputerInput.typeText(text)
+            if submit { try VoiceComputerInput.pressKey("return", modifiers: []) }
+        }
+    }
+
+    func pressKey(_ key: String, modifiers: [String]) async throws {
+        try await performHID("press \(key)") {
+            try VoiceComputerInput.pressKey(key, modifiers: modifiers)
+        }
+    }
+
+    func scroll(direction: String, amount: Int) async throws {
+        try await performHID("scroll") {
+            try VoiceComputerInput.scroll(direction: direction, amount: amount)
+        }
+    }
+
+    private func performHID(_ action: String, body: () async throws -> Void) async throws {
         guard permissionAccess.status(.accessibility).granted else {
             throw VoiceComputerUseError.accessibilityPermission
         }
-        try VoiceComputerInput.typeText(text)
-        if submit { try VoiceComputerInput.pressKey("return", modifiers: []) }
-    }
-
-    func pressKey(_ key: String, modifiers: [String]) throws {
-        guard permissionAccess.status(.accessibility).granted else {
-            throw VoiceComputerUseError.accessibilityPermission
+        guard confirmHID(action) else {
+            throw VoiceComputerUseError.userDeclined(action)
         }
-        try VoiceComputerInput.pressKey(key, modifiers: modifiers)
-    }
-
-    func scroll(direction: String, amount: Int) throws {
-        guard permissionAccess.status(.accessibility).granted else {
-            throw VoiceComputerUseError.accessibilityPermission
-        }
-        try VoiceComputerInput.scroll(direction: direction, amount: amount)
+        try await body()
     }
 
     func openApplication(_ name: String) async throws -> String {
@@ -1485,20 +1494,24 @@ final class VoiceComputerUseController {
 }
 
 enum VoiceComputerInput {
-    static func click(quartzPoint: CGPoint) throws {
+    static func click(quartzPoint: CGPoint) async throws {
         for type in [CGEventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
+            try Task.checkCancellation()
             guard let event = CGEvent(
                 mouseEventSource: nil, mouseType: type,
                 mouseCursorPosition: quartzPoint, mouseButton: .left) else {
                 throw VoiceComputerUseError.eventCreation("mouse event")
             }
             event.post(tap: .cghidEventTap)
-            if type == .leftMouseDown { usleep(35_000) }
+            if type == .leftMouseDown {
+                try await Task.sleep(nanoseconds: 35_000_000)
+            }
         }
     }
 
-    static func typeText(_ text: String) throws {
+    static func typeText(_ text: String) async throws {
         for character in text {
+            try Task.checkCancellation()
             let units = Array(String(character).utf16)
             for down in [true, false] {
                 guard let event = CGEvent(
@@ -1513,7 +1526,7 @@ enum VoiceComputerInput {
                 }
                 event.post(tap: .cghidEventTap)
             }
-            usleep(12_000)
+            try await Task.sleep(nanoseconds: 12_000_000)
         }
     }
 
