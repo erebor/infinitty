@@ -2641,6 +2641,8 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
     /// context is resolved, so peers see the live agent provenance.
     private var collaborationIdentityPublisher: ((String?, String?) -> Void)?
     private let conversationQualityLog: ConversationQualityLog?
+    private let chatHistoryStore: ChatHistoryStore?
+    private var chatHistorySaveWork: DispatchWorkItem?
 
     private var sidebarMessages: [AssistantChatMessage] {
         get { activeThread?.messages ?? [] }
@@ -2698,11 +2700,16 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         backendStartBoundaryObserver: (() -> Void)? = nil,
         conversationRegistrar: ConversationRegistrar? = nil,
         conversationReleaser: ((String) -> Void)? = nil,
-        conversationQualityLog: ConversationQualityLog? = nil
+        conversationQualityLog: ConversationQualityLog? = nil,
+        chatHistoryStore: ChatHistoryStore? = nil
     ) {
         self.config = config
         let injected = availableChoices != nil
         self.conversationQualityLog = conversationQualityLog
+        let runningTests =
+            ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        self.chatHistoryStore = chatHistoryStore
+            ?? (injected || runningTests ? nil : ChatHistoryStore())
         self.seedsDefaultAgent = !injected
         self.requestRunner = requestRunner
         self.backendRunner = backendRunner
@@ -2787,6 +2794,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         if let cwd = session.currentDirectory(), !cwd.isEmpty {
             lastWorkspaceDirectory = cwd
         }
+        restoreChatHistoryIfNeeded()
         // Attachment only changes availability. It must never authorize access.
         updatePanels()
     }
@@ -2879,6 +2887,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         guard !invalidated, !value.isEmpty else { return }
         explicitWorkspaceDirectory = value
         lastWorkspaceDirectory = value
+        restoreChatHistoryIfNeeded()
         updatePanels()
     }
 
@@ -3332,6 +3341,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         presentation: PetAssistantPanelView.Presentation,
         hasExternalNewChatAction: Bool = false
     ) -> PetAssistantPanelView {
+        restoreChatHistoryIfNeeded()
         let panel = PetAssistantPanelView(
             presentation: presentation, config: config,
             choices: availableChoices,
@@ -3436,6 +3446,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         setPanelsThinking(false)
         setPanelsStreaming(nil)
         updatePanels()
+        scheduleChatHistorySave()
     }
 
     func selectThread(_ id: UUID) {
@@ -3446,6 +3457,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         if !hasActiveRun(threadID: id) { setPanelsStreaming(nil) }
         refreshActivityChrome()
         updatePanels()
+        scheduleChatHistorySave()
     }
 
     private func bumpGeneration(of id: UUID) {
@@ -3537,6 +3549,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         if titleFromUser, threads[idx].title == "New chat", message.role == "You" {
             threads[idx].title = ChatThread.title(fromFirstUserMessage: message.text)
         }
+        scheduleChatHistorySave()
     }
 
     /// Browser inspector hand-off. This intentionally uses the same queued
@@ -3694,6 +3707,119 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
                 enabled: effectiveTerminalAccessEnabled)
             panel.setRoster(activeThread?.ensembleAgents ?? [])
         }
+        restoreChatHistoryIfNeeded()
+    }
+
+    private func restoreChatHistoryIfNeeded() {
+        guard let store = chatHistoryStore, !invalidated else { return }
+        let workspace = workspaceDirectoryForChat()
+        if restoredChatWorkspace == workspace { return }
+        let hasLocalWork = threads.contains { !$0.messages.isEmpty }
+            || !pendingRequests.isEmpty
+        if hasLocalWork {
+            restoredChatWorkspace = workspace
+            return
+        }
+        if let snapshot = store.load(workspace: workspace),
+           !snapshot.threads.isEmpty {
+            applyChatHistory(snapshot)
+            restoredChatWorkspace = workspace
+            updatePanels()
+            return
+        }
+        restoredChatWorkspace = workspace
+        restoreChatHistoryFromQualityLog()
+    }
+
+    private var restoredChatWorkspace: String?
+
+    private func applyChatHistory(_ snapshot: ChatHistorySnapshot) {
+        let primary = ConfiguredChatAgent(
+            provider: "auto", modelTitle: "Auto", effort: "Auto", alias: "auto")
+        let restored = snapshot.threads.map { item -> ChatThread in
+            ChatThread(
+                id: item.id,
+                title: item.title,
+                messages: item.messages.map {
+                    AssistantChatMessage(
+                        role: $0.role,
+                        text: $0.text,
+                        createdAt: $0.createdAt,
+                        author: $0.author,
+                        respondingToAuthor: $0.respondingToAuthor)
+                },
+                updatedAt: item.updatedAt,
+                ensembleAgents: seedsDefaultAgent ? [primary] : [])
+        }
+        guard !restored.isEmpty else { return }
+        threads = restored
+        if restored.contains(where: { $0.id == snapshot.activeThreadID }) {
+            activeThreadId = snapshot.activeThreadID
+        } else {
+            activeThreadId = restored[0].id
+        }
+    }
+
+    private func restoreChatHistoryFromQualityLog() {
+        guard let log = conversationQualityLog else { return }
+        Task { @MainActor [weak self] in
+            guard let self, !self.invalidated else { return }
+            let events = await log.recentMessagesAsync(
+                surface: "chat", limit: 100, maximumBytes: 256 * 1_024)
+            guard self.threads.allSatisfy({ $0.messages.isEmpty }),
+                  self.pendingRequests.isEmpty else { return }
+            self.applyQualityLogHistory(events)
+            if self.threads.contains(where: { !$0.messages.isEmpty }) {
+                self.updatePanels()
+                self.scheduleChatHistorySave()
+            }
+        }
+    }
+
+    private func applyQualityLogHistory(_ events: [ConversationQualityEvent]) {
+        let grouped = Dictionary(grouping: events) { $0.conversationID }
+        let primary = ConfiguredChatAgent(
+            provider: "auto", modelTitle: "Auto", effort: "Auto", alias: "auto")
+        var restored: [ChatThread] = grouped.keys.compactMap { key in
+            guard let uuid = UUID(uuidString: key) else { return nil }
+            let lines = (grouped[key] ?? []).sorted { $0.timestamp < $1.timestamp }
+            let messages = lines.compactMap { event -> AssistantChatMessage? in
+                guard let role = event.role, let text = event.text else { return nil }
+                return AssistantChatMessage(
+                    role: role, text: text, createdAt: event.timestamp)
+            }
+            guard !messages.isEmpty else { return nil }
+            let title = messages.first(where: { $0.role == "You" || $0.role.lowercased() == "user" })
+                .map { ChatThread.title(fromFirstUserMessage: $0.text) }
+                ?? "Chat"
+            return ChatThread(
+                id: uuid,
+                title: title,
+                messages: messages,
+                updatedAt: messages.last?.createdAt ?? Date(),
+                ensembleAgents: seedsDefaultAgent ? [primary] : [])
+        }
+        restored.sort { $0.updatedAt > $1.updatedAt }
+        guard !restored.isEmpty else { return }
+        threads = restored
+        activeThreadId = restored[0].id
+    }
+
+    private func scheduleChatHistorySave() {
+        guard chatHistoryStore != nil else { return }
+        chatHistorySaveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.saveChatHistoryNow()
+        }
+        chatHistorySaveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+    }
+
+    private func saveChatHistoryNow() {
+        guard let store = chatHistoryStore else { return }
+        let snapshot = ChatHistorySnapshot.from(
+            threads: threads, activeThreadID: activeThreadId)
+        try? store.save(snapshot, workspace: workspaceDirectoryForChat())
     }
 
     private var allVisiblePanels: [PetAssistantPanelView] {
@@ -5715,6 +5841,15 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
     func selectThreadForTesting(_ id: UUID) { selectThread(id) }
     func setWorkspaceDirectoryForTesting(_ path: String) {
         setWorkspaceDirectory(path)
+    }
+
+    func chatHistorySnapshotForTesting() -> ChatHistorySnapshot {
+        ChatHistorySnapshot.from(threads: threads, activeThreadID: activeThreadId)
+    }
+
+    func importChatHistoryForTesting(_ snapshot: ChatHistorySnapshot) {
+        applyChatHistory(snapshot)
+        updatePanels()
     }
 
     // MARK: - AI backends (mirrors HintEngine's smart-source resolution)
