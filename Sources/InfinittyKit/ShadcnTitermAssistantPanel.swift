@@ -259,8 +259,37 @@ struct TitermAssistantPanel: View {
         HStack(spacing: Space.x2) {
             ShadcnIconView(ShadcnIcon.sparkles, size: 14)
                 .foregroundStyle(palette.mutedForeground)
-            Text("Chat")
-                .font(theme.typography.sans(theme.typography.sm, weight: .medium))
+
+            if !model.threads.isEmpty {
+                Menu {
+                    ForEach(model.threads, id: \.value) { thread in
+                        Button(action: { model.onSelectThread?(thread.value) }) {
+                            HStack {
+                                Text(thread.label)
+                                if thread.value == model.activeThreadId {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: Space.x1) {
+                        Text(
+                            model.threads
+                                .first(where: { $0.value == model.activeThreadId })?
+                                .label ?? "Chat")
+                            .font(theme.typography.sans(theme.typography.sm, weight: .medium))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(palette.mutedForeground)
+                    }
+                }
+                .menuStyle(.borderlessButton)
+            } else {
+                Text("Chat")
+                    .font(theme.typography.sans(theme.typography.sm, weight: .medium))
+            }
+
             Spacer()
             if !chrome.hasExternalNewChatAction {
                 ShadcnButton(icon: ShadcnIcon.plus, variant: .ghost, size: .iconSM) {
