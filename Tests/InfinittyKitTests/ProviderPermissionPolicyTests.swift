@@ -40,4 +40,27 @@ final class ProviderPermissionPolicyTests: XCTestCase {
             ProviderPermissionPolicy.hermesACPArguments(environment: environment),
             ["acp", "--accept-hooks"])
     }
+
+    func testPersistedYoloModeDrivesEveryProviderPolicy() {
+        let originalMode = ProviderPermissionPolicy.mode
+        ProviderPermissionPolicy.mode = .yolo
+        defer { ProviderPermissionPolicy.mode = originalMode }
+
+        XCTAssertTrue(ProviderPermissionPolicy.allowsDangerBypass(environment: [:]))
+        XCTAssertEqual(
+            ProviderPermissionPolicy.codexSandboxMode(environment: [:]),
+            "danger-full-access")
+        XCTAssertEqual(
+            ProviderPermissionPolicy.codexApprovalPolicy(environment: [:]),
+            "never")
+        XCTAssertEqual(
+            ProviderPermissionPolicy.claudePermissionArguments(environment: [:]),
+            ["--dangerously-skip-permissions"])
+        XCTAssertEqual(
+            ProviderPermissionPolicy.hermesACPArguments(environment: [:]),
+            ["acp", "--accept-hooks"])
+        XCTAssertEqual(
+            AssistantPermissionMode.yolo.automaticDecision,
+            .allowAlways)
+    }
 }

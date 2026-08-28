@@ -31,6 +31,12 @@ private final class VoiceToolTaskBox: @unchecked Sendable {
 /// Serializes the single foreground Realtime response around push-to-talk
 /// barge-in. Kept as a value type so the ownership rules are unit-testable
 /// without a microphone or WebSocket.
+enum ActiveResponseCollisionDisposition: Equatable {
+  case retry
+  case ignore
+  case fail
+}
+
 struct RealtimeResponseGate: Equatable {
   private(set) var isCapturingInput = false
   private(set) var responseIsActive = false
@@ -38,16 +44,19 @@ struct RealtimeResponseGate: Equatable {
   private(set) var pendingResponseCreate = false
   private(set) var cancellingResponseForBargeIn = false
   private(set) var suppressAssistantOutput = false
+  private(set) var collisionRetryAvailable = true
 
   mutating func startInitialInput() {
     isCapturingInput = true
     suppressAssistantOutput = true
+    collisionRetryAvailable = true
   }
 
   /// Returns whether the caller must send `response.cancel`.
   mutating func beginInput() -> Bool {
     isCapturingInput = true
     suppressAssistantOutput = true
+    collisionRetryAvailable = true
     pendingResponseCreate = false
     guard responseIsActive || responseCreateIsOutstanding else { return false }
     cancellingResponseForBargeIn = true
@@ -77,6 +86,23 @@ struct RealtimeResponseGate: Equatable {
     if !cancellingResponseForBargeIn && !isCapturingInput {
       suppressAssistantOutput = false
     }
+  }
+
+  mutating func responseCreateRejectedBecauseAnotherResponseIsActive()
+    -> ActiveResponseCollisionDisposition
+  {
+    responseCreateIsOutstanding = false
+    if isCapturingInput {
+      pendingResponseCreate = false
+      return .ignore
+    }
+    guard collisionRetryAvailable else {
+      pendingResponseCreate = false
+      return .fail
+    }
+    collisionRetryAvailable = false
+    pendingResponseCreate = true
+    return .retry
   }
 
   /// Returns whether the completed response was superseded and whether a
@@ -497,8 +523,30 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
 
     case "error":
       // The only diagnostic signal a live socket gives us — never swallow it.
-      let detail = (event["error"] as? [String: Any])?["message"] as? String ?? text
+      let error = event["error"] as? [String: Any]
+      let code = error?["code"] as? String
+      let detail = error?["message"] as? String ?? text
       print("[Voice] error event: \(text)")
+      if code == "conversation_already_has_active_response" {
+        // The service can reject a replacement response for a few milliseconds
+        // after emitting response.done for the cancelled turn. Keep one queued
+        // foreground request and retry it; do not surface a false terminal
+        // error or allow a second request to race it.
+        queue.async { [weak self] in
+          guard let self, !self.isStopped else { return }
+          switch self.responseGate.responseCreateRejectedBecauseAnotherResponseIsActive() {
+          case .retry:
+            self.queue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+              self?.requestResponseLocked()
+            }
+          case .ignore:
+            break
+          case .fail:
+            self.onError?(detail)
+          }
+        }
+        break
+      }
       onError?(detail)
 
     // The user started talking: cut off whatever the model is saying.
@@ -648,28 +696,36 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
     guard let taskBox = registerToolTask(callId: callId) else { return }
     let task = Task { [weak self] in
       guard let self else { return }
-      defer { self.removeToolTask(callId: callId) }
       let output = await self.toolDispatch?(name, args) ?? VoiceToolResultEnvelope.failure(
         tool: name, code: "tool_unavailable",
         message: "The requested voice tool is not available.", category: "unavailable")
-      guard !Task.isCancelled else { return }
+      guard !Task.isCancelled else {
+        self.removeToolTask(callId: callId)
+        return
+      }
 
-      self.onToolEvent?(
-        VoiceToolEvent(
-          phase: .done, callId: callId, name: name, args: args, result: output,
-          errorMessage: nil))
+      self.queue.async { [weak self] in
+        guard let self, !self.isStopped,
+              self.consumeToolTask(callId: callId) else { return }
 
-      // Hand the result back, then ask the model to speak it. Without the
-      // second event the model waits forever.
-      self.sendJSON([
-        "type": "conversation.item.create",
-        "item": [
-          "type": "function_call_output",
-          "call_id": callId,
-          "output": output,
-        ],
-      ])
-      self.requestResponse()
+        self.onToolEvent?(
+          VoiceToolEvent(
+            phase: .done, callId: callId, name: name, args: args, result: output,
+            errorMessage: nil))
+
+        // The ownership check and both wire events run on the voice queue.
+        // A stop or barge-in removes the task first, so a late completion can
+        // never resurrect the superseded turn.
+        self.sendJSONLocked([
+          "type": "conversation.item.create",
+          "item": [
+            "type": "function_call_output",
+            "call_id": callId,
+            "output": output,
+          ],
+        ])
+        self.requestResponseLocked()
+      }
     }
     taskBox.install(task)
   }
@@ -689,6 +745,12 @@ final class RealtimeVoiceSession: NSObject, VoiceSessionHandle, @unchecked Senda
     toolTasksLock.lock()
     toolTasks.removeValue(forKey: callId)
     toolTasksLock.unlock()
+  }
+
+  private func consumeToolTask(callId: String) -> Bool {
+    toolTasksLock.lock()
+    defer { toolTasksLock.unlock() }
+    return toolTasks.removeValue(forKey: callId) != nil
   }
 
   private func cancelToolTasks(acceptingNewTasks: Bool = false) {

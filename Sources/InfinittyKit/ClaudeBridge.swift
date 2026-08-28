@@ -559,9 +559,13 @@ final class ClaudeBridge: @unchecked Sendable {
                     // Workspace Chat is a real coding agent. Keep Claude's
                     // native file/search/edit and Bash tools available, while
                     // excluding unrelated network/delegation surfaces.
+                    if !ProviderPermissionPolicy.allowsDangerBypass() {
+                        args += [
+                            "--settings",
+                            #"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}"#,
+                        ]
+                    }
                     args += [
-                        "--settings",
-                        #"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}"#,
                         "--allowedTools",
                         "Read Write Edit Glob Grep Bash BashOutput KillShell TodoWrite"
                             + appControlTools

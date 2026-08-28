@@ -3631,6 +3631,9 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         return order.compactMap { groupID in
             guard let text = textByGroup[groupID] else { return nil }
             let state = ensembleTurnStates[groupID]
+            let activeAgentIDs = Set(active
+                .filter { $0.groupID == groupID }
+                .compactMap { $0.agent?.id })
             let targetIDs = state?.targetAgentIDs ?? requests
                 .filter { $0.groupID == groupID }
                 .compactMap { $0.agent?.id }
@@ -3640,7 +3643,8 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
                 return TitermAgentReceipt(
                     id: id,
                     name: agent.displayName,
-                    isRead: state?.readAgentIDs.contains(id) == true
+                    isRead: state?.readAgentIDs.contains(id) == true,
+                    isActive: activeAgentIDs.contains(id)
                 )
             }
             return TitermQueuedPromptGroup(

@@ -90,9 +90,29 @@ final class TitermAgentAvatarTests: XCTestCase {
             "a switched-off agent should not even wake on hover")
     }
 
+    func testReadReceiptPresentationDistinguishesActiveCompletedAndWaitingAgents() {
+        let active = TitermAgentReceipt(
+            id: "active", name: "Sonnet", isRead: true, isActive: true)
+        let completed = TitermAgentReceipt(
+            id: "completed", name: "Haiku", isRead: true, isActive: false)
+        let waiting = TitermAgentReceipt(
+            id: "waiting", name: "Codex", isRead: false, isActive: false)
+
+        XCTAssertEqual(active.avatarActivity, .working)
+        XCTAssertEqual(active.avatarOpacity, 1)
+        XCTAssertTrue(active.pulses)
+        XCTAssertEqual(completed.avatarActivity, .resting)
+        XCTAssertLessThan(completed.avatarOpacity, active.avatarOpacity)
+        XCTAssertFalse(completed.pulses)
+        XCTAssertEqual(waiting.avatarActivity, .waiting)
+        XCTAssertLessThan(waiting.avatarOpacity, completed.avatarOpacity)
+        XCTAssertFalse(waiting.pulses)
+    }
+
     func testParkedAgentStatusAnimatesOnlyWhileWorkIsActive() {
         XCTAssertEqual(VoiceAgentDockStatus.starting.avatarActivity, .waiting)
         XCTAssertEqual(VoiceAgentDockStatus.running.avatarActivity, .working)
+        XCTAssertEqual(VoiceAgentDockStatus.waiting.avatarActivity, .waiting)
         XCTAssertEqual(VoiceAgentDockStatus.done.avatarActivity, .resting)
         XCTAssertEqual(VoiceAgentDockStatus.failed.avatarActivity, .resting)
         XCTAssertEqual(VoiceAgentDockStatus.stopped.avatarActivity, .resting)
@@ -120,19 +140,29 @@ final class TitermAgentAvatarTests: XCTestCase {
         XCTAssertLessThanOrEqual(expanded.maxX, panel.maxX)
     }
 
-    func testParkedAgentCardUsesTheOpenClickyWideHUDProportions() {
+    func testParkedAgentCardIsWideAndTallEnoughForReadableStatus() {
         XCTAssertEqual(VoiceAgentDockLayout.cardWidth, 500)
-        XCTAssertEqual(VoiceAgentDockLayout.cardHeight, 236)
-        XCTAssertLessThan(
-            VoiceAgentDockLayout.cardHeight / VoiceAgentDockLayout.cardWidth,
-            0.5,
-            "the hover card must stay wide and shallow instead of becoming a dialog")
+        XCTAssertGreaterThanOrEqual(VoiceAgentDockLayout.cardHeight, 300)
 
         let requiredWidth = 2 * VoiceAgentDockLayout.contentInset
             + VoiceAgentDockLayout.avatarSize
             + VoiceAgentDockLayout.cardSpacing
             + VoiceAgentDockLayout.cardWidth
         XCTAssertGreaterThanOrEqual(VoiceAgentDockLayout.panelSize.width, requiredWidth)
+    }
+
+    func testParkedAgentCardShowsLatestStatusInsteadOfRawToolOutput() {
+        let item = VoiceAgentDockItem(
+            id: UUID(), agentName: "Haiku", task: "Inspect the launch policy",
+            status: .running, detail: "Checking the composed Claude arguments",
+            recentOutput: "[tool] shell.exec\nfunction_call_arguments.delta",
+            source: .infinittyChat, createdAt: Date())
+
+        XCTAssertEqual(
+            VoiceAgentDockPresentation.latestStatus(for: item),
+            "Checking the composed Claude arguments")
+        XCTAssertFalse(
+            VoiceAgentDockPresentation.latestStatus(for: item).contains("tool"))
     }
 
     func testParkedAgentOpenActionReflectsItsActualSource() {

@@ -21,6 +21,17 @@ final class Updater {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
     }
 
+    /// Development bundles are assembled with `dev` rather than a release
+    /// semver. Treating that as numeric zero made every published release look
+    /// like an upgrade and lit a false badge throughout local development.
+    static func permitsUpdateChecks(for version: String?) -> Bool {
+        guard let version, !version.isEmpty else { return false }
+        let components = version.split(separator: ".", omittingEmptySubsequences: false)
+        return components.count >= 2 && components.allSatisfy {
+            !$0.isEmpty && $0.allSatisfy(\.isNumber)
+        }
+    }
+
     // MARK: - version comparison
 
     /// true if `a` is strictly newer than `b` (dotted numeric compare).
@@ -77,6 +88,14 @@ final class Updater {
     /// immediately. Auto checks stay silent and only light the indicator.
     func check(userInitiated: Bool) {
         guard !checking else { return }
+        guard Updater.permitsUpdateChecks(for: Updater.currentVersion) else {
+            if userInitiated {
+                alertText(
+                    "Development build",
+                    "Release update checks are disabled for development builds.")
+            }
+            return
+        }
         checking = true
         fetchLatest { [weak self] release in
             self?.checking = false

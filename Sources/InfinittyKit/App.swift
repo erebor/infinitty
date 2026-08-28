@@ -602,7 +602,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
         let last = UserDefaults.standard.double(forKey: "lastUpdateCheck")
         let now = Date().timeIntervalSince1970
-        if config.autoUpdate != "off", now - last > 86_400 {
+        if config.autoUpdate != "off",
+           Updater.permitsUpdateChecks(for: Updater.currentVersion),
+           now - last > 86_400 {
             UserDefaults.standard.set(now, forKey: "lastUpdateCheck")
             updater.check(userInitiated: false)
         }

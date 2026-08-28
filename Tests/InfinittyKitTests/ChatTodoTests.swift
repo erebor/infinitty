@@ -2,6 +2,23 @@ import XCTest
 @testable import InfinittyKit
 
 final class ChatTodoTests: XCTestCase {
+    func testPlanSummaryReportsActiveDoneAndQueuedWork() {
+        let summary = ChatTodoPlanSummary(todos: [
+            todo("active-1", .pending),
+            todo("active-2", .pending),
+            todo("queued-1", .notStarted),
+            todo("queued-2", .notStarted),
+            todo("queued-3", .notStarted),
+        ])
+
+        XCTAssertEqual(summary.compactLabel, "2 active · 0/5 done · 3 queued")
+        XCTAssertEqual(
+            summary.accessibilityLabel,
+            "Plan, 0 of 5 done, 2 in progress, 3 queued")
+        XCTAssertEqual(ChatTodo.Status.pending.label, "In progress")
+        XCTAssertEqual(ChatTodo.Status.notStarted.label, "Queued")
+    }
+
     private func todo(
         _ id: String, _ status: ChatTodo.Status = .notStarted, assignee: String? = nil
     ) -> ChatTodo {

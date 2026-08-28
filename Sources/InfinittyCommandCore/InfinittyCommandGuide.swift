@@ -450,14 +450,14 @@ public enum InfinittyCommandOperationGuideCatalog {
                 string("agent", "Agent display name."),
                 string("task", "Work the agent is performing."),
             ], [
-                enumeration("status", "Initial progress state; defaults to running.", ["starting", "running", "done", "failed", "stopped"]),
+                enumeration("status", "Initial progress state; defaults to running.", ["starting", "running", "waiting", "done", "failed", "stopped"]),
                 string("detail", "Short current stage or update."),
                 string("recentOutput", "Latest useful output shown in the progress card."),
             ]),
             g("presence.agent_update", "Update progress for an existing parked agent without changing its source binding.", [
                 string("agentId", "Parked agent id returned by presence.agent_park."),
             ], [
-                enumeration("status", "Current progress state.", ["starting", "running", "done", "failed", "stopped"]),
+                enumeration("status", "Current progress state.", ["starting", "running", "waiting", "done", "failed", "stopped"]),
                 string("detail", "Short current stage or update."),
                 string("recentOutput", "Latest useful output shown in the progress card."),
             ]),

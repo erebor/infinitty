@@ -42,6 +42,50 @@ final class VoiceExperienceTests: XCTestCase {
         XCTAssertTrue(gate.responseCreateIsOutstanding)
     }
 
+    func testRealtimeResponseGateRetriesAReplacementRejectedDuringServerCleanup() {
+        var gate = RealtimeResponseGate()
+        gate.startInitialInput()
+        XCTAssertTrue(gate.finishInput())
+
+        XCTAssertEqual(gate.responseCreateRejectedBecauseAnotherResponseIsActive(), .retry)
+
+        XCTAssertFalse(gate.responseCreateIsOutstanding)
+        XCTAssertTrue(gate.pendingResponseCreate)
+        XCTAssertTrue(gate.requestResponse())
+        XCTAssertTrue(gate.responseCreateIsOutstanding)
+        XCTAssertFalse(gate.pendingResponseCreate)
+    }
+
+    func testRealtimeResponseGateNeverRetriesAnActiveResponseCollisionForever() {
+        var gate = RealtimeResponseGate()
+        gate.startInitialInput()
+        XCTAssertTrue(gate.finishInput())
+
+        XCTAssertEqual(gate.responseCreateRejectedBecauseAnotherResponseIsActive(), .retry)
+        XCTAssertTrue(gate.requestResponse())
+        XCTAssertEqual(gate.responseCreateRejectedBecauseAnotherResponseIsActive(), .fail)
+
+        XCTAssertFalse(
+            gate.pendingResponseCreate,
+            "a second collision in one turn must stop instead of creating an unbounded retry loop")
+        XCTAssertFalse(gate.responseCreateIsOutstanding)
+    }
+
+    func testRealtimeResponseGateIgnoresAnOldCollisionWhileUserIsSpeaking() {
+        var gate = RealtimeResponseGate()
+        gate.startInitialInput()
+        XCTAssertTrue(gate.finishInput())
+        gate.responseCreated()
+        XCTAssertTrue(gate.beginInput())
+
+        XCTAssertEqual(
+            gate.responseCreateRejectedBecauseAnotherResponseIsActive(),
+            .ignore,
+            "a stale server rejection must not tear down the new microphone turn")
+        XCTAssertTrue(gate.isCapturingInput)
+        XCTAssertFalse(gate.pendingResponseCreate)
+    }
+
     func testVoiceDelegationUsesTheParkedWorkerToolPath() {
         XCTAssertTrue(VoiceAutomaticAgentDelegation.shouldDelegate(
             userText: "fix the voice screenshot bug", attemptedTool: "execute_command"))

@@ -7,6 +7,27 @@ struct TitermAgentReceipt: Identifiable, Equatable {
     let id: String
     let name: String
     let isRead: Bool
+    /// True only while this agent owns a live lane for this request. `isRead`
+    /// deliberately survives completion; using it as activity made every
+    /// agent that had already answered look as busy as the current responder.
+    let isActive: Bool
+
+    var avatarActivity: TitermAgentAvatar.Activity {
+        if isActive { return .working }
+        return isRead ? .resting : .waiting
+    }
+
+    var avatarOpacity: Double {
+        if isActive { return 1 }
+        return isRead ? 0.58 : 0.34
+    }
+
+    var pulses: Bool { isActive }
+
+    var stateLabel: String {
+        if isActive { return "active" }
+        return isRead ? "completed" : "waiting"
+    }
 }
 
 /// One visible queue row, even when the request fans out to several agents.
@@ -26,7 +47,7 @@ struct TitermQueuedPromptGroup: Identifiable, Equatable {
 
     var accessibilityValue: String {
         guard !agents.isEmpty else { return "Waiting" }
-        return agents.map { "\($0.name), \($0.isRead ? "read" : "unread")" }
+        return agents.map { "\($0.name), \($0.stateLabel)" }
             .joined(separator: "; ")
     }
 
@@ -36,7 +57,8 @@ struct TitermQueuedPromptGroup: Identifiable, Equatable {
         items.map { item in
             let agent = item.agentLabel.map {
                 TitermAgentReceipt(
-                    id: $0, name: $0, isRead: item.isRunning)
+                    id: $0, name: $0, isRead: item.isRunning,
+                    isActive: item.isRunning)
             }
             return Self(
                 id: item.id,
@@ -62,10 +84,10 @@ struct TitermAgentReceiptStack: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Agent read receipts")
         .accessibilityValue(
-            agents.map { "\($0.name): \($0.isRead ? "read" : "unread")" }
+            agents.map { "\($0.name): \($0.stateLabel)" }
                 .joined(separator: ", ")
         )
-        .help(agents.map { "\($0.name): \($0.isRead ? "read" : "unread")" }
+        .help(agents.map { "\($0.name): \($0.stateLabel)" }
             .joined(separator: " · "))
         .animation(.easeOut(duration: 0.18), value: agents)
     }
@@ -73,14 +95,13 @@ struct TitermAgentReceiptStack: View {
     private func avatar(_ agent: TitermAgentReceipt, index: Int) -> some View {
         let color = chartColor(at: index)
         return ZStack(alignment: .bottomTrailing) {
-            // A read receipt means that lane has started, so a read agent
-            // thinks and an unread one dozes until its turn comes up.
             TitermAgentAvatar(
                 name: agent.name,
                 size: 24,
-                activity: agent.isRead ? .working : .waiting
+                activity: agent.avatarActivity
             )
-            .opacity(agent.isRead ? 1 : 0.42)
+            .modifier(TitermAgentActivityPulse(isActive: agent.pulses))
+            .opacity(agent.avatarOpacity)
             .overlay {
                 Circle()
                     .stroke(
@@ -105,8 +126,7 @@ struct TitermAgentReceiptStack: View {
         }
         .frame(width: 24, height: 24)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(
-            "\(agent.name), \(agent.isRead ? "read" : "unread")")
+        .accessibilityLabel("\(agent.name), \(agent.stateLabel)")
     }
 
     private func chartColor(at index: Int) -> Color {
@@ -114,4 +134,32 @@ struct TitermAgentReceiptStack: View {
             index % 5]
     }
 
+}
+
+/// A restrained scale pulse on the one avatar that currently owns work. The
+/// Blobatar pose supplies character motion; this 3% breath makes activity
+/// legible even at the 24pt receipt size without moving the stack around.
+private struct TitermAgentActivityPulse: ViewModifier {
+    let isActive: Bool
+    @State private var expanded = false
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(isActive && expanded ? 1.03 : 0.97)
+            .animation(
+                isActive
+                    ? .easeInOut(duration: 0.72).repeatForever(autoreverses: true)
+                    : .easeOut(duration: 0.16),
+                value: expanded)
+            .onAppear { updatePulse() }
+            .onChange(of: isActive) { _, _ in updatePulse() }
+    }
+
+    private func updatePulse() {
+        if isActive {
+            DispatchQueue.main.async { expanded = true }
+        } else {
+            expanded = false
+        }
+    }
 }

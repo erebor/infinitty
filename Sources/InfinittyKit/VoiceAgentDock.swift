@@ -29,6 +29,26 @@ enum VoiceAgentDockStatus: String, Codable, Equatable {
         case .done, .failed, .stopped: return .resting
         }
     }
+
+    /// True while the agent is the one currently allocated to the task.
+    var isActiveWork: Bool {
+        switch self {
+        case .starting, .running: return true
+        case .waiting, .done, .failed, .stopped: return false
+        }
+    }
+
+    /// Lower sorts earlier in the dock row.
+    var dockPriority: Int {
+        switch self {
+        case .running: return 0
+        case .starting: return 1
+        case .waiting: return 2
+        case .failed: return 3
+        case .done: return 4
+        case .stopped: return 5
+        }
+    }
 }
 
 /// Where the parked worker actually lives. The dock is only a projection of
@@ -60,9 +80,8 @@ enum VoiceAgentDockSource: Equatable {
 }
 
 enum VoiceAgentDockLayout {
-    // OpenClicky's agent hover surface is deliberately wide and shallow. Keep
-    // the transparent host large enough that the 500-point card is never
-    // clipped after it expands to the right of the parked Blobatar.
+    // Keep the transparent host large enough that the card is never clipped
+    // after it expands to the right of the parked Blobatar.
     static let panelSize = NSSize(width: 606, height: 700)
     static let screenInset: CGFloat = 12
     static let contentInset: CGFloat = 18
@@ -70,7 +89,7 @@ enum VoiceAgentDockLayout {
     static let itemSpacing: CGFloat = 10
     static let cardSpacing: CGFloat = 12
     static let cardWidth: CGFloat = 500
-    static let cardHeight: CGFloat = 236
+    static let cardHeight: CGFloat = 300
     static let maximumAgentRows = 8
 
     static func availableRows(panelHeight: CGFloat) -> Int {
@@ -193,6 +212,13 @@ struct VoiceAgentDockItem: Identifiable, Equatable {
     var recentOutput: String?
     let source: VoiceAgentDockSource
     let createdAt: Date
+}
+
+enum VoiceAgentDockPresentation {
+    static func latestStatus(for item: VoiceAgentDockItem) -> String {
+        item.detail?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? item.status.label
+    }
 }
 
 enum VoiceAgentDockError: LocalizedError {
@@ -507,14 +533,17 @@ final class VoiceAgentDockStore: ObservableObject {
 
     func visibleItems(panelHeight: CGFloat) -> [VoiceAgentDockItem] {
         let newestFirst = Array(items.reversed())
-        // Sort by active status: running agents first, then others
-        let sorted = newestFirst.sorted { a, b in
-            let aIsActive = a.status == .running
-            let bIsActive = b.status == .running
-            if aIsActive && !bIsActive { return true }
-            if !aIsActive && bIsActive { return false }
-            return false // maintain original order for same status
-        }
+        // The agent actually allocated to the current task leads the row, so the
+        // brightest avatar is always the one doing the work. Ties keep newest-first
+        // order (`sorted(by:)` is not stable, so rank by index explicitly).
+        let sorted = newestFirst.enumerated()
+            .sorted { lhs, rhs in
+                let lRank = lhs.element.status.dockPriority
+                let rRank = rhs.element.status.dockPriority
+                if lRank != rRank { return lRank < rRank }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
         let size = VoiceAgentDockLayout.pageSize(
             itemCount: sorted.count, panelHeight: panelHeight)
         let clampedPage = min(page, max(0, pageCount(panelHeight: panelHeight) - 1))
@@ -822,8 +851,7 @@ private struct VoiceAgentDockRootView: View {
     }
 
     private func dockButton(_ item: VoiceAgentDockItem) -> some View {
-        let isActive = item.status == .running || item.status == .starting
-        let opacity: Double = isActive ? 1.0 : 0.42
+        let opacity: Double = item.status.isActiveWork ? 1.0 : 0.42
 
         return Button {
             withAnimation(.easeOut(duration: 0.16)) {
@@ -912,22 +940,17 @@ private struct VoiceAgentDockRootView: View {
             }
             .frame(height: 22)
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text("Stage: \(item.task)")
-                    .font(.infinitty(size: 11, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.72))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Text("Update: \(item.detail?.nilIfEmpty ?? item.status.label)")
-                    .font(.infinitty(size: 11, weight: .regular))
-                    .foregroundStyle(.white.opacity(0.48))
-                    .lineLimit(1)
+                    .font(.infinitty(size: 12, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.78))
+                    .lineLimit(2)
                     .truncationMode(.tail)
             }
-            .frame(height: 36, alignment: .topLeading)
+            .frame(height: 44, alignment: .topLeading)
 
             progressContent(item, accent: accent)
-                .frame(height: 58)
+                .frame(height: 104)
 
             messageRow(item, accent: accent)
                 .frame(height: 30)
@@ -1007,40 +1030,21 @@ private struct VoiceAgentDockRootView: View {
 
     @ViewBuilder
     private func progressContent(_ item: VoiceAgentDockItem, accent: Color) -> some View {
-        if let output = item.recentOutput?.nilIfEmpty {
-            ScrollView {
-                Text(output)
-                    .font(.system(size: 11, weight: .regular, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.88))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
-                    .padding(.vertical, 8)
-            }
-            .scrollIndicators(.hidden)
-            .mask(LinearGradient(
-                stops: [
-                    .init(color: .clear, location: 0),
-                    .init(color: .black, location: 0.08),
-                    .init(color: .black, location: 0.92),
-                    .init(color: .clear, location: 1),
-                ],
-                startPoint: .top,
-                endPoint: .bottom))
-        } else if item.status == .starting || item.status == .running {
-            VoiceAgentThinkingDots(tint: accent)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityLabel("Agent is working")
-        } else if item.status == .done {
-            Text("Done.")
-                .font(.infinitty(size: 14, weight: .semibold))
-                .foregroundStyle(accent)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        } else {
-            Text("Stopped.")
-                .font(.infinitty(size: 14, weight: .medium))
-                .foregroundStyle(.white.opacity(0.88))
-                .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: 8) {
+            Text("LATEST STATUS")
+                .font(.infinitty(size: 9, weight: .heavy))
+                .tracking(1.2)
+                .foregroundStyle(accent.opacity(0.82))
+            Text(VoiceAgentDockPresentation.latestStatus(for: item))
+                .font(.infinitty(size: 15, weight: .medium))
+                .foregroundStyle(.white.opacity(0.92))
+                .lineLimit(4)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(
+            "Latest status: \(VoiceAgentDockPresentation.latestStatus(for: item))")
     }
 
     @ViewBuilder

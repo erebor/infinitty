@@ -30,8 +30,8 @@ struct ChatTodo: Identifiable, Equatable, Sendable {
 
         var label: String {
             switch self {
-            case .notStarted: "Not started"
-            case .pending: "Pending"
+            case .notStarted: "Queued"
+            case .pending: "In progress"
             case .done: "Done"
             }
         }
@@ -76,6 +76,32 @@ struct ChatTodo: Identifiable, Equatable, Sendable {
         self.text = text
         self.status = status
         self.assignee = assignee
+    }
+}
+
+struct ChatTodoPlanSummary: Equatable {
+    let done: Int
+    let active: Int
+    let queued: Int
+
+    init(todos: [ChatTodo]) {
+        done = todos.filter { $0.status == .done }.count
+        active = todos.filter { $0.status == .pending }.count
+        queued = todos.filter { $0.status == .notStarted }.count
+    }
+
+    var total: Int { done + active + queued }
+
+    var compactLabel: String {
+        [
+            active > 0 ? "\(active) active" : nil,
+            "\(done)/\(total) done",
+            queued > 0 ? "\(queued) queued" : nil,
+        ].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    var accessibilityLabel: String {
+        "Plan, \(done) of \(total) done, \(active) in progress, \(queued) queued"
     }
 }
 
@@ -150,9 +176,7 @@ struct ChatTodoDrawer: View {
         CGFloat(min(runState.todos.count, Self.maxVisibleRows)) * Self.rowHeight
     }
 
-    private var doneCount: Int {
-        runState.todos.filter { $0.status == .done }.count
-    }
+    private var planSummary: ChatTodoPlanSummary { ChatTodoPlanSummary(todos: runState.todos) }
 
     var body: some View {
         // The bar is the plan, so it only exists when there is one. The
@@ -190,7 +214,7 @@ struct ChatTodoDrawer: View {
                 Text("Plan")
                     .font(theme.typography.sans(theme.typography.xs, weight: .medium))
                     .foregroundStyle(palette.foreground)
-                Text("\(doneCount)/\(runState.todos.count)")
+                Text(planSummary.compactLabel)
                     .font(theme.typography.sans(theme.typography.xs))
                     .foregroundStyle(palette.mutedForeground)
                 Spacer(minLength: Space.x2)
@@ -205,7 +229,7 @@ struct ChatTodoDrawer: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.shadcnBare)
-        .accessibilityLabel("Plan, \(doneCount) of \(runState.todos.count) done")
+        .accessibilityLabel(planSummary.accessibilityLabel)
         .accessibilityHint(
             runState.todosExpanded ? "Collapse the plan" : "Expand the plan")
     }
@@ -248,6 +272,10 @@ struct ChatTodoDrawer: View {
                         .foregroundStyle(palette.primary)
                         .lineLimit(1)
                 }
+                Text(todo.status.label)
+                    .font(theme.typography.sans(theme.typography.xs, weight: .medium))
+                    .foregroundStyle(statusTint(todo.status))
+                    .lineLimit(1)
             }
             .padding(.horizontal, Space.x2)
             .frame(height: Self.rowHeight)

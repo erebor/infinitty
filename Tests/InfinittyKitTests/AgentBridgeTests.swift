@@ -207,6 +207,43 @@ for line in sys.stdin:
         XCTAssertNotEqual(chat["session"] as? String, terminal["session"] as? String)
     }
 
+    func testClaudeBridgeYOLODoesNotReenableClaudeSandbox() async throws {
+        let originalMode = ProviderPermissionPolicy.mode
+        ProviderPermissionPolicy.mode = .yolo
+        defer { ProviderPermissionPolicy.mode = originalMode }
+
+        let executable = try makePythonExecutable(#"""
+import json
+import sys
+
+for line in sys.stdin:
+    json.loads(line)
+    result = {
+        "type": "result",
+        "subtype": "success",
+        "result": json.dumps({"args": sys.argv[1:]}),
+    }
+    sys.stdout.write(json.dumps(result) + "\n")
+    sys.stdout.flush()
+"""#)
+        defer { try? FileManager.default.removeItem(at: executable.deletingLastPathComponent()) }
+
+        let bridge = ClaudeBridge(executableURL: executable)
+        defer { bridge.stop() }
+        let text = try await bridge.turn(
+            prompt: "yolo", system: "test", model: "test-model", timeout: 2,
+            profile: .workspaceChat)
+        let result = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+        let args = try XCTUnwrap(result["args"] as? [String])
+
+        XCTAssertTrue(args.contains("--dangerously-skip-permissions"))
+        XCTAssertFalse(args.contains {
+            $0.contains(#""sandbox":{"enabled":true"#)
+                || $0.contains(#""allowUnsandboxedCommands":false"#)
+        })
+    }
+
     func testClaudeBridgePassesNativeEffortAndRespawnsOnlyWhenItChanges() async throws {
         let executable = try makePythonExecutable(#"""
 import json

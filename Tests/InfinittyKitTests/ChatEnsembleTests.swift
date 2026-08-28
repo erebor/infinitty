@@ -384,6 +384,9 @@ final class ChatEnsembleTests: XCTestCase {
         XCTAssertEqual(
             panel.queuedPromptGroupsForTesting[0].agents.map(\.isRead),
             [true, false])
+        XCTAssertEqual(
+            panel.queuedPromptGroupsForTesting[0].agents.map(\.isActive),
+            [true, false])
 
         starts[0].completion("claude answer", [], nil)
 
@@ -392,6 +395,10 @@ final class ChatEnsembleTests: XCTestCase {
         XCTAssertEqual(
             panel.queuedPromptGroupsForTesting[0].agents.map(\.isRead),
             [true, true])
+        XCTAssertEqual(
+            panel.queuedPromptGroupsForTesting[0].agents.map(\.isActive),
+            [false, true],
+            "only the agent currently handling the shared request should look active")
 
         starts[1].completion("codex answer", [], nil)
         XCTAssertTrue(panel.queuedPromptGroupsForTesting.isEmpty)
