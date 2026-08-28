@@ -1,6 +1,10 @@
 .build/
 .swiftpm/
 .foglamp/
+.env
+.env.*
+!.env.example
+
 *.xcodeproj
 .DS_Store
 dist-local/
