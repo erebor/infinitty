@@ -1023,19 +1023,19 @@ final class NavigationTests: XCTestCase {
         XCTAssertLessThanOrEqual(pane.paneHeader.frame.maxY, pane.bounds.maxY)
     }
 
-    func testChatPanePlacesNewChatActionInPaneHeader() {
+    func testChatPaneDoesNotPlaceAPlusInThePaneHeader() {
         let pane = UtilityPaneView(
             kind: .chat, contentView: NSView(), background: NSColor.black)
         pane.frame = NSRect(x: 0, y: 0, width: 320, height: 500)
         pane.layoutSubtreeIfNeeded()
-        XCTAssertTrue(pane.showsNewChatInHeaderForTesting)
-        XCTAssertEqual(pane.newChatAccessibilityLabelForTesting, "New Chat")
-        XCTAssertGreaterThanOrEqual(pane.newChatFrameForTesting.minX, 0)
-        XCTAssertGreaterThanOrEqual(pane.newChatFrameForTesting.minY, 0)
-        XCTAssertLessThanOrEqual(
-            pane.newChatFrameForTesting.maxX, pane.paneHeader.bounds.maxX)
-        XCTAssertLessThanOrEqual(
-            pane.newChatFrameForTesting.maxY, pane.paneHeader.bounds.maxY)
+        XCTAssertFalse(pane.showsNewChatInHeaderForTesting)
+        XCTAssertEqual(pane.newChatFrameForTesting, .zero)
+        let plusInHeader = pane.paneHeader.subviews.contains { view in
+            (view as? NSButton)?.accessibilityLabel() == "New Chat"
+        }
+        XCTAssertFalse(
+            plusInHeader,
+            "New chat is the thread menu item, not a + jammed against the title")
     }
 
     func testUtilityPaneStaysTransparentOverSharedWindowSurface() {

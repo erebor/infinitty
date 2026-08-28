@@ -3,9 +3,10 @@ import Foundation
 
 /// Composer `!` prefix: run a shell command in Chat with no model turn.
 ///
-/// Typing `!` at the start of the prompt turns the composer pink. Submit
+/// Typing `!` at the start of the prompt stays in the Chat composer. Submit
 /// runs `/bin/zsh -c` in the Chat workspace and returns the output into the
-/// transcript. Deleting the `!` leaves bash mode.
+/// transcript. Deleting the `!` leaves bash mode. Do not restyle or remount
+/// the prompt editor for this prefix — that steals first responder.
 enum ComposerBashMode {
     static let timeout: TimeInterval = 30
     static let maxOutputBytes = 64 * 1024

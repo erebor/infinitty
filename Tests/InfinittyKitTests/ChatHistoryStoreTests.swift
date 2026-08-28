@@ -80,4 +80,42 @@ final class ChatHistoryStoreTests: XCTestCase {
                 .contains("what broke"))
         XCTAssertEqual(assistant.activeThreadTitleForTesting, "Yesterday's work")
     }
+
+    @MainActor
+    func testMakeSidebarPanelPublishesRestoredConversationsToTheSwitcher() {
+        let assistant = PetAssistant(
+            config: AppConfig(),
+            availableChoices: [.auto])
+        let older = UUID()
+        let newer = UUID()
+        assistant.importChatHistoryForTesting(ChatHistorySnapshot(
+            activeThreadID: newer,
+            threads: [
+                ChatHistorySnapshot.Thread(
+                    id: older,
+                    title: "First conversation",
+                    updatedAt: Date(timeIntervalSince1970: 1),
+                    messages: [
+                        ChatHistorySnapshot.Message(
+                            role: "You", text: "hello", createdAt: Date(),
+                            author: nil, respondingToAuthor: nil),
+                    ]),
+                ChatHistorySnapshot.Thread(
+                    id: newer,
+                    title: "Second conversation",
+                    updatedAt: Date(timeIntervalSince1970: 2),
+                    messages: [
+                        ChatHistorySnapshot.Message(
+                            role: "You", text: "next", createdAt: Date(),
+                            author: nil, respondingToAuthor: nil),
+                    ]),
+            ]))
+
+        let panel = assistant.makeSidebarPanelView()
+        XCTAssertEqual(
+            panel.threadTitlesForTesting,
+            ["Second conversation", "First conversation"])
+        XCTAssertEqual(panel.activeThreadIdForTesting, newer.uuidString)
+        XCTAssertTrue(panel.transcriptForTesting.contains("next"))
+    }
 }

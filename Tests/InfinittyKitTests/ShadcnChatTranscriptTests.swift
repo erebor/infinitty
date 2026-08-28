@@ -489,6 +489,20 @@ final class AssistantPanelModelTests: XCTestCase {
         XCTAssertEqual(model.tools[0].output, "done")
     }
 
+    func testSetThreadsReplacesTheConversationList() {
+        let host = ShadcnAssistantHost()
+        XCTAssertTrue(host.model.threads.isEmpty)
+
+        host.setThreads(
+            [(id: "a", title: "First conversation"),
+             (id: "b", title: "Second conversation")],
+            activeId: "b")
+        XCTAssertEqual(host.model.threads.map(\.label), [
+            "First conversation", "Second conversation",
+        ])
+        XCTAssertEqual(host.model.activeThreadId, "b")
+    }
+
     func testChangingPresentedThreadClearsToolsButSameThreadRefreshKeepsThem() {
         let host = ShadcnAssistantHost()
         host.setThreads(

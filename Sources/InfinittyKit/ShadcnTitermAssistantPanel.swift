@@ -261,45 +261,40 @@ struct TitermAssistantPanel: View {
             ShadcnIconView(ShadcnIcon.sparkles, size: 14)
                 .foregroundStyle(palette.mutedForeground)
 
-            if !model.threads.isEmpty {
-                Menu {
-                    ForEach(model.threads, id: \.value) { thread in
-                        Button(action: { model.onSelectThread?(thread.value) }) {
-                            HStack {
-                                Text(thread.label)
-                                if thread.value == model.activeThreadId {
-                                    Image(systemName: "checkmark")
-                                }
+            Menu {
+                ForEach(model.threads, id: \.value) { thread in
+                    Button(action: { model.onSelectThread?(thread.value) }) {
+                        HStack {
+                            Text(thread.label)
+                            if thread.value == model.activeThreadId {
+                                Image(systemName: "checkmark")
                             }
                         }
                     }
-                } label: {
-                    HStack(spacing: Space.x1) {
-                        Text(
-                            model.threads
-                                .first(where: { $0.value == model.activeThreadId })?
-                                .label ?? "Chat")
-                            .font(theme.typography.sans(theme.typography.sm, weight: .medium))
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(palette.mutedForeground)
-                    }
                 }
-                .menuStyle(.borderlessButton)
-            } else {
-                Text("Chat")
-                    .font(theme.typography.sans(theme.typography.sm, weight: .medium))
-            }
-
-            Spacer()
-            if !chrome.hasExternalNewChatAction {
-                ShadcnButton(icon: ShadcnIcon.plus, variant: .ghost, size: .iconSM) {
+                if !model.threads.isEmpty {
+                    Divider()
+                }
+                Button("New chat") {
                     model.startNewChat()
                 }
-                .offset(x: 3, y: 4)
-                .shadcnTooltip("New chat")
-                .accessibilityLabel("New chat")
+            } label: {
+                HStack(spacing: Space.x1) {
+                    Text(
+                        model.threads
+                            .first(where: { $0.value == model.activeThreadId })?
+                            .label ?? "Chat")
+                        .font(theme.typography.sans(theme.typography.sm, weight: .medium))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.mutedForeground)
+                }
             }
+            .menuStyle(.borderlessButton)
+            .accessibilityLabel("Chat")
+            .accessibilityHint("Choose a chat or start a new one")
+
+            Spacer()
         }
         .padding(.horizontal, Space.x3)
         .padding(.vertical, Space.x2)
@@ -769,24 +764,22 @@ struct TitermAssistantPanel: View {
         .accessibilityValue(model.terminalAccessEnabled ? "Terminal" : "Chat")
     }
 
+    /// Must not depend on `model.input`. Feeding a new `AIPromptInputStyle` or
+    /// placeholder into `AIPromptInput` while the user is typing remounts the
+    /// `NSTextView` (`@FocusState` reset + `applyIf(borderColor:)` +
+    /// `applyChrome` textColor), AppKit drops first responder, and the next
+    /// keystrokes land in the terminal. Bash `!` chrome is an overlay below,
+    /// not a restyle of the editor.
     private var composerStyle: AIPromptInputStyle {
         var style = AIPromptInputStyle.compact
         style.textFieldTrailingAccessoryWidth = 64
-        if ComposerBashMode.isActive(model.input) {
-            let pink = Color(nsColor: .systemPink)
-            style.borderColor = pink
-            style.textColor = pink
-            style.background = pink.opacity(0.08)
-        }
         return style
     }
 
     private var composer: some View {
         AIPromptInput(
             text: $model.input,
-            placeholder: ComposerBashMode.isActive(model.input)
-                ? "Run in terminal"
-                : "Ask anything",
+            placeholder: "Ask anything",
             status: model.status,
             style: composerStyle,
             onSubmit: { submitWithAttachments() },
@@ -877,6 +870,12 @@ struct TitermAssistantPanel: View {
             modeControl
                 .padding(.top, Space.x2)
                 .padding(.trailing, Space.x2)
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: theme.radius.md, style: .continuous)
+                .stroke(Color(nsColor: .systemPink), lineWidth: 2)
+                .opacity(ComposerBashMode.isActive(model.input) ? 1 : 0)
+                .allowsHitTesting(false)
         }
         .background(ComposerKeyCatcher { handleComposerKey($0) })
         .onChange(of: model.input) { _, text in

@@ -1,3 +1,6 @@
+import AIElementsUI
+import AppKit
+import SwiftUI
 import XCTest
 @testable import InfinittyKit
 
@@ -92,5 +95,73 @@ final class ComposerBashModeTests: XCTestCase {
         XCTAssertEqual(modelCalls, 0)
         let texts = assistant.controlState().threads.first?.messages.map(\.text) ?? []
         XCTAssertTrue(texts.contains("Type a shell command after !"))
+    }
+
+    @MainActor
+    func testTypingBangKeepsComposerFirstResponder() {
+        let model = AIAssistantPanelModel()
+        let runState = AssistantRunPresentationState()
+        let host = NSHostingView(
+            rootView: TitermAssistantPanel(
+                model: model,
+                runState: runState,
+                chrome: AIAssistantPanelChrome(
+                    showsHeader: false,
+                    topBarPlacement: .external,
+                    rosterPresentation: .menu,
+                    density: .compact)))
+        host.frame = NSRect(x: 0, y: 0, width: 420, height: 520)
+        let window = NSWindow(
+            contentRect: host.frame,
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        XCTAssertTrue(
+            poll { firstTextView(in: host) != nil },
+            "composer NSTextView should attach")
+        guard let editor = firstTextView(in: host) else { return }
+
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        XCTAssertTrue(window.firstResponder === editor)
+
+        editor.insertText("!", replacementRange: NSRange(location: NSNotFound, length: 0))
+
+        let kept = poll {
+            guard let current = window.firstResponder as? NSTextView else {
+                return false
+            }
+            return current.isDescendant(of: host)
+        }
+        XCTAssertTrue(
+            kept,
+            "typing ! in Chat must leave first responder on the composer, not the terminal")
+        XCTAssertTrue(
+            model.input.hasPrefix("!")
+                || (window.firstResponder as? NSTextView)?.string.hasPrefix("!") == true)
+    }
+
+    private func firstTextView(in root: NSView) -> NSTextView? {
+        if let textView = root as? NSTextView { return textView }
+        for child in root.subviews {
+            if let found = firstTextView(in: child) { return found }
+        }
+        return nil
+    }
+
+    private func poll(
+        timeout: TimeInterval = 1.0,
+        condition: () -> Bool
+    ) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            if condition() { return true }
+            RunLoop.main.run(until: min(deadline, Date().addingTimeInterval(0.01)))
+        } while Date() < deadline
+        return condition()
     }
 }

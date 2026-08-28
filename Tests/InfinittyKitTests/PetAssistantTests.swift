@@ -592,10 +592,12 @@ final class PetAssistantTests: XCTestCase {
             background: .black)
         XCTAssertTrue(dedicatedController.chatPanelHasExternalNewChatActionForTesting)
         XCTAssertEqual(dedicatedController.chatPanelNewChatActionCountForTesting, 0)
+        XCTAssertFalse(utilityPane.showsNewChatInHeaderForTesting)
         XCTAssertEqual(
             (utilityPane.showsNewChatInHeaderForTesting ? 1 : 0)
                 + dedicatedController.chatPanelNewChatActionCountForTesting,
-            1)
+            0,
+            "dedicated Chat pane: no header +, no inner +; New chat is the thread menu")
 
         let popover = PetAssistantPanelView(
             presentation: .popover, config: AppConfig())

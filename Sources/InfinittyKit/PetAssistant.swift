@@ -172,7 +172,13 @@ struct ChatThread: Identifiable {
         self.agentBackendStates = agentBackendStates
     }
 
+    static func isGenericTitle(_ title: String) -> Bool {
+        title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || title == "New chat"
+    }
+
     /// First user line, trimmed and capped for the thread switcher.
+    /// Used only when a cheap title model is unavailable or fails.
     static func title(fromFirstUserMessage text: String) -> String {
         let line = text.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -2199,6 +2205,12 @@ final class PetAssistantPanelView: NSView {
     var shadcnRosterEntriesForTesting: [(name: String, detail: String)] {
         shadcnPanel?.model.roster.map { (name: $0.name, detail: $0.detail) } ?? []
     }
+    var threadTitlesForTesting: [String] {
+        shadcnPanel?.model.threads.map(\.label) ?? []
+    }
+    var activeThreadIdForTesting: String? {
+        shadcnPanel?.model.activeThreadId
+    }
     var effortTitlesForTesting: [String] { effortPicker.itemTitles }
     var effortValueForTesting: String { effortPicker.titleOfSelectedItem ?? "" }
     var terminalModeAvailableForTesting: Bool {
@@ -2643,6 +2655,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
     private let conversationQualityLog: ConversationQualityLog?
     private let chatHistoryStore: ChatHistoryStore?
     private var chatHistorySaveWork: DispatchWorkItem?
+    private let titleNamer: ChatTitleNaming?
 
     private var sidebarMessages: [AssistantChatMessage] {
         get { activeThread?.messages ?? [] }
@@ -2701,15 +2714,19 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         conversationRegistrar: ConversationRegistrar? = nil,
         conversationReleaser: ((String) -> Void)? = nil,
         conversationQualityLog: ConversationQualityLog? = nil,
-        chatHistoryStore: ChatHistoryStore? = nil
+        chatHistoryStore: ChatHistoryStore? = nil,
+        titleNamer: ChatTitleNaming? = nil
     ) {
         self.config = config
         let injected = availableChoices != nil
         self.conversationQualityLog = conversationQualityLog
-        let runningTests =
-            ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        let runningTests = Self.isRunningTests
         self.chatHistoryStore = chatHistoryStore
             ?? (injected || runningTests ? nil : ChatHistoryStore())
+        self.titleNamer = titleNamer
+            ?? (injected || runningTests ? nil : ChatTitleNamer(
+                config: config,
+                appleNamer: Self.appleTitleNamer))
         self.seedsDefaultAgent = !injected
         self.requestRunner = requestRunner
         self.backendRunner = backendRunner
@@ -2740,6 +2757,11 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         self.threads = [seed]
         self.activeThreadId = seed.id
         super.init()
+    }
+
+    private static var isRunningTests: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
     }
 
     private static func interactiveChoices(_ choices: [AgentChoice]) -> [AgentChoice] {
@@ -3402,6 +3424,7 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             available: terminalAvailable,
             enabled: effectiveTerminalAccessEnabled)
         panel.setRoster(activeThread?.ensembleAgents ?? [])
+        panel.setThreads(conversationSummaries(), activeId: activeThreadId.uuidString)
         panel.onNewChat = { [weak self] in self?.startNewChat() }
         panel.onSelectThread = { [weak self] id in
             guard let uuid = UUID(uuidString: id) else { return }
@@ -3546,10 +3569,51 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
             conversationID: threadId.uuidString.lowercased(),
             surface: "chat", role: message.role, text: message.text,
             timestamp: message.createdAt)
-        if titleFromUser, threads[idx].title == "New chat", message.role == "You" {
-            threads[idx].title = ChatThread.title(fromFirstUserMessage: message.text)
+        if titleFromUser,
+           ChatThread.isGenericTitle(threads[idx].title),
+           message.role == "You" {
+            requestGeneratedTitle(for: threadId, prompt: message.text)
         }
         scheduleChatHistorySave()
+    }
+
+    /// Cheap-model title for a still-generic thread. The switcher stays
+    /// "New chat" until this returns; a failed or missing namer falls back
+    /// to the first prompt line so the list is never stuck blank.
+    private func requestGeneratedTitle(for threadId: UUID, prompt: String) {
+        let generation = threads.first(where: { $0.id == threadId })?.generation ?? 0
+        let apply: (String) -> Void = { [weak self] title in
+            guard let self, !self.invalidated else { return }
+            guard let idx = self.threadIndex(threadId),
+                  self.threads[idx].generation == generation,
+                  ChatThread.isGenericTitle(self.threads[idx].title)
+            else { return }
+            self.threads[idx].title = title
+            self.updatePanels()
+            self.scheduleChatHistorySave()
+        }
+        let fallback = ChatThread.title(fromFirstUserMessage: prompt)
+        guard let titleNamer else {
+            apply(fallback)
+            return
+        }
+        titleNamer.name(firstPrompt: prompt) { titled in
+            let work = {
+                apply(titled ?? fallback)
+            }
+            if Thread.isMainThread { work() }
+            else { DispatchQueue.main.async(execute: work) }
+        }
+    }
+
+    private static func appleTitleNamer(_ prompt: String) async -> String? {
+        #if canImport(FoundationModels)
+        if #available(macOS 26.0, *) {
+            return await PetAssistantFM.answer(
+                system: ChatTitleNamer.systemPrompt, user: prompt)
+        }
+        #endif
+        return nil
     }
 
     /// Browser inspector hand-off. This intentionally uses the same queued
@@ -3672,11 +3736,15 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         }
     }
 
+    private func conversationSummaries() -> [(id: String, title: String)] {
+        threads
+            .sorted { $0.updatedAt > $1.updatedAt }
+            .map { (id: $0.id.uuidString, title: $0.title) }
+    }
+
     private func updatePanels() {
         let activePending = queuedPrompts(for: activeThreadId)
-        let threadSummaries = threads.map {
-            (id: $0.id.uuidString, title: $0.title)
-        }
+        let threadSummaries = conversationSummaries()
         let activeId = activeThreadId.uuidString
         let activeBackendID = visibleRun?.conversationID
             ?? backendConversationID(for: activeThreadId)
@@ -3737,9 +3805,16 @@ final class PetAssistant: NSObject, NSPopoverDelegate {
         let primary = ConfiguredChatAgent(
             provider: "auto", modelTitle: "Auto", effort: "Auto", alias: "auto")
         let restored = snapshot.threads.map { item -> ChatThread in
-            ChatThread(
+            let title: String = {
+                if item.title != "New chat", !item.title.isEmpty { return item.title }
+                return item.messages
+                    .first(where: { $0.role == "You" || $0.role.lowercased() == "user" })
+                    .map { ChatThread.title(fromFirstUserMessage: $0.text) }
+                    ?? (item.title.isEmpty ? "New chat" : item.title)
+            }()
+            return ChatThread(
                 id: item.id,
-                title: item.title,
+                title: title,
                 messages: item.messages.map {
                     AssistantChatMessage(
                         role: $0.role,

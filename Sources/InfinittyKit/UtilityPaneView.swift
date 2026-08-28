@@ -69,7 +69,6 @@ final class UtilityPaneView: NSView {
     let contentView: NSView
     let paneHeader = PaneHeaderView()
     private let paneOutline = PaneOutlineView()
-    private let newChatButton = NSButton()
     private lazy var focusClickRecognizer: NSClickGestureRecognizer = {
         let recognizer = NSClickGestureRecognizer(target: self, action: #selector(focusedWithinPane))
         recognizer.delaysPrimaryMouseButtonEvents = false
@@ -131,21 +130,8 @@ final class UtilityPaneView: NSView {
         addSubview(paneHeader, positioned: .above, relativeTo: paneOutline)
         contentView.applyInterfaceFontRecursively(interfaceFontName)
 
-        if kind == .chat {
-            newChatButton.image = NSImage(
-                systemSymbolName: "plus", accessibilityDescription: "New chat")
-            newChatButton.symbolConfiguration = NSImage.SymbolConfiguration(
-                pointSize: 13, weight: .medium)
-            newChatButton.imagePosition = .imageOnly
-            newChatButton.isBordered = false
-            newChatButton.contentTintColor = NSColor.secondaryLabelColor.withAlphaComponent(0.72)
-            newChatButton.target = self
-            newChatButton.action = #selector(newChatPressed)
-            newChatButton.toolTip = "New chat"
-            newChatButton.setAccessibilityLabel("New Chat")
-            paneHeader.addSubview(newChatButton)
-            newChatButton.autoresizingMask = [.minXMargin]
-        }
+        // Chat must not put a + next to the pane title. New chat lives in the
+        // inner thread menu (`AIAssistantPanelTopBar.threadControl`).
         // A recognizer attached to a parent sees events aimed at every
         // descendant. On a Browser pane that includes the address toolbar and
         // the WKWebView, so it can steal a gear/cursor click before AppKit or
@@ -224,18 +210,11 @@ final class UtilityPaneView: NSView {
             x: leading, y: bottom,
             width: max(bounds.width - leading - trailing, 0),
             height: max(headerY - top - bottom, 0))
-        newChatButton.frame = NSRect(
-            x: 70, y: 2, width: 30, height: 30)
     }
 
-    @objc private func newChatPressed() { onNewChat?() }
     @objc private func focusedWithinPane() { onFocus?() }
 
-    var showsNewChatInHeaderForTesting: Bool {
-        kind == .chat && newChatButton.superview === paneHeader
-    }
-    var newChatAccessibilityLabelForTesting: String {
-        newChatButton.accessibilityLabel() ?? ""
-    }
-    var newChatFrameForTesting: NSRect { newChatButton.frame }
+    var showsNewChatInHeaderForTesting: Bool { false }
+    var newChatAccessibilityLabelForTesting: String { "" }
+    var newChatFrameForTesting: NSRect { .zero }
 }
